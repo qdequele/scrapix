@@ -8,6 +8,8 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
 ### Added
 
 - **Bot-protection refusals are named.** When a site's bot protection
@@ -637,5 +639,6 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   a crawl without `meilisearch` writes to the team's default instance. They
   document `index_strategy` instead of the legacy `replace_index`.
 
-[Unreleased]: https://github.com/qdequele/scrapix/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/qdequele/scrapix/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/qdequele/scrapix/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/qdequele/scrapix/compare/v0.5.0...v0.6.0
