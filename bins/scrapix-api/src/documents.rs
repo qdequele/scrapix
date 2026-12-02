@@ -595,6 +595,7 @@ pub(crate) async fn document_response(
         document: Some(DocumentInfo::new(&parsed, bytes_len)),
         ocr: ocr_report.as_ref().map(OcrInfo::from),
         status_code: job.status_code,
+        blocked_by: None,
         scrape_duration_ms: duration_ms,
         ai_usage: Default::default(),
     })

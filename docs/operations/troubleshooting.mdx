@@ -57,6 +57,7 @@ scrapix errors --last 50
 | Error Type | Likely Cause | Fix |
 |-----------|-------------|-----|
 | 403 Forbidden | Blocked by site | Respect rate limits, add User-Agent |
+| `blocked by <product> bot protection` | The site's bot protection (DataDome, Cloudflare, ...) refuses crawlers | Ask the site's owner to allowlist the crawler's user agent or IPs. Scrapix does not try to get past it |
 | 429 Too Many Requests | Rate limiting | Lower `CONCURRENCY`, increase `DOMAIN_DELAY_MS` |
 | Connection timeout | Slow target / network | Increase `REQUEST_TIMEOUT` |
 | DNS resolution failed | DNS issues | Check DNS, enable `DNS_CACHE=true` |

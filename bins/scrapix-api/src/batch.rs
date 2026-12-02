@@ -377,9 +377,15 @@ pub(crate) async fn scrape_one(
                 obj.insert("source_url".into(), Value::String(url.to_string()));
                 obj.insert("index".into(), Value::from(index));
                 if !response.success {
-                    let error = JobResultError {
-                        code: "http_error".to_string(),
-                        message: format!("HTTP {}", response.status_code),
+                    let error = match response.blocked_by {
+                        Some(protection) => JobResultError {
+                            code: "bot_protection".to_string(),
+                            message: protection.describe(response.status_code),
+                        },
+                        None => JobResultError {
+                            code: "http_error".to_string(),
+                            message: format!("HTTP {}", response.status_code),
+                        },
                     };
                     obj.insert(
                         "error".into(),
@@ -733,6 +739,55 @@ mod tests {
         let err = start_batch(&state, &None, batch).await.err().unwrap();
         assert_eq!(err.code, "service_unavailable");
         assert!(state.crawl.jobs.read().is_empty(), "no job created");
+    }
+
+    /// A bot-protection challenge (here DataDome's 403) gets its own error
+    /// code and says who blocked the page; a plain 403 stays `http_error`.
+    #[tokio::test]
+    async fn bot_protection_refusal_has_its_own_error_code() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/blocked$"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-datadome", "protected")
+                    .set_body_raw(
+                        r#"<html><body><script src="https://ct.captcha-delivery.com/i.js"></script></body></html>"#,
+                        "text/html",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/forbidden$"))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_raw("<h1>Forbidden</h1>", "text/html"),
+            )
+            .mount(&server)
+            .await;
+        let base = base(&server);
+        let bus = scrapix_queue::ChannelBus::new();
+        let state = test_state(&bus);
+        let options = Map::new();
+
+        let blocked = scrape_one(&state, &None, &options, 0, &format!("{base}/blocked")).await;
+        assert!(!blocked.item.success);
+        assert_eq!(blocked.item.status_code, Some(403));
+        let error = blocked.item.error.expect("an error");
+        assert_eq!(error.code, "bot_protection");
+        assert!(
+            error
+                .message
+                .starts_with("HTTP 403: blocked by DataDome bot protection"),
+            "{}",
+            error.message
+        );
+        assert_eq!(blocked.payload["error"]["code"], "bot_protection");
+
+        let plain = scrape_one(&state, &None, &options, 1, &format!("{base}/forbidden")).await;
+        let error = plain.item.error.expect("an error");
+        assert_eq!(error.code, "http_error");
+        assert_eq!(error.message, "HTTP 403");
     }
 
     /// SCR-74 acceptance: a 100-URL batch against a local server, with

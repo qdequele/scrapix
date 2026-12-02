@@ -134,7 +134,7 @@ Each feature is scoped to its sections with `include_pages` (or `exclude_pages`)
 | `estimate` | `pages_found`, `pages_to_crawl` (`null` when the number of pages is not known), `js_rendering`, and the pages that get an AI summary or extraction (one LLM call each) |
 | `samples` | The pages scraped, with their words (and `rendered_words` for those the JavaScript check rendered) |
 | `warnings` | Things to check before crawling: an unverified browser choice, no AI provider, AI features left off for cost, a redirect |
-| `error` | Why the job failed (e.g. the start page could not be fetched) |
+| `error` | Why the job failed (e.g. the start page could not be fetched, with the reason: `bot_protection: HTTP 403: blocked by DataDome bot protection…` when the site refuses crawlers) |
 | `ai_usage` | The AI pass's LLM call and its gateway cost, when one was made |
 
 ## Billing
