@@ -63,7 +63,8 @@ console.log(job.status, documents.length);
 </CodeGroup>
 
 A URL that fails doesn't fail the batch. It comes back as a result item with
-`success: false` and an `error` code: `fetch_error`, `http_error`, `validation_error`,
+`success: false` and an `error` code: `fetch_error`, `http_error`, `bot_protection`
+(the site's bot protection refused the page), `validation_error`,
 `timeout` or `insufficient_credits`. Each result item also has `source_url` (the URL
 you sent) and `index` (its position in `urls`), because results arrive in the order
 the URLs finish.

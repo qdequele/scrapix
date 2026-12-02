@@ -61,6 +61,7 @@
 //! }
 //! ```
 
+pub mod bot_protection;
 pub mod dns;
 pub mod extractor;
 pub mod fetcher;
@@ -84,6 +85,7 @@ pub mod renderer_lightpanda;
 pub mod renderer_webdriver;
 
 // Re-exports for convenience
+pub use bot_protection::BotProtection;
 pub use dns::{CachingDnsResolver, DnsCacheStats, DnsConfig};
 pub use extractor::{
     document_base_url, is_non_page_url, is_non_page_url_for, is_non_page_url_with_pdf, url_allowed,

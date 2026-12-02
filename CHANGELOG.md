@@ -8,6 +8,17 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ## [Unreleased]
 
+### Added
+
+- **Bot-protection refusals are named.** When a site's bot protection
+  (DataDome, Cloudflare, HUMAN/PerimeterX, Imperva, Akamai, AWS WAF) answers
+  with a challenge page, the failure now says so instead of a bare
+  `HTTP 403`: batch scrape, extract and `/crawl/suggest` report the new
+  error code `bot_protection` with a message naming the product, `/scrape`
+  sets a `warning`, and a crawl's failed page carries the same reason.
+  Scrapix does not try to get past the protection: the site's owner has to
+  allowlist the crawler.
+
 ## [0.6.0] - 2026-11-26
 
 ### Added
