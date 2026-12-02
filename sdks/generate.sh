@@ -19,7 +19,7 @@
 # clients shows up in `pnpm run typecheck` / the Python tests.
 set -euo pipefail
 
-DATAMODEL_CODEGEN_VERSION="0.83.0"
+DATAMODEL_CODEGEN_VERSION="0.107.0"
 DATAMODEL_CODEGEN_PYTHON="3.12"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
