@@ -42,6 +42,9 @@ workspace crates in `Cargo.lock`, the contract versions (`info.version` in
   (linux/amd64), publishes the GitHub release from the CHANGELOG and sends
   `scrapix-released` to the Lab. Tags come only from that merge: never push
   or move one by hand.
+  With `ship` ticked the run also waits for the PR's CI, merges it and
+  releases, with no human step: the Lab's Admin > Deploys **Release** button
+  starts it that way.
 - **Contract change** (`contracts/openapi.json`, which the Lab vendors and
   builds its MCP tools from): merge and release it here, then the Lab's
   Contracts sync PR re-vendors it (or re-vendor in the Lab in the same
