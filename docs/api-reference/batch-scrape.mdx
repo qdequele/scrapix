@@ -57,7 +57,7 @@ The status code is `200`, like `POST /crawl`.
 | `index` | Its position in `urls` |
 | `error` | `{ "code", "message" }` when `success` is `false` |
 
-A failed URL never fails the batch. Error codes: `fetch_error` (network, DNS, TLS, blocked address), `http_error` (non-2xx response, `status_code` is set), `validation_error` (invalid URL), `timeout`, `insufficient_credits` (the account ran out of credits during the batch; the remaining URLs are skipped with this code).
+A failed URL never fails the batch. Error codes: `fetch_error` (network, DNS, TLS, blocked address), `http_error` (non-2xx response, `status_code` is set), `bot_protection` (the site's bot protection, such as DataDome or Cloudflare, refused the page; `status_code` is set and the message names the product. Scrapix does not try to get past it: ask the site's owner to allowlist the crawler), `validation_error` (invalid URL), `timeout`, `insufficient_credits` (the account ran out of credits during the batch; the remaining URLs are skipped with this code).
 
 ```json
 {

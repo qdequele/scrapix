@@ -395,7 +395,7 @@ reached), OCR is skipped: the request still returns `200`, with a `warning`
 }
 ```
 
-Fields are only present if the corresponding format was requested. A `warning` field appears when requested AI work could not be generated (not billed).
+Fields are only present if the corresponding format was requested. A `warning` field appears when requested AI work could not be generated (not billed), and when `success` is `false` because the site's bot protection (DataDome, Cloudflare, ...) refused the page: it names the product.
 
 `ai_usage` appears when the request made LLM calls (AI summary, extraction, vision OCR): how many, their tokens, and `cost_micro_usd`, the provider cost the hosted AI gateway reported for them, in micro-USD. That cost is billed by the gateway (the Lab adds its markup), not in the scrape's credits. With a provider's own API (standalone), the tokens are counted but the cost is `0`.
 

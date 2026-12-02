@@ -81,8 +81,12 @@ pub fn classify(
                     .and_then(|v| scrapix_crawler::parse_retry_after(v, chrono::Utc::now()));
                 retry_or_fail(format!("HTTP {status}"), Some(status), hint)
             } else {
+                // A bot-protection refusal says so, instead of a bare status.
+                let reason =
+                    scrapix_crawler::bot_protection::detect(status, &page.headers, &page.html)
+                        .map_or_else(|| format!("HTTP {status}"), |p| p.describe(status));
                 Outcome::Failed {
-                    reason: format!("HTTP {status}"),
+                    reason,
                     status: Some(status),
                 }
             }
@@ -174,6 +178,27 @@ mod tests {
     #[test]
     fn ok_is_crawled() {
         assert!(matches!(classify(&page(200, &[]), 0, 3), Outcome::Crawled));
+    }
+    #[test]
+    fn bot_protection_refusal_is_named() {
+        match classify(&page(403, &[("x-datadome", "protected")]), 0, 3) {
+            Outcome::Failed { reason, status } => {
+                assert_eq!(status, Some(403));
+                assert!(
+                    reason.starts_with("HTTP 403: blocked by DataDome bot protection"),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // A plain 403 keeps its bare reason.
+        assert_eq!(
+            classify(&page(403, &[]), 0, 3),
+            Outcome::Failed {
+                reason: "HTTP 403".into(),
+                status: Some(403)
+            }
+        );
     }
     #[test]
     fn not_found_is_terminal_with_status() {

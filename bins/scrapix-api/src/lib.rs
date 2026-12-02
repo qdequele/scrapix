@@ -3402,6 +3402,11 @@ struct ScrapeResponse {
     /// HTTP status code
     status_code: u16,
 
+    /// The bot protection that refused the page (a failed scrape): a batch
+    /// reports it as its `bot_protection` error code.
+    #[serde(skip)]
+    blocked_by: Option<scrapix_crawler::BotProtection>,
+
     /// Time taken to scrape in milliseconds
     scrape_duration_ms: u64,
 
@@ -4397,6 +4402,13 @@ pub(crate) async fn perform_scrape(
 
     // Check for success status
     if !(200..300).contains(&status_code) {
+        // A bot-protection refusal (DataDome, Cloudflare, ...) is named.
+        let blocked_by =
+            scrapix_crawler::bot_protection::detect(status_code, &raw_page.headers, &raw_page.html);
+        let failure = blocked_by.map_or_else(
+            || format!("HTTP {}", status_code),
+            |p| p.describe(status_code),
+        );
         // Track failed scrape in ClickHouse request_events
         if let Some(ref batcher) = state.analytics.request_batcher {
             let account_id = account_ctx
@@ -4415,7 +4427,7 @@ pub(crate) async fn perform_scrape(
                 0,
                 account_id,
                 api_key_id,
-                format!("HTTP {}", status_code),
+                failure.clone(),
                 js_rendered,
                 false,
                 false,
@@ -4441,10 +4453,11 @@ pub(crate) async fn perform_scrape(
             ai: None,
             screenshot: None,
             actions: actions_result,
-            warning: None,
+            warning: blocked_by.map(|_| failure),
             document: None,
             ocr: None,
             status_code,
+            blocked_by,
             scrape_duration_ms: start_time.elapsed().as_millis() as u64,
             ai_usage: Default::default(),
         });
@@ -4638,6 +4651,7 @@ pub(crate) async fn perform_scrape(
         document: None,
         ocr: None,
         status_code,
+        blocked_by: None,
         scrape_duration_ms,
         ai_usage: Default::default(),
     })
