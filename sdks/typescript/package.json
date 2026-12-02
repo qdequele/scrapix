@@ -44,7 +44,7 @@
   "engines": {
     "node": ">=18"
   },
-  "packageManager": "pnpm@12.18.0",
+  "packageManager": "pnpm@12.25.1",
   "scripts": {
     "generate": "bash ../generate.sh typescript",
     "check:generated": "bash ../generate.sh --check typescript",
@@ -54,10 +54,10 @@
     "prepublishOnly": "pnpm run check:generated && pnpm run typecheck && pnpm test && pnpm run build"
   },
   "devDependencies": {
-    "@types/node": "22.20.4",
+    "@types/node": "22.20.7",
     "openapi-typescript": "7.13.0",
-    "tsup": "8.5.1",
+    "tsup": "9.0.0",
     "typescript": "5.9.3",
-    "vitest": "3.2.7"
+    "vitest": "5.1.2"
   }
 }

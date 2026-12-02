@@ -2,8 +2,8 @@
 
 use async_openai::{
     config::{Config, OpenAIConfig},
-    error::{ApiError, OpenAIError},
-    types::{
+    error::{ApiError, ApiErrorResponse, OpenAIError},
+    types::chat::{
         ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
         ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
         ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
@@ -11,7 +11,6 @@ use async_openai::{
         CreateChatCompletionRequest, CreateChatCompletionRequestArgs, CreateChatCompletionResponse,
         ImageDetail, ImageUrl,
     },
-    Client as OpenAIClient,
 };
 use async_trait::async_trait;
 use backoff::ExponentialBackoff;
@@ -30,10 +29,11 @@ const LUMEN_COST_HEADER: &str = "x-lumen-cost-micro-usd";
 const METADATA_VALUE_MAX_BYTES: usize = 256;
 /// Longest metadata header, in bytes.
 const METADATA_MAX_BYTES: usize = 4096;
-/// How long async-openai keeps retrying a rate-limited or failing request.
+/// How long a rate-limited or failing request keeps being retried.
 const RETRY_MAX_ELAPSED: Duration = Duration::from_secs(60);
 
-/// OpenAI provider backed by async-openai
+/// OpenAI-compatible provider: async-openai's request/response types and
+/// config, sent with our own HTTP call and retry loop.
 pub struct OpenAiProvider {
     config: OpenAIConfig,
     http: reqwest::Client,
@@ -151,22 +151,17 @@ impl OpenAiProvider {
         self
     }
 
-    /// A client for one call, carrying that call's metadata header.
-    fn client(&self) -> OpenAIClient<MetadataConfig> {
+    /// The config for one call, carrying that call's metadata header.
+    fn call_config(&self) -> MetadataConfig {
         let metadata = self.lumen_metadata.then(|| {
             let ctx = AI_USAGE_CONTEXT.try_with(|c| c.clone()).ok();
             HeaderValue::from_str(&lumen_metadata(ctx.as_ref()))
                 .unwrap_or_else(|_| HeaderValue::from_static(r#"{"product":"scrapix"}"#))
         });
-        OpenAIClient::with_config(MetadataConfig {
+        MetadataConfig {
             inner: self.config.clone(),
             metadata,
-        })
-        .with_http_client(self.http.clone())
-        .with_backoff(ExponentialBackoff {
-            max_elapsed_time: Some(RETRY_MAX_ELAPSED),
-            ..Default::default()
-        })
+        }
     }
 
     fn convert_messages(
@@ -252,11 +247,13 @@ impl LlmProvider for OpenAiProvider {
                                     url: image.data_url(),
                                     detail: Some(ImageDetail::High),
                                 },
+                                prompt_cache_breakpoint: None,
                             },
                         ),
                         ChatCompletionRequestUserMessageContentPart::Text(
                             ChatCompletionRequestMessageContentPartText {
                                 text: prompt.to_string(),
+                                prompt_cache_breakpoint: None,
                             },
                         ),
                     ]))
@@ -280,11 +277,9 @@ impl OpenAiProvider {
         &self,
         request: CreateChatCompletionRequest,
     ) -> Result<ChatResponse, AiClientError> {
-        let (response, cost_micro_usd) = if self.lumen_metadata {
-            self.send_to_lumen(&request).await?
-        } else {
-            (self.client().chat().create(request).await?, None)
-        };
+        let (response, cost) = self.post_chat(&request).await?;
+        // Only a Lumen gateway reports a cost.
+        let cost_micro_usd = cost.filter(|_| self.lumen_metadata);
 
         let choice = response
             .choices
@@ -305,18 +300,18 @@ impl OpenAiProvider {
         })
     }
 
-    /// The chat call to a Lumen gateway, made by hand so the response's
-    /// `x-lumen-cost-micro-usd` header can be read (async-openai drops
-    /// headers). Same headers, same retries and same errors as
-    /// async-openai's own `create`: 5xx and rate-limit 429 are retried within
-    /// [`RETRY_MAX_ELAPSED`], any other error body is an
-    /// [`OpenAIError::ApiError`].
-    async fn send_to_lumen(
+    /// The chat call, made by hand so a Lumen gateway's
+    /// `x-lumen-cost-micro-usd` response header can be read (async-openai
+    /// drops headers) and so the retry policy is ours (async-openai 0.43
+    /// moved retries to opt-in tower middleware). Same headers and errors
+    /// as async-openai's own `create`; 5xx and rate-limit 429 are retried
+    /// within [`RETRY_MAX_ELAPSED`], as async-openai 0.28 did; any other
+    /// error body is an [`OpenAIError::ApiError`].
+    async fn post_chat(
         &self,
         request: &CreateChatCompletionRequest,
     ) -> Result<(CreateChatCompletionResponse, Option<u64>), AiClientError> {
-        let client = self.client();
-        let config = client.config().clone();
+        let config = self.call_config();
         let url = config.url("/chat/completions");
         let backoff = ExponentialBackoff {
             max_elapsed_time: Some(RETRY_MAX_ELAPSED),
@@ -348,7 +343,9 @@ impl OpenAiProvider {
             Err(api_error(status, &bytes))
         })
         .await?;
-        let response = serde_json::from_slice(&bytes).map_err(OpenAIError::JSONDeserialize)?;
+        let response = serde_json::from_slice(&bytes).map_err(|e| {
+            OpenAIError::JSONDeserialize(e, String::from_utf8_lossy(&bytes).into_owned())
+        })?;
         Ok((response, cost))
     }
 }
@@ -360,22 +357,31 @@ fn api_error(status: reqwest::StatusCode, bytes: &[u8]) -> backoff::Error<OpenAI
     struct Wrapped {
         error: ApiError,
     }
+    let api = |api_error: ApiError| {
+        OpenAIError::ApiError(ApiErrorResponse {
+            status_code: status,
+            api_error,
+        })
+    };
     if status.is_server_error() {
-        return backoff::Error::transient(OpenAIError::ApiError(ApiError {
+        return backoff::Error::transient(api(ApiError {
             message: String::from_utf8_lossy(bytes).into_owned(),
-            r#type: None,
-            param: None,
-            code: None,
+            ..Default::default()
         }));
     }
     let error = match serde_json::from_slice::<Wrapped>(bytes) {
         Ok(wrapped) => wrapped.error,
-        Err(e) => return backoff::Error::Permanent(OpenAIError::JSONDeserialize(e)),
+        Err(e) => {
+            return backoff::Error::Permanent(OpenAIError::JSONDeserialize(
+                e,
+                String::from_utf8_lossy(bytes).into_owned(),
+            ))
+        }
     };
     if status.as_u16() == 429 && error.r#type.as_deref() != Some("insufficient_quota") {
-        backoff::Error::transient(OpenAIError::ApiError(error))
+        backoff::Error::transient(api(error))
     } else {
-        backoff::Error::Permanent(OpenAIError::ApiError(error))
+        backoff::Error::Permanent(api(error))
     }
 }
 

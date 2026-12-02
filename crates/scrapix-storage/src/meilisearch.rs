@@ -1115,6 +1115,8 @@ impl MeilisearchStorage {
         // Perform the atomic swap
         let swap = SwapIndexes {
             indexes: (target_index.to_string(), temp_index.to_string()),
+            // A swap, not a rename: both indexes exist.
+            rename: None,
         };
         let task_info = client.swap_indexes([&swap]).await.map_err(|e| {
             ScrapixError::Storage(format!(

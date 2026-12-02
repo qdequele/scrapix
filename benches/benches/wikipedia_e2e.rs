@@ -19,9 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::Utc;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use rand::distributions::Alphanumeric;
-use rand::Rng;
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use rand::distr::Alphanumeric;
+use rand::RngExt;
+use std::hint::black_box;
 
 use scrapix_core::{CrawlUrl, Document, RawPage};
 use scrapix_frontier::{PriorityQueue, UrlDedup};
@@ -34,14 +35,14 @@ use scrapix_parser::HtmlParserBuilder;
 /// Generate Wikipedia-like article content
 /// Average Wikipedia article: ~3-5KB of text, 50-100 links
 fn generate_wikipedia_article(title: &str, category: &str, word_count: usize) -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
 
     // Generate realistic-looking paragraphs
     let paragraphs: Vec<String> = (0..word_count / 100)
         .map(|i| {
             let words: Vec<String> = (0..100)
                 .map(|_| {
-                    let len = rng.gen_range(3..12);
+                    let len = rng.random_range(3..12);
                     (0..len).map(|_| rng.sample(Alphanumeric) as char).collect()
                 })
                 .collect();
@@ -54,9 +55,9 @@ fn generate_wikipedia_article(title: &str, category: &str, word_count: usize) ->
         .collect();
 
     // Generate internal links
-    let links: Vec<String> = (0..rng.gen_range(30..80))
+    let links: Vec<String> = (0..rng.random_range(30..80))
         .map(|_i| {
-            let link_title: String = (0..rng.gen_range(5..20))
+            let link_title: String = (0..rng.random_range(5..20))
                 .map(|_| rng.sample(Alphanumeric) as char)
                 .collect();
             format!(r#"<a href="/wiki/{}">{}</a>"#, link_title, link_title)
@@ -64,9 +65,9 @@ fn generate_wikipedia_article(title: &str, category: &str, word_count: usize) ->
         .collect();
 
     // Generate categories
-    let categories: Vec<String> = (0..rng.gen_range(3..10))
+    let categories: Vec<String> = (0..rng.random_range(3..10))
         .map(|_| {
-            let cat: String = (0..rng.gen_range(5..15))
+            let cat: String = (0..rng.random_range(5..15))
                 .map(|_| rng.sample(Alphanumeric) as char)
                 .collect();
             format!(r#"<a href="/wiki/Category:{}">{}</a>"#, cat, cat)
@@ -122,7 +123,7 @@ fn generate_wikipedia_article(title: &str, category: &str, word_count: usize) ->
 
 /// Generate a batch of Wikipedia-like pages
 fn generate_wikipedia_batch(count: usize) -> Vec<(String, RawPage)> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let categories = [
         "Science",
         "Technology",
@@ -137,9 +138,9 @@ fn generate_wikipedia_batch(count: usize) -> Vec<(String, RawPage)> {
     (0..count)
         .map(|i| {
             // Generate realistic word counts (Wikipedia average is ~600-3000 words)
-            let word_count = rng.gen_range(300..2000);
+            let word_count = rng.random_range(300..2000);
             let category = categories[i % categories.len()];
-            let title: String = (0..rng.gen_range(10..30))
+            let title: String = (0..rng.random_range(10..30))
                 .map(|_| rng.sample(Alphanumeric) as char)
                 .collect();
 
@@ -155,7 +156,7 @@ fn generate_wikipedia_batch(count: usize) -> Vec<(String, RawPage)> {
                 content_type: Some("text/html".to_string()),
                 js_rendered: false,
                 fetched_at: Utc::now(),
-                fetch_duration_ms: rng.gen_range(50..500),
+                fetch_duration_ms: rng.random_range(50..500),
             };
 
             (url, page)

@@ -11,12 +11,13 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use scrapix_core::RawPage;
 use scrapix_parser::{
     detect_language, extract_content, html_to_main_content_markdown, html_to_markdown,
     html_to_markdown_for_page, HtmlParserBuilder,
 };
+use std::hint::black_box;
 
 // =============================================================================
 // TEST HTML CONTENT

@@ -14,7 +14,7 @@ serde_json = { workspace = true }
 
 # HTML parsing
 scraper = { workspace = true }
-ego-tree = "0.10.0"
+ego-tree = "0.11"
 
 # URL handling
 url = { workspace = true }

@@ -25,10 +25,10 @@ rocksdb = { workspace = true }
 redis = { workspace = true }
 
 # S3-compatible object storage (RustFS, MinIO, AWS S3)
-rust-s3 = "0.34"
+rust-s3 = "0.39"
 
 # ClickHouse for analytics
-clickhouse = { version = "0.13", features = ["time", "uuid", "native-tls"] }
+clickhouse = { version = "0.15", features = ["time", "uuid", "native-tls"] }
 time = { workspace = true }
 
 # Utilities

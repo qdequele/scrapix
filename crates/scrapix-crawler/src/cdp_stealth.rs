@@ -230,6 +230,7 @@ impl BrowserIdentity {
             mobile: self.mobile,
             bitness: Some(if self.mobile { "" } else { "64" }.to_string()),
             wow64: Some(false),
+            form_factors: None,
         }
     }
 

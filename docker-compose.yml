@@ -19,7 +19,7 @@ services:
 
   # Redpanda - Kafka-compatible streaming platform
   redpanda:
-    image: redpandadata/redpanda:v25.3.4
+    image: redpandadata/redpanda:v25.3.18
     container_name: scrapix-redpanda
     command:
       - redpanda
@@ -49,7 +49,7 @@ services:
 
   # Redpanda Console - Web UI for Kafka
   redpanda-console:
-    image: redpandadata/console:v3.0.0
+    image: redpandadata/console:v3.15.0
     container_name: scrapix-redpanda-console
     depends_on:
       redpanda:
@@ -80,7 +80,7 @@ services:
 
   # Meilisearch - Search engine
   meilisearch:
-    image: getmeili/meilisearch:v1.31.0
+    image: getmeili/meilisearch:v1.59.0
     container_name: scrapix-meilisearch
     ports:
       - "7700:7700"
@@ -126,7 +126,7 @@ services:
   # ---------------------------------------------------------------------------
 
   init-topics:
-    image: redpandadata/redpanda:v25.3.4
+    image: redpandadata/redpanda:v25.3.18
     container_name: scrapix-init-topics
     depends_on:
       redpanda:

@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, SetBlockedUrLsParams, SetCookiesParams,
+    CookieParam, SetBlockedUrLsParams, SetBlockedUrLsReturns, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, Viewport as ClipRect,
@@ -272,15 +272,34 @@ pub(crate) const LINK_LOCAL_URL_PATTERNS: &[&str] = &[
     "*://[fd00:ec2::254]*",
 ];
 
+/// `Network.setBlockedURLs` with its wildcard `urls` list. chromiumoxide
+/// 0.9's generated `SetBlockedUrLsParams` only has the newer `urlPatterns`
+/// (URLPattern syntax, not these `*` wildcards), so the command is sent as
+/// chromiumoxide 0.7 sent it.
+#[derive(Debug, Clone, serde::Serialize)]
+struct SetBlockedUrls {
+    urls: Vec<String>,
+}
+
+impl chromiumoxide::Method for SetBlockedUrls {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        SetBlockedUrLsParams::IDENTIFIER.into()
+    }
+}
+
+impl chromiumoxide::Command for SetBlockedUrls {
+    type Response = SetBlockedUrLsReturns;
+}
+
 /// Install [`LINK_LOCAL_URL_PATTERNS`] on `page`. A failure is logged, not
 /// fatal: the navigation checks still run on every render.
 pub(crate) async fn block_link_local_urls(page: &Page) {
-    let params = SetBlockedUrLsParams::new(
-        LINK_LOCAL_URL_PATTERNS
+    let params = SetBlockedUrls {
+        urls: LINK_LOCAL_URL_PATTERNS
             .iter()
             .map(|p| (*p).to_string())
             .collect(),
-    );
+    };
     if let Err(e) = page.execute(params).await {
         warn!(error = %e, "Could not block link-local URLs on the page");
     }
@@ -754,7 +773,7 @@ impl CdpRenderer {
 
         // Add extra arguments
         for arg in &config.extra_args {
-            builder = builder.arg(arg);
+            builder = builder.arg(arg.as_str());
         }
 
         // Memory and performance optimizations

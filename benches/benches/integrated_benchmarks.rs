@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::thread;
 
 use chrono::Utc;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use rand::distributions::Alphanumeric;
-use rand::Rng;
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use rand::distr::Alphanumeric;
+use rand::RngExt;
+use std::hint::black_box;
 
 use scrapix_core::{CrawlUrl, RawPage};
 use scrapix_frontier::{PriorityQueue, UrlDedup};
@@ -26,10 +27,10 @@ use scrapix_parser::HtmlParserBuilder;
 
 /// Generate random URLs
 fn generate_urls(count: usize, domain_count: usize) -> Vec<String> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..count)
         .map(|_| {
-            let domain_id = rng.gen_range(0..domain_count);
+            let domain_id = rng.random_range(0..domain_count);
             let path: String = (0..20).map(|_| rng.sample(Alphanumeric) as char).collect();
             format!("https://domain{}.example.com/{}", domain_id, path)
         })

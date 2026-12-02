@@ -4,7 +4,7 @@
 # across restarts (Redis-backed frontier; see docs/deployment/self-hosting.mdx).
 services:
   meilisearch:
-    image: getmeili/meilisearch:v1.31.0
+    image: getmeili/meilisearch:v1.59.0
     environment:
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
       MEILI_ENV: production

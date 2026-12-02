@@ -19,6 +19,29 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   Scrapix does not try to get past the protection: the site's owner has to
   allowlist the crawler.
 
+### Changed
+
+- **Minimum Rust is 1.95** (was 1.88): the upgraded crates need it
+  (`parking_lot` 0.13, `sqlx` 0.9). Build from source with Rust 1.95 or newer.
+- **Dependencies upgraded.** Rust crates move to their latest releases,
+  majors included: reqwest 0.13, async-openai 0.43, sqlx 0.9, redis 1.8,
+  meilisearch-sdk 0.33, clickhouse 0.15, scraper 0.29, chromiumoxide 0.9,
+  hickory-resolver 0.26, rdkafka 0.40, rocksdb 0.25, tower-http 0.7,
+  axum-extra 0.12, rmcp 3, thiserror 2, rand 0.10 and others;
+  quick-xml stays on 0.37 and utoipa on 5. Behaviour is kept: the
+  OpenAI-compatible chat call keeps its retry policy (5xx and rate-limit 429 retried for up to
+  60 s), ClickHouse rows still use plain `RowBinary` (schema validation
+  off), the DNS resolver still uses Google Public DNS and the browser
+  still blocks link-local URLs with the same patterns. Language detection
+  now also recognises Welsh (`cy`). regex 1.13 fixed non-leftmost match
+  offsets, so on a Markdown line where a link sits inside an image source
+  or a link title (`[![](a [b](c)d](e)`), the outer link is the one
+  rewritten now. The SDKs' dev tooling (vitest 5,
+  tsup 9, pytest 9, mypy 2, ruff, datamodel-code-generator), the GitHub
+  Actions and the Docker images (Rust 1.100 builder, Meilisearch v1.59,
+  Redpanda v25.3.18, Prometheus v2.55.1, Grafana 10.4.19) are upgraded
+  too. The SDKs' runtime dependencies and supported Node/Python versions
+  are unchanged.
 ## [0.6.0] - 2026-11-26
 
 ### Added

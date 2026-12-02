@@ -548,9 +548,13 @@ impl std::fmt::Debug for ClickHouseStorage {
 
 impl ClickHouseStorage {
     pub async fn new(config: ClickHouseConfig) -> Result<Self, ClickHouseError> {
+        // Validation off: rows go over plain `RowBinary`, as before
+        // clickhouse 0.14, which made schema validation (and an extra
+        // metadata query per insert) the default and panics on a mismatch.
         let mut client = Client::default()
             .with_url(&config.url)
-            .with_database(&config.database);
+            .with_database(&config.database)
+            .with_validation(false);
 
         if let Some(ref user) = config.username {
             client = client.with_user(user);
@@ -805,7 +809,7 @@ impl ClickHouseStorage {
         }
 
         let table = self.table_name("request_events");
-        let mut insert = self.client.insert(&table)?;
+        let mut insert = self.client.insert::<RequestEvent>(&table).await?;
         for event in &events {
             insert.write(event).await?;
         }
@@ -821,7 +825,7 @@ impl ClickHouseStorage {
         }
 
         let table = self.table_name("job_events");
-        let mut insert = self.client.insert(&table)?;
+        let mut insert = self.client.insert::<JobEvent>(&table).await?;
         for event in &events {
             insert.write(event).await?;
         }
@@ -840,7 +844,7 @@ impl ClickHouseStorage {
         }
 
         let table = self.table_name("ai_usage_events");
-        let mut insert = self.client.insert(&table)?;
+        let mut insert = self.client.insert::<AiUsageEvent>(&table).await?;
         for event in &events {
             insert.write(event).await?;
         }
@@ -856,7 +860,7 @@ impl ClickHouseStorage {
         }
 
         let table = self.table_name("page_events");
-        let mut insert = self.client.insert(&table)?;
+        let mut insert = self.client.insert::<PageEvent>(&table).await?;
         for event in &events {
             insert.write(event).await?;
         }

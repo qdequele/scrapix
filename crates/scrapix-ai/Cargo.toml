@@ -15,9 +15,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-# OpenAI client
-async-openai = { workspace = true }
-# Backoff policy handed to async-openai, and the Lumen call's own retry loop
+# OpenAI chat types, config and errors (the HTTP call is ours)
+async-openai = { workspace = true, features = ["chat-completion"] }
+# Retry loop of the chat call
 backoff = { workspace = true, features = ["tokio"] }
 # `Config::api_key` returns async-openai's secrecy type
 secrecy = { workspace = true }
