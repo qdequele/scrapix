@@ -21,6 +21,8 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ### Changed
 
+- **Minimum Rust is 1.95** (was 1.88): the upgraded crates need it
+  (`parking_lot` 0.13, `sqlx` 0.9). Build from source with Rust 1.95 or newer.
 - **Dependencies upgraded.** Rust crates move to their latest releases,
   majors included: reqwest 0.13, async-openai 0.43, sqlx 0.9, redis 1.8,
   meilisearch-sdk 0.33, clickhouse 0.15, scraper 0.29, chromiumoxide 0.9,
