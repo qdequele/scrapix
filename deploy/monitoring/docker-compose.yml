@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   prometheus:
-    image: prom/prometheus:v2.51.0
+    image: prom/prometheus:v2.55.1
     container_name: scrapix-prometheus
     ports:
       - "9091:9090"
@@ -22,7 +22,7 @@ services:
       - scrapix-monitoring
 
   grafana:
-    image: grafana/grafana:10.3.0
+    image: grafana/grafana:10.4.19
     container_name: scrapix-grafana
     ports:
       - "3000:3000"
@@ -43,7 +43,7 @@ services:
       - scrapix-monitoring
 
   alertmanager:
-    image: prom/alertmanager:v0.27.0
+    image: prom/alertmanager:v0.35.1
     container_name: scrapix-alertmanager
     ports:
       - "9093:9093"

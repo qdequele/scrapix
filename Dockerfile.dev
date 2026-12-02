@@ -11,7 +11,7 @@
 # Usage:  docker compose watch
 # =============================================================================
 
-FROM rust:1.93-bookworm
+FROM rust:1.100-bookworm
 WORKDIR /app
 
 # Install build dependencies for rdkafka (cmake, libsasl2) + cargo-watch
