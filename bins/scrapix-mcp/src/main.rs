@@ -90,6 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,  // no filters
         false, // include tool descriptions
         false, // include parameter descriptions
+        false, // verify TLS certificates
     );
     server.load_openapi_spec()?;
 

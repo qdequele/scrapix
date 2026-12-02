@@ -9321,13 +9321,13 @@ mod tests {
         };
 
         let rails = format!("t_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {rails}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {rails}")))
             .execute(&admin)
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE {rails}.schema_migrations (version text)"
-        ))
+        )))
         .execute(&admin)
         .await
         .unwrap();
@@ -9341,7 +9341,7 @@ mod tests {
 
         // Control: an empty database of its own is accepted and migrated.
         let own = format!("t_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {own}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {own}")))
             .execute(&admin)
             .await
             .unwrap();

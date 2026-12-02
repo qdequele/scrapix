@@ -118,7 +118,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::Sha256;
@@ -539,8 +539,8 @@ fn apply_auth(
 
 /// `sha256=<hex hmac-sha256(body, secret)>` — webhook and lab-event signatures.
 pub(crate) fn sign_sha256(secret: &[u8], body: &[u8]) -> String {
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC-SHA256 accepts any key length");
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret)
+        .expect("HMAC-SHA256 accepts any key length");
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -810,7 +810,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/hook"))
             .respond_with(move |req: &Request| {
-                let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+                let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
                 mac.update(&req.body);
                 let expected = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
                 let got = req

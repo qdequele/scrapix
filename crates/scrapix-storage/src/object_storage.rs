@@ -389,7 +389,7 @@ impl S3Storage {
             bucket
         };
 
-        Ok(bucket)
+        Ok(*bucket)
     }
 
     /// Get the full key with optional prefix.

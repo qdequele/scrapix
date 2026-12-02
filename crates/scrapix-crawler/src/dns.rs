@@ -6,14 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hickory_resolver::config::{ResolveHosts, ResolverConfig};
-use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::config::{ResolveHosts, ResolverConfig, GOOGLE};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::Resolver;
 use parking_lot::RwLock;
 use tracing::{debug, instrument};
 
 /// Type alias for the Tokio-based resolver
-pub type TokioResolver = Resolver<TokioConnectionProvider>;
+pub type TokioResolver = Resolver<TokioRuntimeProvider>;
 
 use scrapix_core::{Result, ScrapixError};
 
@@ -63,14 +63,13 @@ pub struct CachingDnsResolver {
 impl CachingDnsResolver {
     /// Create a new DNS resolver
     pub fn new(config: DnsConfig) -> Result<Self> {
-        let resolver_config = if config.use_system_dns {
-            ResolverConfig::default()
-        } else {
-            ResolverConfig::google()
-        };
+        // Google Public DNS either way: hickory 0.25's `ResolverConfig::default()`
+        // (the `use_system_dns` branch) was Google's servers too. 0.26's
+        // default has no name servers, so it is spelled out.
+        let resolver_config = ResolverConfig::udp_and_tcp(&GOOGLE);
 
         let mut builder =
-            Resolver::builder_with_config(resolver_config, TokioConnectionProvider::default());
+            Resolver::builder_with_config(resolver_config, TokioRuntimeProvider::default());
 
         // Configure resolver options
         let opts = builder.options_mut();
@@ -79,7 +78,9 @@ impl CachingDnsResolver {
         opts.positive_min_ttl = Some(config.cache_ttl);
         opts.negative_min_ttl = Some(config.negative_cache_ttl);
 
-        let resolver = builder.build();
+        let resolver = builder
+            .build()
+            .map_err(|e| ScrapixError::Crawl(format!("DNS resolver setup failed: {e}")))?;
 
         Ok(Self {
             config,

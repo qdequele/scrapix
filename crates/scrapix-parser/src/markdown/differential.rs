@@ -952,22 +952,22 @@ fn links_are_rewritten_as_before() {
     eprintln!("{} lines with a link, {plain} of them plain", lines.len());
 }
 
-/// The regex engine does not return the leftmost match on these lines: a
-/// matcher written from the pattern would, and change the Markdown. They
-/// are why only plain lines skip the regex. If this test fails after a
-/// `regex` upgrade, the engine changed what it matches: the Markdown of
-/// such lines changes with it, whatever this module does.
+/// On these lines regex 1.12 did not return the leftmost match (it found
+/// the inner link); regex 1.13.1 fixed those offsets and returns the
+/// leftmost-first match, the whole line. Only plain lines skip the regex,
+/// so the Markdown of such lines follows the engine: if this test fails
+/// after a `regex` upgrade, what it matches changed again.
 #[test]
-fn the_link_regex_is_not_leftmost_on_lines_that_are_not_plain() {
+fn the_link_regex_is_leftmost_on_lines_that_are_not_plain() {
     let anchored = Regex::new(&format!("^(?:{})", link_regex().as_str())).unwrap();
-    for (line, found) in [
+    for line in [
         // An image whose source holds a link.
-        ("[![](a [b](c)d](e)", "[b](c)"),
+        "[![](a [b](c)d](e)",
         // A title that holds a link.
-        ("[a](x \"t [b](c) u\")", "[b](c)"),
+        "[a](x \"t [b](c) u\")",
     ] {
         assert_eq!(anchored.find(line).map(|m| m.as_str()), Some(line));
-        assert_eq!(link_regex().find(line).map(|m| m.as_str()), Some(found));
+        assert_eq!(link_regex().find(line).map(|m| m.as_str()), Some(line));
     }
 }
 

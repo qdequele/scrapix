@@ -75,13 +75,13 @@ tracing-subscriber = { workspace = true }
 async-trait = { workspace = true }
 
 # Credential validation (API keys, OAuth Bearer tokens, session JWTs)
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "sqlite", "uuid", "chrono", "tls-rustls", "migrate"] }
-sha2 = "0.10"
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "sqlite", "uuid", "chrono", "tls-rustls", "migrate"] }
+sha2 = "0.11"
 hex = "0.4"
-axum-extra = { version = "0.10", features = ["cookie"] }
+axum-extra = { version = "0.12", features = ["cookie"] }
 subtle = "2.6"
 
-hmac = "0.12"
+hmac = "0.13"
 
 # OpenAPI
 utoipa = { workspace = true, features = ["axum_extras"] }
@@ -92,4 +92,4 @@ scrapix-lab = { path = "../../crates/scrapix-lab", features = ["testing"] }
 wiremock = { workspace = true }
 tower = { workspace = true }
 tempfile = "3"
-jsonschema = { version = "0.45", default-features = false }
+jsonschema = { version = "0.64", default-features = false }

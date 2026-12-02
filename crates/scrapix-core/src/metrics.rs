@@ -348,7 +348,7 @@ mod tests {
             .flat_map(|m| {
                 m.get_label()
                     .iter()
-                    .map(|l| l.get_value().to_string())
+                    .map(|l| l.value().to_string())
                     .collect::<Vec<_>>()
             })
             .collect()

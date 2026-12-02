@@ -7,17 +7,18 @@
 //! - Priority queue operations
 //! - Partitioned deduplication at scale
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use rand::distributions::Alphanumeric;
-use rand::Rng;
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use rand::distr::Alphanumeric;
+use rand::RngExt;
 use scrapix_frontier::{MultiLevelPriorityQueue, PartitionedUrlDedup, PriorityQueue, UrlDedup};
+use std::hint::black_box;
 
 /// Generate random URLs for benchmarking
 fn generate_urls(count: usize, domain_count: usize) -> Vec<String> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..count)
         .map(|_| {
-            let domain_id = rng.gen_range(0..domain_count);
+            let domain_id = rng.random_range(0..domain_count);
             let path: String = (0..20).map(|_| rng.sample(Alphanumeric) as char).collect();
             format!("https://domain{}.example.com/{}", domain_id, path)
         })
@@ -26,11 +27,11 @@ fn generate_urls(count: usize, domain_count: usize) -> Vec<String> {
 
 /// Generate CrawlUrl instances for queue benchmarks
 fn generate_crawl_urls(count: usize) -> Vec<scrapix_core::CrawlUrl> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..count)
         .map(|i| {
-            let depth = rng.gen_range(0..10);
-            let priority = rng.gen_range(-5..15);
+            let depth = rng.random_range(0..10);
+            let priority = rng.random_range(-5..15);
             scrapix_core::CrawlUrl::new(format!("https://example.com/page/{}", i), depth)
                 .with_priority(priority)
         })

@@ -95,6 +95,7 @@ fn lang_to_iso_639_1(lang: Lang) -> String {
         Lang::Cat => "ca",
         Lang::Ces => "cs",
         Lang::Cmn => "zh",
+        Lang::Cym => "cy",
         Lang::Dan => "da",
         Lang::Deu => "de",
         Lang::Ell => "el",

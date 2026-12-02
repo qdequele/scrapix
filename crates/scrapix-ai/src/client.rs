@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tiktoken_rs::{get_bpe_from_model, CoreBPE};
+use tiktoken_rs::{bpe_for_model, CoreBPE};
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tracing::{debug, info, instrument, warn};
@@ -53,7 +53,9 @@ impl AiClientError {
     /// with one.
     fn api_error(&self) -> Option<&async_openai::error::ApiError> {
         match self {
-            AiClientError::OpenAI(async_openai::error::OpenAIError::ApiError(e)) => Some(e),
+            AiClientError::OpenAI(async_openai::error::OpenAIError::ApiError(e)) => {
+                Some(&e.api_error)
+            }
             _ => None,
         }
     }
@@ -382,14 +384,15 @@ impl AiClient {
 
     /// Get a tokenizer for a specific model.
     /// Uses gpt-4 tokenizer as a reasonable approximation for all models.
-    pub fn get_tokenizer(model: &str) -> Result<CoreBPE, AiClientError> {
+    /// tiktoken-rs builds each tokenizer once and shares it.
+    pub fn get_tokenizer(model: &str) -> Result<&'static CoreBPE, AiClientError> {
         let tiktoken_model = match model {
             m if m.starts_with("gpt-4") || m.starts_with("gpt-5") => "gpt-4",
             m if m.starts_with("gpt-3.5") => "gpt-3.5-turbo",
             _ => "gpt-4", // Default to gpt-4 tokenizer for non-OpenAI models
         };
 
-        get_bpe_from_model(tiktoken_model).map_err(|e| AiClientError::TokenizerError(e.to_string()))
+        bpe_for_model(tiktoken_model).map_err(|e| AiClientError::TokenizerError(e.to_string()))
     }
 
     /// Count tokens in a text for a specific model
@@ -412,7 +415,7 @@ impl AiClient {
         }
 
         let truncated_tokens: Vec<u32> = tokens.into_iter().take(max_tokens).collect();
-        bpe.decode(truncated_tokens)
+        bpe.decode(&truncated_tokens)
             .map_err(|e| AiClientError::TokenizerError(e.to_string()))
     }
 

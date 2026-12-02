@@ -595,7 +595,7 @@ pub(crate) async fn test_empty_pg_pool() -> Option<sqlx::PgPool> {
     let url = std::env::var("JOBSTORE_TEST_DATABASE_URL").ok()?;
     let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
     let admin = sqlx::PgPool::connect(&url).await.ok()?;
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .ok()?;
@@ -606,7 +606,7 @@ pub(crate) async fn test_empty_pg_pool() -> Option<sqlx::PgPool> {
             move |conn, _| {
                 let schema = schema.clone();
                 Box::pin(async move {
-                    sqlx::query(&format!("SET search_path TO {schema}"))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
                         .execute(conn)
                         .await?;
                     Ok(())

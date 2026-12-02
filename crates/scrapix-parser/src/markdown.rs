@@ -201,10 +201,10 @@ fn link_regex() -> &'static Regex {
 /// (no image) or a single `[`. Then a link text cannot hold an image or a
 /// `]`, and a target cannot hold a quoted `)`: each `[` has at most one way
 /// to be a link, ending at the first `)` after its `](`, so there is one
-/// set of matches whatever the order they are searched in. That matters:
-/// on the other lines the regex engine (regex 1.12) does not always return
-/// the leftmost match (in `[![](a [b](c)d](e)` it finds `[b](c)`), and the
-/// Markdown has to stay what it was.
+/// set of matches whatever the order they are searched in. On the other
+/// lines the matches depend on the engine: regex 1.12 did not always return
+/// the leftmost match (in `[![](a [b](c)d](e)` it found `[b](c)`), regex
+/// 1.13.1 does, so their Markdown follows the regex engine.
 fn push_rewritten_links(out: &mut String, line: &str, base: &url::Url) {
     let plain = !line.contains('"')
         && (!line.contains("![") || line.bytes().filter(|&b| b == b'[').count() == 1);

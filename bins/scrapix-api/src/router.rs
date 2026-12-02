@@ -52,7 +52,7 @@ fn trace_layer() -> TraceLayer<
 }
 
 /// Smallest response body worth compressing.
-const COMPRESSION_MIN_BYTES: u16 = 1024;
+const COMPRESSION_MIN_BYTES: u64 = 1024;
 
 /// Whether a response may be compressed: a body of at least
 /// [`COMPRESSION_MIN_BYTES`] that is not a stream of events (SSE must
@@ -360,7 +360,7 @@ mod tests {
         // The OpenAPI spec: a large JSON body.
         let (encoding, plain) = encoded("/openapi.json", None).await;
         assert_eq!(encoding, None);
-        assert!(plain.len() > usize::from(COMPRESSION_MIN_BYTES));
+        assert!(plain.len() > COMPRESSION_MIN_BYTES as usize);
         serde_json::from_slice::<serde_json::Value>(&plain).unwrap();
 
         let (encoding, gzipped) = encoded("/openapi.json", Some("gzip")).await;
@@ -378,7 +378,7 @@ mod tests {
     async fn small_responses_are_not_compressed() {
         let (encoding, body) = encoded("/health", Some("gzip")).await;
         assert_eq!(encoding, None);
-        assert!(body.len() < usize::from(COMPRESSION_MIN_BYTES));
+        assert!(body.len() < COMPRESSION_MIN_BYTES as usize);
         serde_json::from_slice::<serde_json::Value>(&body).unwrap();
     }
 
@@ -390,7 +390,7 @@ mod tests {
         let (encoding, body) = encoded("/metrics", Some("gzip")).await;
         match encoding.as_deref() {
             Some("gzip") => assert_eq!(&body[..2], &[0x1f, 0x8b]),
-            None => assert!(body.len() < usize::from(COMPRESSION_MIN_BYTES)),
+            None => assert!(body.len() < COMPRESSION_MIN_BYTES as usize),
             other => panic!("unexpected Content-Encoding {other:?}"),
         }
     }

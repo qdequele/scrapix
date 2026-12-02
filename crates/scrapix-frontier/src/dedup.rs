@@ -42,15 +42,23 @@ pub struct UrlDedup {
     count: AtomicU64,
 }
 
+/// A Bloom filter sized for `items` at false-positive rate `fp_rate`.
+///
+/// Panics, like bloomfilter 1.x did, on `items == 0`, an `fp_rate` outside
+/// `]0, 1[` or when the OS cannot provide a random seed.
+fn new_bloom(items: usize, fp_rate: f64) -> Bloom<str> {
+    Bloom::new_for_fp_rate(items, fp_rate).expect("cannot create the URL dedup Bloom filter")
+}
+
 impl UrlDedup {
     /// Create a new URL deduplication filter
     pub fn new(config: DedupConfig) -> Self {
-        let filter = Bloom::new_for_fp_rate(config.expected_items, config.false_positive_rate);
+        let filter = new_bloom(config.expected_items, config.false_positive_rate);
 
         info!(
             expected_items = config.expected_items,
             fp_rate = config.false_positive_rate,
-            bitmap_bits = filter.number_of_bits(),
+            bitmap_bits = filter.len(),
             hash_functions = filter.number_of_hash_functions(),
             "Created URL dedup filter"
         );
@@ -138,7 +146,7 @@ impl UrlDedup {
     /// Get estimated memory usage in bytes
     pub fn memory_usage(&self) -> usize {
         let filter = self.filter.read();
-        (filter.number_of_bits() / 8) as usize
+        (filter.len() / 8) as usize
     }
 
     /// Get statistics about the filter
@@ -146,9 +154,9 @@ impl UrlDedup {
         let filter = self.filter.read();
         DedupStats {
             items_count: self.count.load(Ordering::Relaxed),
-            bitmap_bits: filter.number_of_bits(),
+            bitmap_bits: filter.len(),
             hash_functions: filter.number_of_hash_functions(),
-            estimated_memory_bytes: filter.number_of_bits() / 8,
+            estimated_memory_bytes: filter.len() / 8,
             expected_capacity: self.config.expected_items,
             target_fp_rate: self.config.false_positive_rate,
         }
@@ -157,8 +165,7 @@ impl UrlDedup {
     /// Clear the filter
     pub fn clear(&self) {
         let mut filter = self.filter.write();
-        *filter =
-            Bloom::new_for_fp_rate(self.config.expected_items, self.config.false_positive_rate);
+        *filter = new_bloom(self.config.expected_items, self.config.false_positive_rate);
         self.count.store(0, Ordering::Relaxed);
     }
 }
@@ -194,7 +201,7 @@ impl PartitionedUrlDedup {
         let items_per_partition = expected_items / partition_count + 1;
 
         let partitions: Vec<_> = (0..partition_count)
-            .map(|_| RwLock::new(Bloom::new_for_fp_rate(items_per_partition, fp_rate)))
+            .map(|_| RwLock::new(new_bloom(items_per_partition, fp_rate)))
             .collect();
 
         info!(
