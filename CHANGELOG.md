@@ -8,6 +8,18 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.157 (was 1.0.154), for RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659 (a `RawValue` that skips JSON validation, a stack
+  overflow on crafted input, and undefined behaviour on `bool` map keys).
+
+### Changed
+
+- The vendored `lab-events.schema.json` follows the Lab's (Connect's
+  `sync.collections_discovered` event), which fixes CI's Lab contract drift
+  job. No change to the events Scrapix sends.
+
 ## [0.7.0] - 2026-12-02
 
 ### Added
