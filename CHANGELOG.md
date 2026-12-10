@@ -8,6 +8,8 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-10
+
 ### Security
 
 - serde_json 1.0.157 (was 1.0.154), for RUSTSEC-2026-0649, RUSTSEC-2026-0650
@@ -651,6 +653,7 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   a crawl without `meilisearch` writes to the team's default instance. They
   document `index_strategy` instead of the legacy `replace_index`.
 
-[Unreleased]: https://github.com/qdequele/scrapix/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/qdequele/scrapix/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/qdequele/scrapix/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/qdequele/scrapix/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/qdequele/scrapix/compare/v0.5.0...v0.6.0
