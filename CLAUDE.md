@@ -44,7 +44,13 @@ workspace crates in `Cargo.lock`, the contract versions (`info.version` in
   or move one by hand.
   With `ship` ticked the run also waits for the PR's CI, merges it and
   releases, with no human step: the Lab's Admin > Deploys **Release** button
-  starts it that way.
+  starts it that way. Repository setup: Settings > Actions > General > "Allow
+  GitHub Actions to create and approve pull requests", and the
+  `RELEASE_PR_TOKEN` secret (fine-grained token or GitHub App token, Contents
+  and Pull requests read and write on this repo) so the release PR gets its own
+  `pull_request` CI run. Without the secret the PR is opened with
+  `GITHUB_TOKEN`: GitHub records an empty CI run on it that ends red (ignore
+  it) and the workflow dispatches CI on the branch, the run that counts.
 - **Contract change** (`contracts/openapi.json`, which the Lab vendors and
   builds its MCP tools from): merge and release it here, then the Lab's
   Contracts sync PR re-vendors it (or re-vendor in the Lab in the same
