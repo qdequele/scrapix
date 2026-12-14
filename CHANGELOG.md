@@ -8,6 +8,20 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ## [Unreleased]
 
+### Security
+
+- **Hosted crawls only write to the team's own Meilisearch instances.** A
+  crawl's `meilisearch.url` that is not one of the account's instances in
+  the Lab is now refused (`400 validation_error`) even with a
+  `meilisearch.api_key`. Before, a URL with a key was used as is, so a
+  tenant could make the engine connect to loopback or private services of
+  its host (`http://127.0.0.1:7700`, ...) and read their status back from
+  `GET /job/{id}/results` (SSRF). This covers `POST /crawl`, `/crawl/sync`,
+  `/crawl/bulk` and the Lab's saved-config triggers. A job's results are
+  also read only from an instance of the account, so a job created before
+  this fix is not read from the URL it named. Standalone is unchanged: the
+  operator's `meilisearch.url` can be any address.
+
 ## [0.7.1] - 2026-12-10
 
 ### Security
