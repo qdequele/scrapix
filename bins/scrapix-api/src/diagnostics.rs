@@ -31,8 +31,8 @@ const MAX_RECENT_ERRORS: usize = 1000;
 /// System stats response
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub(crate) struct SystemStatsResponse {
-    /// The engine's own Meilisearch (standalone); omitted for an account,
-    /// whose Meilisearch is resolved per account.
+    /// The engine's own Meilisearch (standalone); omitted for a hosted
+    /// caller, whose Meilisearch is its project's.
     meilisearch: Option<MeilisearchStats>,
     jobs: JobSummary,
     diagnostics: DiagnosticsStats,
@@ -225,7 +225,7 @@ fn visible(scope: Option<&str>, owner: Option<&str>) -> bool {
 /// System stats
 ///
 /// Jobs, recent errors and domain counters since API startup, for the
-/// caller's account (every account with the standalone admin key).
+/// caller's tenant (every tenant with the standalone admin key).
 #[utoipa::path(get, path = "/stats", tag = "health", responses((status = 200, body = SystemStatsResponse), (status = 401, body = crate::ApiError)), security(("api_key" = [])))]
 pub(crate) async fn handle_stats(
     State(state): State<Arc<AppState>>,
@@ -289,7 +289,7 @@ pub(crate) async fn handle_stats(
 
 /// Recent errors
 ///
-/// The last failed pages of the caller's jobs (every account's with the
+/// The last failed pages of the caller's jobs (every tenant's with the
 /// standalone admin key), most recent first.
 #[utoipa::path(get, path = "/errors", tag = "health", params(ErrorsQuery), responses((status = 200, body = ErrorsResponse), (status = 401, body = crate::ApiError)), security(("api_key" = [])))]
 pub(crate) async fn handle_errors(
@@ -334,7 +334,7 @@ pub(crate) async fn handle_errors(
 
 /// Domain stats
 ///
-/// Per-domain request counters of the caller's jobs (every account's with
+/// Per-domain request counters of the caller's jobs (every tenant's with
 /// the standalone admin key), busiest first.
 #[utoipa::path(get, path = "/domains", tag = "health", params(DomainsQuery), responses((status = 200, body = DomainsResponse), (status = 401, body = crate::ApiError)), security(("api_key" = [])))]
 pub(crate) async fn handle_domains(

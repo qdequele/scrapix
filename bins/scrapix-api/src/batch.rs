@@ -218,7 +218,7 @@ fn redacted_options(options: &Map<String, Value>) -> Value {
 /// with `GET /job/{id}/results`, cancel with `DELETE /job/{id}`. A URL that
 /// fails is reported as a result with `success: false` and an `error`; it
 /// does not fail the batch. Usage is reported like `/scrape`, per URL
-/// scraped. Refused when the account's balance is gone; once a URL finds it
+/// scraped. Refused when the project's balance is gone; once a URL finds it
 /// gone, the remaining URLs are skipped with `insufficient_credits`.
 #[utoipa::path(
     post,
@@ -228,7 +228,7 @@ fn redacted_options(options: &Map<String, Value>) -> Value {
     responses(
         (status = 200, body = BatchScrapeResponse),
         (status = 400, body = ApiError),
-        (status = 402, description = "The account's credit balance is exhausted", body = ApiError),
+        (status = 402, description = "The project cannot spend: its team's credits are used up", body = ApiError),
         (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError)
     ),
     security(("api_key" = []))

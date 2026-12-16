@@ -64,11 +64,11 @@ fn query_error(pipe: &'static str) -> impl FnOnce(ClickHouseError) -> ApiError {
     params(
         ("hours" = Option<u32>, Query, description = "Look-back window in hours (default 24)"),
         ("limit" = Option<u32>, Query, description = "Maximum rows (default 20)"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -88,12 +88,12 @@ pub(crate) async fn top_domains(p: Pipe<'_>) -> Result<Value, ApiError> {
     params(
         ("domain" = String, Query, description = "Domain"),
         ("hours" = Option<u32>, Query, description = "Look-back window in hours (default 24)"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
         (status = 400, description = "`domain` is missing", body = ApiError),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -113,11 +113,11 @@ pub(crate) async fn domain_stats(p: Pipe<'_>) -> Result<Value, ApiError> {
     tag = "analytics",
     params(
         ("hours" = Option<u32>, Query, description = "Look-back window in hours (default 24)"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -159,11 +159,11 @@ pub(crate) async fn hourly_stats(p: Pipe<'_>) -> Result<Value, ApiError> {
     tag = "analytics",
     params(
         ("days" = Option<u32>, Query, description = "Look-back window in days (default 30)"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -205,11 +205,11 @@ pub(crate) async fn daily_stats(p: Pipe<'_>) -> Result<Value, ApiError> {
     tag = "analytics",
     params(
         ("hours" = Option<u32>, Query, description = "Look-back window in hours (default 24)"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -244,12 +244,12 @@ pub(crate) async fn error_distribution(p: Pipe<'_>) -> Result<Value, ApiError> {
     tag = "analytics",
     params(
         ("job_id" = String, Query, description = "Job ID"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
         (status = 400, description = "`job_id` is missing", body = ApiError),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -300,11 +300,11 @@ pub(crate) async fn job_stats(p: Pipe<'_>) -> Result<Value, ApiError> {
     tag = "analytics",
     params(
         ("hours" = Option<u32>, Query, description = "Look-back window in hours (default 24)"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -352,11 +352,11 @@ pub(crate) async fn kpis(p: Pipe<'_>) -> Result<Value, ApiError> {
     tag = "analytics",
     params(
         ("hours" = Option<u32>, Query, description = "Look-back window in hours (default 24)"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -398,12 +398,12 @@ pub(crate) async fn ai_usage(p: Pipe<'_>) -> Result<Value, ApiError> {
     params(
         ("job_id" = String, Query, description = "Job ID"),
         ("limit" = Option<u32>, Query, description = "Maximum rows (default 100)"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
         (status = 400, description = "`job_id` is missing", body = ApiError),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -447,12 +447,12 @@ pub(crate) async fn job_timeline(p: Pipe<'_>) -> Result<Value, ApiError> {
     tag = "analytics",
     params(
         ("job_id" = String, Query, description = "Job ID"),
-        ("account_id" = Option<String>, Query, description = "Account filter; hosted callers may only name their own account")
+        ("account_id" = Option<String>, Query, description = "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
         (status = 400, description = "`job_id` is missing", body = ApiError),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -482,19 +482,19 @@ pub(crate) async fn job_event_summary(p: Pipe<'_>) -> Result<Value, ApiError> {
     Ok(p.respond(meta, data))
 }
 
-/// Usage summary for one account (an all-zeros row when it has no data).
+/// Usage summary for one tenant (hosted: a project) (an all-zeros row when it has no data).
 #[utoipa::path(
     get,
     path = "/analytics/v0/pipes/account_usage.json",
     tag = "analytics",
     params(
-        ("account_id" = Option<String>, Query, description = "Defaults to the caller's account; required with the standalone admin key"),
+        ("account_id" = Option<String>, Query, description = "Defaults to the caller's tenant (hosted: its project); required with the standalone admin key"),
         ("hours" = Option<u32>, Query, description = "Look-back window in hours (default 24)")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 400, description = "No account: the admin key must pass `account_id`", body = ApiError),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 400, description = "No tenant: the admin key must pass `account_id`", body = ApiError),
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -526,19 +526,19 @@ pub(crate) async fn account_usage(p: Pipe<'_>) -> Result<Value, ApiError> {
     Ok(p.respond(meta, data))
 }
 
-/// Daily usage for one account.
+/// Daily usage for one tenant (hosted: a project).
 #[utoipa::path(
     get,
     path = "/analytics/v0/pipes/account_daily_usage.json",
     tag = "analytics",
     params(
-        ("account_id" = Option<String>, Query, description = "Defaults to the caller's account; required with the standalone admin key"),
+        ("account_id" = Option<String>, Query, description = "Defaults to the caller's tenant (hosted: its project); required with the standalone admin key"),
         ("days" = Option<u32>, Query, description = "Look-back window in days (default 30)")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 400, description = "No account: the admin key must pass `account_id`", body = ApiError),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 400, description = "No tenant: the admin key must pass `account_id`", body = ApiError),
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -566,19 +566,19 @@ pub(crate) async fn account_daily_usage(p: Pipe<'_>) -> Result<Value, ApiError> 
     Ok(p.respond(meta, data))
 }
 
-/// Daily usage per operation (scrape/map/crawl) for one account.
+/// Daily usage per operation (scrape/map/crawl) for one tenant (hosted: a project).
 #[utoipa::path(
     get,
     path = "/analytics/v0/pipes/account_daily_usage_by_operation.json",
     tag = "analytics",
     params(
-        ("account_id" = Option<String>, Query, description = "Defaults to the caller's account; required with the standalone admin key"),
+        ("account_id" = Option<String>, Query, description = "Defaults to the caller's tenant (hosted: its project); required with the standalone admin key"),
         ("days" = Option<u32>, Query, description = "Look-back window in days (default 30)")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 400, description = "No account: the admin key must pass `account_id`", body = ApiError),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 400, description = "No tenant: the admin key must pass `account_id`", body = ApiError),
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -607,19 +607,19 @@ pub(crate) async fn account_daily_usage_by_operation(p: Pipe<'_>) -> Result<Valu
     Ok(p.respond(meta, data))
 }
 
-/// Usage per API key for one account.
+/// Usage per API key for one tenant (hosted: a project).
 #[utoipa::path(
     get,
     path = "/analytics/v0/pipes/api_key_usage.json",
     tag = "analytics",
     params(
-        ("account_id" = Option<String>, Query, description = "Defaults to the caller's account; required with the standalone admin key"),
+        ("account_id" = Option<String>, Query, description = "Defaults to the caller's tenant (hosted: its project); required with the standalone admin key"),
         ("hours" = Option<u32>, Query, description = "Look-back window in hours (default 24)")
     ),
     responses(
         (status = 200, description = "Tinybird envelope: meta, data, rows, statistics"),
-        (status = 400, description = "No account: the admin key must pass `account_id`", body = ApiError),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 400, description = "No tenant: the admin key must pass `account_id`", body = ApiError),
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]

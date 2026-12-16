@@ -421,7 +421,7 @@ fn token_count(model: &str) -> impl Fn(&str) -> usize + '_ {
         (status = 400, body = ApiError),
         (status = 402, description = "Not enough credits", body = ApiError),
         (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError),
-        (status = 503, description = "No AI provider is configured on the server (hosted: no AI for this account)", body = ApiError)
+        (status = 503, description = "No AI provider is configured on the server (hosted: no AI for this project)", body = ApiError)
     ),
     security(("api_key" = []))
 )]

@@ -66,7 +66,9 @@ pub struct CrawlConfig {
     #[serde(default)]
     pub features: FeaturesConfig,
 
-    /// Meilisearch settings (optional — resolved from account's default engine when empty)
+    /// Meilisearch settings. Hosted: optional, and the crawl indexes into
+    /// its project's Meilisearch; a `url` naming another instance is
+    /// refused (400 `validation_error`).
     #[serde(default)]
     pub meilisearch: MeilisearchConfig,
 
@@ -730,7 +732,8 @@ pub struct AiExtractionConfig {
 /// Meilisearch configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Validate, utoipa::ToSchema)]
 pub struct MeilisearchConfig {
-    /// Meilisearch URL
+    /// Meilisearch URL. Hosted: leave it out, or name the project's own
+    /// Meilisearch; any other URL is refused.
     #[validate(url)]
     pub url: String,
 

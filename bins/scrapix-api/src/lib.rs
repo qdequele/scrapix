@@ -6379,7 +6379,7 @@ fn search_timeout() -> ApiError {
     )
 }
 
-/// Proxy search to the account's default Meilisearch engine.
+/// Proxy search to the project's Meilisearch.
 #[utoipa::path(post, path = "/search", tag = "search", request_body = SearchRequest, responses((status = 200, description = "Meilisearch search results"), (status = 400, body = ApiError), (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError)), security(("api_key" = [])))]
 async fn search_url(
     State(state): State<Arc<AppState>>,

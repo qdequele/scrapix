@@ -308,7 +308,7 @@ async fn prepare<'a>(
     tag = "analytics",
     responses(
         (status = 200, body = Vec<PipeInfo>),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
