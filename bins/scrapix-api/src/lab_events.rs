@@ -19,7 +19,9 @@ pub struct LabEvent {
     #[serde(rename = "type")]
     pub kind: String,
     pub occurred_at: DateTime<Utc>,
-    pub account_id: String,
+    /// The tenant: the Lab project the event belongs to (the Lab takes the
+    /// team from it).
+    pub project_id: String,
     pub api_key_id: Option<String>,
     pub product: String,
     pub data: Value,
@@ -28,7 +30,7 @@ pub struct LabEvent {
 fn event(
     id: Uuid,
     kind: &str,
-    account_id: &str,
+    project_id: &str,
     api_key_id: Option<&str>,
     data: Value,
 ) -> LabEvent {
@@ -36,7 +38,7 @@ fn event(
         id,
         kind: kind.to_string(),
         occurred_at: Utc::now(),
-        account_id: account_id.to_string(),
+        project_id: project_id.to_string(),
         api_key_id: api_key_id.map(str::to_string),
         product: PRODUCT.to_string(),
         data,
@@ -57,20 +59,10 @@ fn strip_control_chars(s: &str) -> String {
 /// pass through.
 const PROVIDER_COST_MICRO_USD: i64 = 0;
 
-/// `credits` is the pre-v2 price of this usage (`crate::legacy_credits`),
-/// authoritative for product `scrapix` during the contract v2 transition
-/// release: the Lab debits it and stores the `units` without pricing them.
-/// Remove the parameter (and `legacy_credits`) next release.
-fn usage_data(
-    operation: &str,
-    credits: i64,
-    units: Value,
-    description: String,
-    job_id: Option<&str>,
-) -> Value {
+/// A `usage.recorded` event's data: raw units, which the Lab prices.
+fn usage_data(operation: &str, units: Value, description: String, job_id: Option<&str>) -> Value {
     let mut d = json!({
         "operation": operation,
-        "credits": credits.max(0),
         "units": units,
         "provider_cost_micro_usd": PROVIDER_COST_MICRO_USD,
         "description": strip_control_chars(&description),
@@ -82,13 +74,11 @@ fn usage_data(
 }
 
 impl LabEvent {
-    /// One `usage.recorded` event; `credits` is the pre-v2 price (see
-    /// `usage_data`).
+    /// One `usage.recorded` event of `project_id`.
     pub fn usage(
-        account_id: &str,
+        project_id: &str,
         api_key_id: Option<&str>,
         operation: &str,
-        credits: i64,
         units: Value,
         description: String,
         job_id: Option<&str>,
@@ -96,18 +86,16 @@ impl LabEvent {
         event(
             Uuid::now_v7(),
             "usage.recorded",
-            account_id,
+            project_id,
             api_key_id,
-            usage_data(operation, credits, units, description, job_id),
+            usage_data(operation, units, description, job_id),
         )
     }
 
-    /// The one usage event of a terminal crawl; `credits` is the pre-v2
-    /// price (see `usage_data`).
+    /// The one usage event of a terminal crawl.
     pub fn crawl_final_usage(
         job_id: &str,
-        account_id: &str,
-        credits: i64,
+        project_id: &str,
         units: Value,
         description: String,
     ) -> Self {
@@ -115,28 +103,28 @@ impl LabEvent {
         event(
             id,
             "usage.recorded",
-            account_id,
+            project_id,
             None,
-            usage_data("crawl", credits, units, description, Some(job_id)),
+            usage_data("crawl", units, description, Some(job_id)),
         )
     }
 
-    fn lifecycle(kind: &str, job_id: &str, account_id: &str, data: Value) -> Self {
+    fn lifecycle(kind: &str, job_id: &str, project_id: &str, data: Value) -> Self {
         let id = Uuid::new_v5(&LAB_NAMESPACE, format!("job:{job_id}:lifecycle").as_bytes());
-        event(id, kind, account_id, None, data)
+        event(id, kind, project_id, None, data)
     }
 
-    pub fn job_completed(job_id: &str, account_id: &str, data: Value) -> Self {
-        Self::lifecycle("job.completed", job_id, account_id, data)
+    pub fn job_completed(job_id: &str, project_id: &str, data: Value) -> Self {
+        Self::lifecycle("job.completed", job_id, project_id, data)
     }
 
-    pub fn job_failed(job_id: &str, account_id: &str, data: Value) -> Self {
-        Self::lifecycle("job.failed", job_id, account_id, data)
+    pub fn job_failed(job_id: &str, project_id: &str, data: Value) -> Self {
+        Self::lifecycle("job.failed", job_id, project_id, data)
     }
 
     /// A cancelled crawl: the job's lifecycle event, like completed/failed.
-    pub fn job_cancelled(job_id: &str, account_id: &str, data: Value) -> Self {
-        Self::lifecycle("job.cancelled", job_id, account_id, data)
+    pub fn job_cancelled(job_id: &str, project_id: &str, data: Value) -> Self {
+        Self::lifecycle("job.cancelled", job_id, project_id, data)
     }
 }
 
@@ -224,17 +212,17 @@ fn db(e: impl std::fmt::Display) -> StoreError {
 }
 
 async fn pg_insert<'e, E: sqlx::PgExecutor<'e>>(ex: E, e: &LabEvent) -> Result<(), StoreError> {
-    let account: Uuid = e
-        .account_id
+    let project: Uuid = e
+        .project_id
         .parse()
-        .map_err(|_| db(format!("invalid account_id {}", e.account_id)))?;
+        .map_err(|_| db(format!("invalid project_id {}", e.project_id)))?;
     sqlx::query(
-        "INSERT INTO lab_events (id, type, account_id, payload) \
+        "INSERT INTO lab_events (id, type, project_id, payload) \
          VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
     )
     .bind(e.id)
     .bind(&e.kind)
-    .bind(account)
+    .bind(project)
     .bind(serde_json::to_value(e).map_err(db)?)
     .execute(ex)
     .await
@@ -363,17 +351,17 @@ async fn sqlite_insert<'e, E: sqlx::SqliteExecutor<'e>>(
     e: &LabEvent,
     now: &str,
 ) -> Result<(), StoreError> {
-    let account: Uuid = e
-        .account_id
+    let project: Uuid = e
+        .project_id
         .parse()
-        .map_err(|_| db(format!("invalid account_id {}", e.account_id)))?;
+        .map_err(|_| db(format!("invalid project_id {}", e.project_id)))?;
     sqlx::query(
-        "INSERT INTO lab_events (id, type, account_id, payload, created_at, next_attempt_at) \
+        "INSERT INTO lab_events (id, type, project_id, payload, created_at, next_attempt_at) \
          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
     )
     .bind(e.id.to_string())
     .bind(&e.kind)
-    .bind(account.to_string())
+    .bind(project.to_string())
     .bind(serde_json::to_string(e).map_err(db)?)
     .bind(now)
     .bind(now)
@@ -509,7 +497,7 @@ impl Lab {
                 let units = ev.data.get("units").map(|u| u.to_string());
                 tracing::warn!(
                     event_id = %ev.id,
-                    account_id = %ev.account_id,
+                    project_id = %ev.project_id,
                     event_type = %ev.kind,
                     operation,
                     units,
@@ -642,8 +630,8 @@ mod tests {
 
     #[test]
     fn crawl_final_and_lifecycle_ids_are_deterministic_and_distinct() {
-        let a = LabEvent::crawl_final_usage("job-1", "acc", 0, json!({}), "d".into());
-        let b = LabEvent::crawl_final_usage("job-1", "acc", 0, json!({}), "x".into());
+        let a = LabEvent::crawl_final_usage("job-1", "acc", json!({}), "d".into());
+        let b = LabEvent::crawl_final_usage("job-1", "acc", json!({}), "x".into());
         assert_eq!(a.id, b.id);
         let c = LabEvent::job_completed("job-1", "acc", json!({}));
         let d = LabEvent::job_failed("job-1", "acc", json!({}));
@@ -657,7 +645,7 @@ mod tests {
         assert_ne!(a.id, c.id);
         assert_ne!(
             a.id,
-            LabEvent::crawl_final_usage("job-2", "acc", 0, json!({}), "d".into()).id
+            LabEvent::crawl_final_usage("job-2", "acc", json!({}), "d".into()).id
         );
     }
 
@@ -667,7 +655,6 @@ mod tests {
             "acc",
             Some("key"),
             "scrape",
-            1,
             json!({"pages_http": 1}),
             "https://e.com".into(),
             None,
@@ -675,10 +662,11 @@ mod tests {
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["type"], "usage.recorded");
         assert_eq!(v["product"], "scrapix");
-        assert_eq!(v["account_id"], "acc");
+        assert_eq!(v["project_id"], "acc");
+        assert!(v.get("account_id").is_none(), "the tenant is the project");
         assert_eq!(v["api_key_id"], "key");
         assert_eq!(v["data"]["operation"], "scrape");
-        assert_eq!(v["data"]["credits"], 1);
+        assert!(v["data"].get("credits").is_none(), "the Lab prices units");
         assert_eq!(v["data"]["provider_cost_micro_usd"], 0);
         assert_eq!(v["data"]["description"], "https://e.com");
         assert!(v["data"].get("job_id").is_none());
@@ -691,13 +679,12 @@ mod tests {
             "acc",
             None,
             "search",
-            2,
             json!({}),
             "Search 'a\0b\nc\u{7}d\u{9b}e' (1 credit)".into(),
             None,
         );
         assert_eq!(e.data["description"], "Search 'abcde' (1 credit)");
-        let f = LabEvent::crawl_final_usage("j", "acc", 0, json!({}), "Job\r\n j\0".into());
+        let f = LabEvent::crawl_final_usage("j", "acc", json!({}), "Job\r\n j\0".into());
         assert_eq!(f.data["description"], "Job j");
     }
 
@@ -729,7 +716,6 @@ mod tests {
                 acct,
                 Some("key_1"),
                 "scrape",
-                1,
                 json!({"pages_http": 1, "pages_browser": 0, "ai_summary": 0, "ai_extraction": 0,
                        "feature_pages": 1}),
                 "https://e.com".into(),
@@ -742,7 +728,6 @@ mod tests {
                 acct,
                 None,
                 "extract",
-                5,
                 json!({"documents": 1}),
                 "extract".into(),
                 Some("job-1"),
@@ -753,7 +738,6 @@ mod tests {
             &LabEvent::crawl_final_usage(
                 "job-1",
                 acct,
-                14,
                 json!({"pages_http":10,"pages_browser":2,"pages_ai":0,"pages_ocr":0,
                        "feature_pages":0}),
                 "Job job-1 (10 http + 2 browser pages, 0 AI-enriched)".into(),
@@ -899,32 +883,30 @@ mod tests {
         assert!(!v.is_valid(&bad), "reason is a lowercase code");
     }
 
-    /// Transition release: `credits` (the pre-v2 price, authoritative for
-    /// scrapix) travels next to the raw units; provider cost stays 0.
+    /// Usage events carry raw units only (the Lab prices them); provider
+    /// cost stays 0.
     #[test]
-    fn usage_events_carry_credits_units_and_provider_cost() {
+    fn usage_events_carry_units_and_provider_cost_and_no_credits() {
         let e = LabEvent::usage(
             "7f1c2a8e-0000-4000-8000-000000000001",
             None,
             "map",
-            crate::legacy_credits::MAP_CREDITS,
             json!({"requests": 1, "urls_found": 17}),
             "https://e.com".into(),
             None,
         );
         let v = serde_json::to_value(&e).unwrap();
-        assert_eq!(v["data"]["credits"], 2);
+        assert!(v["data"].get("credits").is_none());
         assert_eq!(v["data"]["units"], json!({"requests": 1, "urls_found": 17}));
         assert_eq!(v["data"]["provider_cost_micro_usd"], 0);
         assert_valid(&contract_validator(), &e);
         let f = LabEvent::crawl_final_usage(
             "j",
             "7f1c2a8e-0000-4000-8000-000000000001",
-            15,
             json!({"pages_http": 1}),
             "Job j".into(),
         );
-        assert_eq!(f.data["credits"], 15);
+        assert!(f.data.get("credits").is_none());
         assert_valid(&contract_validator(), &f);
     }
 
@@ -936,7 +918,6 @@ mod tests {
             acct,
             None,
             "map",
-            2,
             json!({"requests": 1}),
             "m".into(),
             None,
@@ -950,20 +931,17 @@ mod tests {
         bad["data"]["units"]["formats"] = json!(["markdown"]);
         assert!(!v.is_valid(&bad), "units are integers only");
         let mut bad = good.clone();
-        bad["data"]["credits"] = json!(-1);
-        assert!(!v.is_valid(&bad), "negative credits");
-        let mut bad = good.clone();
-        bad["data"]["credits"] = json!(1.5);
-        assert!(!v.is_valid(&bad), "credits are integers");
-        let mut bad = good.clone();
         bad["data"]["provider_cost_micro_usd"] = json!(-5);
         assert!(!v.is_valid(&bad), "negative provider cost");
         let mut bad = good.clone();
         bad["data"]["operation"] = json!("teleport");
         assert!(!v.is_valid(&bad), "unknown scrapix operation");
         let mut bad = good.clone();
-        bad["account_id"] = json!("acc");
-        assert!(!v.is_valid(&bad), "non-uuid account");
+        bad["project_id"] = json!("acc");
+        assert!(!v.is_valid(&bad), "non-uuid project");
+        let mut bad = good.clone();
+        bad.as_object_mut().unwrap().remove("project_id");
+        assert!(!v.is_valid(&bad), "no tenant");
         let mut bad = good;
         bad["type"] = json!("job.completed");
         assert!(!v.is_valid(&bad), "usage data under a job type");
@@ -972,8 +950,8 @@ mod tests {
     #[tokio::test]
     async fn memory_outbox_enqueue_is_idempotent_and_due_is_oldest_first() {
         let o = MemoryOutbox::default();
-        let e1 = LabEvent::usage("a", None, "map", 2, json!({}), "m".into(), None);
-        let e2 = LabEvent::usage("a", None, "map", 2, json!({}), "m".into(), None);
+        let e1 = LabEvent::usage("a", None, "map", json!({}), "m".into(), None);
+        let e2 = LabEvent::usage("a", None, "map", json!({}), "m".into(), None);
         o.enqueue(&[e1.clone(), e2.clone()]).await.unwrap();
         o.enqueue(std::slice::from_ref(&e1)).await.unwrap();
         let due = o.due(10).await.unwrap();
@@ -1001,7 +979,6 @@ mod tests {
             "7f1c2a8e-0000-4000-8000-000000000001",
             None,
             "map",
-            2,
             json!({}),
             "m".into(),
             None,
@@ -1029,8 +1006,8 @@ mod tests {
     /// abandon drops only undelivered events, purge removes delivered ones.
     async fn outbox_roundtrip(o: &dyn LabOutbox) {
         let acct = "7f1c2a8e-0000-4000-8000-000000000001";
-        let e = LabEvent::crawl_final_usage("j", acct, 5, json!({"pages_http":5}), "Job j".into());
-        let u = LabEvent::usage(acct, Some("k"), "map", 2, json!({}), "m".into(), None);
+        let e = LabEvent::crawl_final_usage("j", acct, json!({"pages_http":5}), "Job j".into());
+        let u = LabEvent::usage(acct, Some("k"), "map", json!({}), "m".into(), None);
         o.enqueue(std::slice::from_ref(&e)).await.unwrap();
         o.enqueue(&[e.clone(), u.clone()]).await.unwrap();
         assert_eq!(o.due(10).await.unwrap(), vec![e.clone(), u.clone()]);
@@ -1047,7 +1024,6 @@ mod tests {
             acct,
             None,
             "map",
-            2,
             json!({"requests": 1}),
             "old".into(),
             None,
@@ -1083,10 +1059,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_outbox_rejects_a_non_uuid_account_like_postgres() {
+    async fn sqlite_outbox_rejects_a_non_uuid_project_like_postgres() {
         let (_dir, pool) = crate::job_store::sqlite::test_sqlite_pool().await;
         let o = SqliteOutbox::new(pool);
-        let e = LabEvent::usage("acc", None, "map", 2, json!({}), "m".into(), None);
+        let e = LabEvent::usage("acc", None, "map", json!({}), "m".into(), None);
         assert!(o.enqueue(&[e]).await.is_err());
         assert_eq!(o.pending_stats().await.unwrap().0, 0);
     }
@@ -1095,8 +1071,8 @@ mod tests {
     /// transaction: a bad event anywhere in the batch stores none of it.
     async fn several_events_are_all_or_nothing(o: &dyn LabOutbox) {
         let acct = "7f1c2a8e-0000-4000-8000-000000000001";
-        let good = LabEvent::usage(acct, None, "map", 2, json!({}), "m".into(), None);
-        let bad = LabEvent::usage("acc", None, "map", 2, json!({}), "m".into(), None);
+        let good = LabEvent::usage(acct, None, "map", json!({}), "m".into(), None);
+        let bad = LabEvent::usage("acc", None, "map", json!({}), "m".into(), None);
         assert!(o.enqueue(&[good.clone(), bad]).await.is_err());
         assert_eq!(
             o.pending_stats().await.unwrap().0,
@@ -1129,7 +1105,7 @@ mod tests {
         let (_dir, pool) = crate::job_store::sqlite::test_sqlite_pool().await;
         let o = SqliteOutbox::new(pool.clone());
         let acct = "7f1c2a8e-0000-4000-8000-000000000001";
-        let e = LabEvent::usage(acct, None, "map", 2, json!({}), "m".into(), None);
+        let e = LabEvent::usage(acct, None, "map", json!({}), "m".into(), None);
         let next = |id: Uuid| {
             let pool = pool.clone();
             async move {
@@ -1175,7 +1151,7 @@ mod tests {
         let (_dir, pool) = crate::job_store::sqlite::test_sqlite_pool().await;
         let o = SqliteOutbox::new(pool);
         let acct = "7f1c2a8e-0000-4000-8000-000000000001";
-        let e = LabEvent::usage(acct, None, "map", 2, json!({}), "m".into(), None);
+        let e = LabEvent::usage(acct, None, "map", json!({}), "m".into(), None);
         o.enqueue(std::slice::from_ref(&e)).await.unwrap();
         assert_eq!(
             o.purge_delivered(-1).await.unwrap(),

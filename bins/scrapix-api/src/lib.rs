@@ -64,7 +64,6 @@ pub(crate) mod lab_client {
 }
 pub(crate) mod lab_events;
 pub(crate) mod lab_sink;
-pub(crate) mod legacy_credits;
 pub mod meili;
 pub mod openapi;
 pub(crate) mod results;
@@ -189,7 +188,7 @@ pub struct Args {
     #[arg(long, env = "LAB_EVENTS_SECRET", hide_env_values = true)]
     pub lab_events_secret: Option<String>,
 
-    /// Hosted only (min 32 chars): the token the Lab presents when it calls this engine for an account (X-Scrapix-Account-Id).
+    /// Hosted only (min 32 chars): the token the Lab presents when it calls this engine for a project (X-Scrapix-Project-Id).
     #[arg(long, env = "LAB_SERVICE_TOKEN", hide_env_values = true)]
     pub lab_service_token: Option<String>,
 
@@ -687,7 +686,7 @@ impl AppState {
             .jobs
             .read()
             .get(job_id)
-            .and_then(|j| j.account_id.clone());
+            .and_then(|j| j.project_id.clone());
         job_account.or_else(|| match event {
             CrawlEvent::PageCrawled { account_id, .. }
             | CrawlEvent::PageFailed { account_id, .. } => account_id.clone(),
@@ -789,18 +788,18 @@ impl AppState {
 
     /// Owe `event` to `job_id`'s terminal write (hosted only: a no-op
     /// without a Lab). Must be called before the job's `write_terminal`.
-    /// An event whose account is not a uuid is dropped with a warning: the
+    /// An event whose project is not a uuid is dropped with a warning: the
     /// outbox would refuse it forever, and with it the job's terminal write.
     fn owe_lab_event(&self, job_id: &str, event: lab_events::LabEvent) {
         if self.lab.is_none() {
             return;
         }
-        if uuid::Uuid::parse_str(&event.account_id).is_err() {
+        if uuid::Uuid::parse_str(&event.project_id).is_err() {
             warn!(
                 job_id = %job_id,
-                account_id = %event.account_id,
+                project_id = %event.project_id,
                 kind = %event.kind,
-                "Not recording a lab event for a non-uuid account"
+                "Not recording a lab event for a non-uuid project"
             );
             return;
         }
@@ -1001,7 +1000,7 @@ impl AppState {
         let timestamp = chrono::Utc::now().timestamp_millis();
         let failed = |error: String| CrawlEvent::JobFailed {
             job_id: job_id.to_string(),
-            account_id: job.account_id.clone(),
+            account_id: job.project_id.clone(),
             error,
             timestamp,
         };
@@ -1028,7 +1027,7 @@ impl AppState {
                     context.documents_failed = cleanup.documents_failed;
                     CrawlEvent::JobCompleted {
                         job_id: job_id.to_string(),
-                        account_id: job.account_id.clone(),
+                        account_id: job.project_id.clone(),
                         pages_crawled: acc.pages_crawled_ok,
                         documents_indexed: cleanup.documents_indexed,
                         errors: acc.pages_failed,
@@ -1265,7 +1264,7 @@ impl AppState {
             );
         self.bill_job(
             job_id,
-            snapshot.account_id.as_ref(),
+            snapshot.project_id.as_ref(),
             pages_http,
             pages_browser,
             pages_ai,
@@ -1280,7 +1279,7 @@ impl AppState {
             self.request_job_event(
                 job_id,
                 lab_events::LabEvent::job_cancelled,
-                snapshot.account_id.clone(),
+                snapshot.project_id.clone(),
                 job_cancelled_payload(
                     job_id,
                     &snapshot.index_uid,
@@ -1308,7 +1307,7 @@ impl AppState {
             job_id,
             &CrawlEvent::JobFailed {
                 job_id: job_id.to_string(),
-                account_id: snapshot.account_id.clone(),
+                account_id: snapshot.project_id.clone(),
                 error: "cancelled".to_string(),
                 timestamp: chrono::Utc::now().timestamp_millis(),
             },
@@ -1372,11 +1371,10 @@ impl AppState {
 
     /// Report the crawled pages of a finished job: owes its crawl usage event
     /// (deterministic id, one per job) to the job's terminal write, so it
-    /// must be called before `write_terminal`. The event carries raw units
-    /// plus, for the contract v2 transition release, the pre-v2 `credits`
-    /// (`legacy_credits::crawl_credits`, from the job's enabled features;
-    /// AI-enriched and OCR'd pages add nothing, the team's AI gateway meters
-    /// them). The single billing path for terminal jobs.
+    /// must be called before `write_terminal`. The event carries raw units,
+    /// which the Lab prices (AI-enriched and OCR'd pages are counted; the
+    /// project's AI gateway meters their tokens). The single billing path
+    /// for terminal jobs.
     /// D4/R4: units count what was actually delivered, not the job's static
     /// config — `pages_http`/`pages_browser` split the crawled-ok page count
     /// by whether each page was actually rendered with a browser
@@ -1430,7 +1428,6 @@ impl AppState {
                 .unwrap_or_default()
         };
         let feature_pages = total_pages.saturating_mul(usage_units::page_feature_count(&features));
-        let credits = legacy_credits::crawl_credits(pages_http, pages_browser, pages_ai, &features);
         let units = serde_json::json!({
             "pages_http": pages_http,
             "pages_browser": pages_browser,
@@ -1438,8 +1435,7 @@ impl AppState {
             "pages_ocr": pages_ocr,
             "feature_pages": feature_pages,
         });
-        let event =
-            lab_events::LabEvent::crawl_final_usage(job_id, acct_id, credits, units, description);
+        let event = lab_events::LabEvent::crawl_final_usage(job_id, acct_id, units, description);
         self.owe_lab_event(job_id, event);
     }
 
@@ -2116,7 +2112,7 @@ impl AppState {
 
                 let (pages_crawled, account_id, index_uid) = terminal_snapshot
                     .as_ref()
-                    .map(|j| (j.pages_crawled, j.account_id.clone(), j.index_uid.clone()))
+                    .map(|j| (j.pages_crawled, j.project_id.clone(), j.index_uid.clone()))
                     .unwrap_or((0, None, String::new()));
 
                 // A stalled job's charge (`finalize_job`), only when this
@@ -2159,7 +2155,7 @@ impl AppState {
                         .jobs
                         .read()
                         .get(job_id)
-                        .and_then(|j| j.account_id.clone());
+                        .and_then(|j| j.project_id.clone());
                     if let Some(ch_event) = crawl_event_to_ai_usage(job_id, event, fallback_account)
                     {
                         let batcher = batcher.clone();
@@ -2864,9 +2860,11 @@ impl IntoResponse for ApiError {
 
 use crate::auth::AuthenticatedAccount;
 
-/// Resolved account context for an authenticated request (any credential)
+/// Resolved tenant context for an authenticated hosted request (any
+/// credential): the Lab project the request acts in.
 pub(crate) struct AccountContext {
-    pub account_id: String,
+    /// The tenant: jobs, usage, quotas and targets are the project's.
+    pub project_id: String,
     pub api_key_id: Option<String>,
     pub tier: String,
     /// User role in this account (None for API keys and service calls — they are account-scoped).
@@ -2881,7 +2879,7 @@ async fn extract_account_context(
     account_ext: &Option<Extension<AuthenticatedAccount>>,
 ) -> Option<AccountContext> {
     account_ext.as_ref().map(|Extension(acct)| AccountContext {
-        account_id: acct.account_id.clone(),
+        project_id: acct.project_id.clone(),
         api_key_id: acct.api_key_id.clone(),
         tier: acct.tier.clone(),
         user_role: acct.role.clone(),
@@ -2889,16 +2887,16 @@ async fn extract_account_context(
     })
 }
 
-/// Check that the authenticated account owns the given job.
-/// Returns Ok(()) when: auth is disabled, job has no account_id (legacy), or account matches.
-/// Returns Err(not_found) when account_id doesn't match (don't leak job existence).
+/// Check that the request's project owns the given job.
+/// Returns Ok(()) when: auth is disabled, the job has no project (standalone), or the project matches.
+/// Returns Err(not_found) when the project doesn't match (don't leak job existence).
 fn check_job_ownership(
     job: &JobState,
     account_ctx: &Option<AccountContext>,
 ) -> Result<(), ApiError> {
     if let Some(ctx) = account_ctx {
-        if let Some(ref job_account) = job.account_id {
-            if job_account != &ctx.account_id {
+        if let Some(ref job_project) = job.project_id {
+            if job_project != &ctx.project_id {
                 return Err(ApiError::new("Job not found", "not_found"));
             }
         }
@@ -3993,23 +3991,20 @@ where
 }
 
 impl AppState {
-    /// Record one usage event for `ctx` (hosted only; no-op without a Lab).
-    /// `credits` is the pre-v2 price (`legacy_credits`) sent next to the
-    /// units during the contract v2 transition release.
+    /// Record one usage event for `ctx`'s project (hosted only; no-op
+    /// without a Lab).
     pub(crate) async fn record_usage(
         &self,
         ctx: &AccountContext,
         operation: &str,
-        credits: i64,
         units: serde_json::Value,
         description: String,
         job_id: Option<&str>,
     ) {
         let event = lab_events::LabEvent::usage(
-            &ctx.account_id,
+            &ctx.project_id,
             ctx.api_key_id.as_deref(),
             operation,
-            credits,
             units,
             description,
             job_id,
@@ -4037,8 +4032,7 @@ pub(crate) fn with_memory_lab(state: &mut AppState) -> Arc<lab_events::MemoryOut
 /// Usage event for one successful scrape: one page, served by the browser
 /// or over HTTP, plus the AI work that produced a result (counted, not
 /// charged: the team's AI gateway meters it). `formats` are the requested
-/// formats: their feature-format count is the page's `feature_pages` and
-/// sets the pre-v2 `credits`.
+/// formats: their feature-format count is the page's `feature_pages`.
 async fn record_scrape_usage(
     state: &AppState,
     ctx: &AccountContext,
@@ -4052,7 +4046,6 @@ async fn record_scrape_usage(
         .record_usage(
             ctx,
             "scrape",
-            legacy_credits::scrape_credits(formats, ai_summary, ai_extraction),
             serde_json::json!({
                 "pages_http": u8::from(!js_rendered),
                 "pages_browser": u8::from(js_rendered),
@@ -4072,7 +4065,6 @@ async fn record_map_usage(state: &AppState, ctx: &AccountContext, url: &str, url
         .record_usage(
             ctx,
             "map",
-            legacy_credits::MAP_CREDITS,
             serde_json::json!({ "requests": 1, "urls_found": urls_found }),
             url.to_string(),
             None,
@@ -4096,7 +4088,6 @@ async fn record_search_usage(
         .record_usage(
             ctx,
             "search",
-            legacy_credits::SEARCH_CREDITS,
             serde_json::json!({ "requests": 1, "results": results }),
             format!("{url} q={q}"),
             None,
@@ -4163,7 +4154,7 @@ pub(crate) async fn perform_scrape(
     request: &ScrapeRequest,
 ) -> Result<ScrapeResponse, ApiError> {
     if let Some(ref ctx) = account_ctx {
-        debug!(account_id = %ctx.account_id, "Scrape request from account");
+        debug!(account_id = %ctx.project_id, "Scrape request from account");
     }
 
     let ai = require_ai_provider(state, account_ctx.as_ref(), request.ai.as_ref()).await?;
@@ -4171,7 +4162,7 @@ pub(crate) async fn perform_scrape(
     // Pre-flight (hosted): a positive balance, and JS rendering only on a
     // plan that includes it.
     if let (Some(ref lab), Some(ref ctx)) = (&state.lab_api, &account_ctx) {
-        billing::check_credits(lab, &ctx.account_id).await?;
+        billing::check_credits(lab, &ctx.project_id).await?;
         let wants_browser = request.render_js
             || request.formats.contains(&ScrapeFormat::Screenshot)
             || !request.actions.is_empty()
@@ -4413,7 +4404,7 @@ pub(crate) async fn perform_scrape(
         if let Some(ref batcher) = state.analytics.request_batcher {
             let account_id = account_ctx
                 .as_ref()
-                .map(|c| c.account_id.clone())
+                .map(|c| c.project_id.clone())
                 .unwrap_or_default();
             let api_key_id = account_ctx
                 .as_ref()
@@ -4560,7 +4551,7 @@ pub(crate) async fn perform_scrape(
     let ai_run = match (request.ai.as_ref(), ai.as_ref()) {
         (Some(options), Some(ai)) => {
             let usage = AiUsageContext {
-                account_id: account_ctx.as_ref().map(|c| c.account_id.clone()),
+                account_id: account_ctx.as_ref().map(|c| c.project_id.clone()),
                 url: final_url.clone(),
                 ..Default::default()
             };
@@ -4586,7 +4577,7 @@ pub(crate) async fn perform_scrape(
     if let Some(ref batcher) = state.analytics.request_batcher {
         let account_id = account_ctx
             .as_ref()
-            .map(|c| c.account_id.clone())
+            .map(|c| c.project_id.clone())
             .unwrap_or_default();
         let api_key_id = account_ctx
             .as_ref()
@@ -5269,7 +5260,7 @@ pub(crate) async fn do_create_crawl(
     let mut config = config;
     config.meilisearch = crate::meili::resolve_crawl_meilisearch(
         state.meili.as_ref(),
-        account_ctx.map(|c| c.account_id.as_str()),
+        account_ctx.map(|c| c.project_id.as_str()),
         std::mem::take(&mut config.meilisearch),
     )
     .await?;
@@ -5324,7 +5315,7 @@ pub(crate) async fn do_create_crawl(
 
     // Create job state (tracks the target index_uid, not the temp one)
     let mut job = if let Some(ctx) = account_ctx {
-        let mut j = JobState::with_account(&job_id, &target_index_uid, &ctx.account_id);
+        let mut j = JobState::with_project(&job_id, &target_index_uid, &ctx.project_id);
         j.api_key_id = ctx.api_key_id.clone();
         state.insert_job(j)
     } else {
@@ -5476,7 +5467,7 @@ pub(crate) async fn do_create_crawl(
 
         // Attach account_id to message for billing attribution
         let msg = if let Some(ctx) = account_ctx {
-            msg.account(&ctx.account_id)
+            msg.account(&ctx.project_id)
         } else {
             msg
         };
@@ -5518,7 +5509,7 @@ pub(crate) async fn do_create_crawl(
         CrawlEvent::job_started_with_account(
             &job_id,
             &target_index_uid,
-            &ctx.account_id,
+            &ctx.project_id,
             config.start_urls.clone(),
         )
     } else {
@@ -5999,7 +5990,7 @@ async fn map_url(
     // Pre-flight (hosted): a positive balance, and JS rendering only on a
     // plan that includes it.
     if let (Some(ref lab), Some(ref ctx)) = (&state.lab_api, &account_ctx) {
-        billing::check_credits(lab, &ctx.account_id).await?;
+        billing::check_credits(lab, &ctx.project_id).await?;
         engine_jobs::enforce_limits(
             ctx,
             0,
@@ -6305,7 +6296,7 @@ pub(crate) async fn run_map(
     if let Some(ref batcher) = state.analytics.request_batcher {
         let account_id = account_ctx
             .as_ref()
-            .map(|c| c.account_id.clone())
+            .map(|c| c.project_id.clone())
             .unwrap_or_default();
         let api_key_id = account_ctx
             .as_ref()
@@ -6399,7 +6390,7 @@ async fn search_url(
 
     // Pre-flight balance check
     if let (Some(ref lab), Some(ref ctx)) = (&state.lab_api, &account_ctx) {
-        billing::check_credits(lab, &ctx.account_id).await?;
+        billing::check_credits(lab, &ctx.project_id).await?;
     }
 
     let start_time = std::time::Instant::now();
@@ -6434,7 +6425,7 @@ async fn search_url(
     // Resolve default Meilisearch engine for this account
     let target = state
         .meili
-        .default_target(account_ctx.as_ref().map(|c| c.account_id.as_str()))
+        .default_target(account_ctx.as_ref().map(|c| c.project_id.as_str()))
         .await?
         .ok_or_else(|| {
             ApiError::new(
@@ -6520,7 +6511,7 @@ async fn search_url(
     if let Some(ref batcher) = state.analytics.request_batcher {
         let account_id = account_ctx
             .as_ref()
-            .map(|c| c.account_id.clone())
+            .map(|c| c.project_id.clone())
             .unwrap_or_default();
         let api_key_id = account_ctx
             .as_ref()
@@ -6703,7 +6694,7 @@ async fn job_status(
         job
     } else if let Some(ref store) = state.job_store {
         store
-            .get_job(&job_id, account_ctx.as_ref().map(|c| c.account_id.as_str()))
+            .get_job(&job_id, account_ctx.as_ref().map(|c| c.project_id.as_str()))
             .await
             .ok_or_else(|| ApiError::new("Job not found", "not_found"))?
     } else {
@@ -6831,7 +6822,7 @@ async fn get_job_events_history(
         job
     } else if let Some(ref store) = state.job_store {
         store
-            .get_job(&job_id, account_ctx.as_ref().map(|c| c.account_id.as_str()))
+            .get_job(&job_id, account_ctx.as_ref().map(|c| c.project_id.as_str()))
             .await
             .ok_or_else(|| ApiError::new("Job not found", "not_found"))?
     } else {
@@ -7089,8 +7080,8 @@ async fn ws_job_handler(
     // Verify account ownership if auth is enabled
     let account_ctx = extract_account_context(&account_ext).await;
     if let Some(ref ctx) = account_ctx {
-        if let Some(ref job_account_id) = job.account_id {
-            if job_account_id != &ctx.account_id {
+        if let Some(ref job_account_id) = job.project_id {
+            if job_account_id != &ctx.project_id {
                 return Err(ApiError::new("Job not found", "not_found"));
             }
         }
@@ -7212,7 +7203,7 @@ impl AppState {
         job_id: &str,
         account_ctx: &Option<AccountContext>,
     ) -> Result<(), ApiError> {
-        let scope = account_ctx.as_ref().map(|c| c.account_id.as_str());
+        let scope = account_ctx.as_ref().map(|c| c.project_id.as_str());
         let job = match self.get_job(job_id) {
             Some(job) => Some(job),
             None => match &self.job_store {
@@ -7308,7 +7299,7 @@ async fn list_jobs(
     Query(params): Query<ListJobsQuery>,
 ) -> Result<Json<Vec<JobStatusResponse>>, ApiError> {
     let account_ctx = extract_account_context(&account_ext).await;
-    let account = account_ctx.as_ref().map(|c| c.account_id.as_str());
+    let account = account_ctx.as_ref().map(|c| c.project_id.as_str());
     let limit = params.limit.clamp(1, MAX_LIST_JOBS_LIMIT);
     let status = match params.status.as_deref().filter(|s| !s.is_empty()) {
         None => None,
@@ -7355,7 +7346,7 @@ async fn list_jobs(
             .jobs
             .read()
             .values()
-            .filter(|j| account.is_none_or(|a| j.account_id.as_deref() == Some(a)))
+            .filter(|j| account.is_none_or(|a| j.project_id.as_deref() == Some(a)))
             .filter(|j| wanted(j))
             .cloned()
             .collect();
@@ -9460,7 +9451,7 @@ mod lifecycle_tests {
 
     fn ctx() -> AccountContext {
         AccountContext {
-            account_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
+            project_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
             api_key_id: Some("k".into()),
             tier: "free".into(),
             user_role: None,
@@ -9477,7 +9468,6 @@ mod lifecycle_tests {
             .record_usage(
                 &ctx(),
                 "scrape",
-                1,
                 serde_json::json!({"pages_http": 1}),
                 "https://e.com".into(),
                 None,
@@ -9486,11 +9476,11 @@ mod lifecycle_tests {
         let events = outbox.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "usage.recorded");
-        assert_eq!(events[0].account_id, "7f1c2a8e-0000-4000-8000-000000000001");
+        assert_eq!(events[0].project_id, "7f1c2a8e-0000-4000-8000-000000000001");
         assert_eq!(events[0].api_key_id.as_deref(), Some("k"));
         assert_eq!(events[0].data["operation"], "scrape");
         assert_eq!(events[0].data["units"]["pages_http"], 1);
-        assert_eq!(events[0].data["credits"], 1);
+        assert!(events[0].data.get("credits").is_none());
         assert!(events[0].data.get("job_id").is_none());
     }
 
@@ -9499,14 +9489,14 @@ mod lifecycle_tests {
         let bus = ChannelBus::new();
         let state = test_state(&bus);
         let ctx = AccountContext {
-            account_id: "a".into(),
+            project_id: "a".into(),
             api_key_id: None,
             tier: "free".into(),
             user_role: None,
             limits: None,
         };
         state
-            .record_usage(&ctx, "map", 2, serde_json::json!({}), "m".into(), None)
+            .record_usage(&ctx, "map", serde_json::json!({}), "m".into(), None)
             .await; // must not panic
     }
 
@@ -9534,8 +9524,6 @@ mod lifecycle_tests {
             events[0].data,
             serde_json::json!({
                 "operation": "scrape",
-                // AI adds no credits: scrape_credits([markdown, rawhtml], true, false) = 1.
-                "credits": 1,
                 "units": {"pages_http": 0, "pages_browser": 1, "ai_summary": 1, "ai_extraction": 0,
                           "feature_pages": 1},
                 "provider_cost_micro_usd": 0,
@@ -9556,7 +9544,6 @@ mod lifecycle_tests {
             events[0].data,
             serde_json::json!({
                 "operation": "map",
-                "credits": 2,
                 "units": {"requests": 1, "urls_found": 17},
                 "provider_cost_micro_usd": 0,
                 "description": "https://e.com",
@@ -9585,7 +9572,6 @@ mod lifecycle_tests {
             events[0].data,
             serde_json::json!({
                 "operation": "search",
-                "credits": 2,
                 "units": {"requests": 1, "results": 3},
                 "provider_cost_micro_usd": 0,
                 "description": "https://e.com q=rust",
@@ -9778,7 +9764,7 @@ mod lifecycle_tests {
         with_account(&state, "mine");
         running_job(&state, "theirs", 1);
         state.update_job("theirs", |j| {
-            j.account_id = Some("7f1c2a8e-0000-4000-8000-0000000000ff".into())
+            j.project_id = Some("7f1c2a8e-0000-4000-8000-0000000000ff".into())
         });
         let caller = Some(ctx());
         let subs: Arc<RwLock<HashSet<String>>> = Arc::default();
@@ -9830,7 +9816,7 @@ mod lifecycle_tests {
         job_id: &str,
         status: JobStatus,
     ) {
-        let mut job = JobState::with_account(job_id, "idx", ACCT);
+        let mut job = JobState::with_project(job_id, "idx", ACCT);
         job.start();
         job.status = status;
         job.config = Some(serde_json::json!({"start_urls": ["https://a.test"]}));
@@ -9841,7 +9827,8 @@ mod lifecycle_tests {
 
     fn tenant() -> Option<Extension<AuthenticatedAccount>> {
         Some(Extension(AuthenticatedAccount {
-            account_id: ACCT.into(),
+            project_id: ACCT.into(),
+            account_id: "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0".into(),
             tier: "free".into(),
             api_key_id: None,
             role: None,
@@ -9900,7 +9887,7 @@ mod lifecycle_tests {
 
         stored_job(&state, store.as_ref(), "theirs", JobStatus::Completed).await;
         state.update_job("theirs", |j| {
-            j.account_id = Some("7f1c2a8e-0000-4000-8000-0000000000ff".into())
+            j.project_id = Some("7f1c2a8e-0000-4000-8000-0000000000ff".into())
         });
         assert_eq!(purge(&state, "theirs").await.unwrap_err().code, "not_found");
         assert!(state.get_job("theirs").is_some());
@@ -10127,7 +10114,7 @@ mod lifecycle_tests {
 
     /// Give `job_id` a (valid uuid) account, as hosted jobs have.
     fn with_account(state: &AppState, job_id: &str) {
-        state.update_job(job_id, |j| j.account_id = Some(ACCT.to_string()));
+        state.update_job(job_id, |j| j.project_id = Some(ACCT.to_string()));
     }
 
     fn events_of(outbox: &lab_events::MemoryOutbox, kind: &str) -> Vec<lab_events::LabEvent> {
@@ -10490,7 +10477,6 @@ mod lifecycle_tests {
             lab_events::LabEvent::crawl_final_usage(
                 "j1",
                 ACCT,
-                0,
                 serde_json::json!({}),
                 String::new()
             )
@@ -11405,8 +11391,7 @@ mod lifecycle_tests {
         assert_eq!(usage[0].data["operation"], "crawl");
         assert_eq!(usage[0].data["units"]["pages_http"], 1);
         assert_eq!(usage[0].data["units"]["feature_pages"], 0);
-        // f2ab8d2: crawl_credits(1, 0, 0, no features) = 1.
-        assert_eq!(usage[0].data["credits"], 1);
+        assert!(usage[0].data.get("credits").is_none());
         assert_eq!(usage[0].data["job_id"], "j1");
         let failed = events_of(&outbox, "job.failed");
         assert_eq!(failed.len(), 1);
@@ -11604,9 +11589,7 @@ mod lifecycle_tests {
             serde_json::json!({"pages_http": 1, "pages_browser": 2, "pages_ai": 1, "pages_ocr": 0,
                                "feature_pages": 0})
         );
-        // 1 http (1 credit) + 2 browser (2 credits each = 4) = 5: the
-        // AI-enriched page adds nothing (the team's AI gateway meters it).
-        assert_eq!(usage[0].data["credits"], 5);
+        assert!(usage[0].data.get("credits").is_none());
         lab_events::assert_contract_valid(&usage);
         assert_eq!(
             usage[0].data["units"]["pages_http"].as_u64().unwrap()
@@ -11618,13 +11601,12 @@ mod lifecycle_tests {
             usage[0].data["description"],
             "Job mix (1 http + 2 browser pages, 1 AI-enriched)"
         );
-        assert_eq!(usage[0].account_id, acct);
+        assert_eq!(usage[0].project_id, acct);
         assert_eq!(
             usage[0].id,
             lab_events::LabEvent::crawl_final_usage(
                 &job_id,
                 &acct,
-                0,
                 serde_json::json!({}),
                 String::new()
             )
@@ -11632,11 +11614,11 @@ mod lifecycle_tests {
         );
     }
 
-    /// Transition release: a crawl with non-AI features and OCR'd pages
-    /// carries the pre-v2 `credits` and reports the per-feature surcharge
-    /// as `feature_pages` = pages x enabled non-AI features.
+    /// A crawl with non-AI features and OCR'd pages reports the
+    /// per-feature surcharge as `feature_pages` = pages x enabled non-AI
+    /// features, and no price.
     #[tokio::test]
-    async fn crawl_usage_carries_pre_v2_credits_and_feature_pages() {
+    async fn crawl_usage_carries_feature_pages_and_no_credits() {
         let bus = ChannelBus::new();
         let mut state = test_state(&bus);
         let outbox = with_memory_lab(&mut state);
@@ -11696,9 +11678,7 @@ mod lifecycle_tests {
             serde_json::json!({"pages_http": 2, "pages_browser": 1, "pages_ai": 0, "pages_ocr": 2,
                                "feature_pages": 6})
         );
-        // f2ab8d2: crawl_credits(2, 1, 0, 2 features) = 2 * (1 + 2) +
-        // 1 * (2 + 2) = 10; OCR pages add nothing.
-        assert_eq!(usage[0].data["credits"], 10);
+        assert!(usage[0].data.get("credits").is_none());
         lab_events::assert_contract_valid(&outbox.events());
     }
 
@@ -11833,8 +11813,7 @@ mod lifecycle_tests {
         let usage = events_of(&outbox, "usage.recorded");
         assert_eq!(usage.len(), 1, "one charge");
         assert_eq!(usage[0].data["units"]["pages_http"], 3);
-        // f2ab8d2: crawl_credits(3, 0, 0, no features) = 3.
-        assert_eq!(usage[0].data["credits"], 3);
+        assert!(usage[0].data.get("credits").is_none());
         let cancelled = events_of(&outbox, "job.cancelled");
         assert_eq!(cancelled.len(), 1, "one lifecycle event for a cancel");
         assert_eq!(

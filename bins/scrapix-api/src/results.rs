@@ -291,7 +291,7 @@ pub(crate) async fn find_owned_job(
         job
     } else if let Some(ref store) = state.job_store {
         store
-            .get_job(job_id, account_ctx.as_ref().map(|c| c.account_id.as_str()))
+            .get_job(job_id, account_ctx.as_ref().map(|c| c.project_id.as_str()))
             .await
             .ok_or_else(|| ApiError::new("Job not found", "not_found"))?
     } else {
@@ -453,14 +453,14 @@ async fn crawl_results(
 /// read only from the job's own Meilisearch.
 ///
 /// Hosted ([`crate::meili::MeilisearchResolver::only_known_urls`]), a persisted URL is
-/// read only while it is one of the account's instances: a job created
+/// read only while it is its project's Meilisearch: a job created
 /// before crawls were held to them may name any URL, and reading its
 /// results would connect there (SSRF).
 async fn resolve_crawl_target(state: &AppState, job: &JobState) -> Result<MeiliTarget, ApiError> {
     if let Some(target) = state.results.crawl_target(&job.job_id) {
         return Ok(target);
     }
-    let account = job.account_id.as_deref();
+    let project = job.project_id.as_deref();
     let only_known = state.meili.only_known_urls();
     if let Some(ref url) = job.swap_meilisearch_url {
         if !only_known {
@@ -469,7 +469,7 @@ async fn resolve_crawl_target(state: &AppState, job: &JobState) -> Result<MeiliT
                 api_key: job.swap_meilisearch_api_key.clone(),
             });
         }
-        if let Some(t) = state.meili.target_for_url(account, url).await? {
+        if let Some(t) = state.meili.target_for_url(project, url).await? {
             return Ok(MeiliTarget {
                 url: t.url,
                 api_key: job.swap_meilisearch_api_key.clone().or(t.api_key),
@@ -489,11 +489,11 @@ async fn resolve_crawl_target(state: &AppState, job: &JobState) -> Result<MeiliT
         if only_known {
             return state
                 .meili
-                .target_for_url(account, url)
+                .target_for_url(project, url)
                 .await?
                 .ok_or_else(unknown_instance);
         }
-        match state.meili.target_for_url(account, url).await {
+        match state.meili.target_for_url(project, url).await {
             Ok(Some(t)) => return Ok(t),
             Ok(None) => {}
             Err(e) => {
@@ -967,7 +967,7 @@ pub(crate) mod test_support {
     /// A request context for [`HOSTED_ACCOUNT`].
     pub(crate) fn hosted_ctx() -> Option<crate::AccountContext> {
         Some(crate::AccountContext {
-            account_id: HOSTED_ACCOUNT.into(),
+            project_id: HOSTED_ACCOUNT.into(),
             api_key_id: Some("k".into()),
             tier: "pro".into(),
             user_role: None,
@@ -1000,9 +1000,9 @@ pub(crate) mod test_support {
         Arc<crate::lab_events::MemoryOutbox>,
     ) {
         let lab = crate::lab_client::testing::FakeLab::start().await;
-        lab.set_account(
+        lab.set_project(
             HOSTED_ACCOUNT,
-            crate::lab_client::testing::FakeLab::identity(HOSTED_ACCOUNT, "pro", 1000),
+            crate::lab_client::testing::FakeLab::project(HOSTED_ACCOUNT, "pro", 1000),
         );
         lab.set_ai(HOSTED_ACCOUNT, target);
         let (state, outbox) = test_state_with_lab_ai(&ChannelBus::new(), &lab);
@@ -1351,20 +1351,17 @@ mod tests {
     }
 
     /// Hosted, a job's persisted Meilisearch URL is read only while it is
-    /// one of the account's instances: a job that names an internal
-    /// address is never contacted (SSRF).
+    /// its project's Meilisearch: a job that names an internal address is
+    /// never contacted (SSRF).
     #[tokio::test]
-    async fn hosted_results_target_is_only_an_instance_of_the_account() {
+    async fn hosted_results_target_is_only_the_projects_meilisearch() {
         use crate::lab_client::{
             testing::{FakeLab, INSTANCE_ID, SECRET},
             LabClient,
         };
         let lab = FakeLab::start().await;
         let acct = "11111111-1111-1111-1111-111111111111";
-        lab.state.meili.lock().unwrap().insert(
-            format!("{acct}|http://b:7700"),
-            serde_json::json!({"id": "b", "url": "http://b:7700", "api_key": "bkey"}),
-        );
+        lab.set_meilisearch(acct, Some("http://b:7700"), "bkey");
         let bus = scrapix_queue::ChannelBus::new();
         let mut state = test_support::test_state(&bus);
         Arc::get_mut(&mut state).unwrap().meili = Arc::new(crate::meili::LabMeilisearchResolver {
@@ -1372,7 +1369,7 @@ mod tests {
         });
 
         let mut job = JobState::new("old", "idx");
-        job.account_id = Some(acct.into());
+        job.project_id = Some(acct.into());
         job.config = Some(serde_json::json!({"meilisearch": {"url": "http://127.0.0.1:7700"}}));
         let err = resolve_crawl_target(&state, &job).await.unwrap_err();
         assert_eq!(err.code, "not_found");

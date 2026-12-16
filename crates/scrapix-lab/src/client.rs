@@ -1,5 +1,6 @@
 //! Engine → Lab lookups (spec: Lab split §3.2): credential introspection,
-//! account tier/balance, and Meilisearch targets over the Lab's internal
+//! the tenant project (its team, tier and balance), and the project's
+//! Meilisearch and AI targets over the Lab's internal
 //! API, authenticated with the instance credentials (`X-Lab-Instance-Id` +
 //! Bearer `LAB_INSTANCE_SECRET`). Answers are cached (TTL from
 //! the Lab, clamped); while the Lab is unreachable a cached answer is served
@@ -52,8 +53,14 @@ impl CredentialKind {
     }
 }
 
+/// Who a credential acts as. The engine's tenant is the Lab project
+/// (`project_id`); `account_id` is the project's team, for information.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
+    /// The project the credential acts in. `None` only for a session whose
+    /// request named no live project of its team (no `X-Project-Id`): such
+    /// a caller has no tenant on a hosted engine.
+    pub project_id: Option<String>,
     pub account_id: String,
     pub tier: String,
     pub role: Option<String>,
@@ -86,8 +93,7 @@ impl std::fmt::Display for LabError {
 /// `GET /internal/instances/me` (spec §3.6): what the Lab knows about this
 /// deployment. Called once at boot to confirm the credentials and log the
 /// identity; `kind` is `"hosted"` (there is no other kind of engine).
-/// `instance_id` and `region` are null on the Lab's legacy service-token
-/// path (no deployment row).
+/// `region` is null when the deployment has none.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct InstanceInfo {
     #[serde(default)]
@@ -99,10 +105,17 @@ pub struct InstanceInfo {
     pub lab_url: String,
 }
 
-/// An account's spendable credits as the engine sees them.
+/// A project's spendable balance as the engine sees it (the balance is the
+/// project's team's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Available {
-    pub credits: i64,
+    /// Whether billable work may start: the one field the engine branches
+    /// on (false once the team's balance is used up, or for a deleted
+    /// project or an inactive team).
+    pub can_spend: bool,
+    /// The team's spendable balance in micro-USD; informative, may be
+    /// negative.
+    pub balance_micro_usd: i64,
     /// Served from a fresh snapshot without asking the Lab (a refresh may
     /// show a top-up made since).
     pub cached: bool,
@@ -149,14 +162,13 @@ impl Default for Timing {
     }
 }
 
-#[derive(Deserialize)]
-struct Credits {
-    balance: i64,
-}
-
+/// The Lab's introspection (`POST /internal/auth/introspect`) and project
+/// (`GET /internal/projects/{id}`) answers.
 #[derive(Deserialize)]
 struct Answer {
     active: bool,
+    #[serde(default)]
+    project_id: Option<String>,
     #[serde(default)]
     account_id: Option<String>,
     #[serde(default)]
@@ -166,7 +178,9 @@ struct Answer {
     #[serde(default)]
     api_key_id: Option<String>,
     #[serde(default)]
-    credits: Option<Credits>,
+    balance_micro_usd: Option<i64>,
+    #[serde(default)]
+    can_spend: Option<bool>,
     #[serde(default)]
     limits: Option<scrapix_auth::Limits>,
     #[serde(default)]
@@ -180,7 +194,7 @@ struct MeiliAnswer {
     api_key: Option<String>,
 }
 
-/// The Lab's `GET /internal/accounts/{id}/ai` answer.
+/// The Lab's `GET /internal/projects/{id}/ai` answer.
 #[derive(Deserialize)]
 struct AiAnswer {
     base_url: String,
@@ -191,8 +205,8 @@ struct AiAnswer {
     cache_ttl: i64,
 }
 
-/// Where an account's LLM calls go: the Lumen gateway, with the key the Lab
-/// minted for the account's team.
+/// Where a project's LLM calls go: the Lumen gateway, with the key the Lab
+/// minted for this engine in the project's Gateway group.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AiTarget {
     pub base_url: String,
@@ -253,7 +267,8 @@ impl<T> Entry<T> {
 }
 
 struct Balance {
-    balance: i64,
+    can_spend: bool,
+    balance_micro_usd: i64,
     fetched: Instant,
     ttl: Duration,
     retry_at: Option<Instant>,
@@ -441,6 +456,7 @@ struct Inner {
     identities: Mutex<Lookups<Identity>>,
     meili: Mutex<Lookups<MeiliTarget>>,
     ai: Mutex<Lookups<AiTarget>>,
+    /// Balance snapshots, by project.
     balances: Mutex<HashMap<String, Balance>>,
 }
 
@@ -464,6 +480,22 @@ fn count(endpoint: &str, outcome: &str) {
     scrapix_core::metrics::lab_requests_total()
         .with_label_values(&[endpoint, outcome])
         .inc();
+}
+
+/// An introspection's cache key: the credential and both session hints.
+fn introspect_key(
+    kind: CredentialKind,
+    credential: &str,
+    account_id: Option<&str>,
+    project_id: Option<&str>,
+) -> String {
+    hashed(&[
+        "i",
+        kind.as_str(),
+        credential,
+        account_id.unwrap_or(""),
+        project_id.unwrap_or(""),
+    ])
 }
 
 /// Cache keys never contain a raw credential.
@@ -529,23 +561,34 @@ impl LabClient {
         self.inner.instances_me().await
     }
 
+    /// `POST /internal/auth/introspect`. `account_id` and `project_id` are
+    /// a session's hints (the caller's `X-Account-Id` and `X-Project-Id`):
+    /// a session has no project of its own, so the Lab answers the hinted
+    /// one when it is a live project of the session's team. Both hints are
+    /// part of the cache key.
     pub async fn introspect(
         &self,
         kind: CredentialKind,
         credential: &str,
         account_id: Option<&str>,
+        project_id: Option<&str>,
     ) -> Result<Option<Identity>, LabError> {
-        self.inner.introspect(kind, credential, account_id).await
+        self.inner
+            .introspect(kind, credential, account_id, project_id)
+            .await
     }
 
-    pub async fn account(&self, account_id: &str) -> Result<Option<Identity>, LabError> {
-        self.inner.account(account_id).await
+    /// `GET /internal/projects/{id}`: the tenant (a project), its team and
+    /// tier. `None` for an unknown project (404) or an inactive one (a
+    /// deleted project or an inactive team).
+    pub async fn project(&self, project_id: &str) -> Result<Option<Identity>, LabError> {
+        self.inner.project(project_id).await
     }
 
-    /// Spendable credits as the Lab last reported them (from a fresh
-    /// snapshot, or a new one).
-    pub async fn available_credits(&self, account_id: &str) -> Result<Option<Available>, LabError> {
-        self.inner.available_credits(account_id).await
+    /// The project's spendable balance as the Lab last reported it (from a
+    /// fresh snapshot, or a new one).
+    pub async fn available_balance(&self, project_id: &str) -> Result<Option<Available>, LabError> {
+        self.inner.available_balance(project_id).await
     }
 
     /// Take a new balance snapshot now (directly, not through the identity
@@ -553,28 +596,26 @@ impl LabClient {
     /// last snapshot is served for `stale_grace` past its expiry (unless it
     /// came from a `cache_ttl: 0` answer), asking the Lab again at most
     /// every `stale_retry`.
-    pub async fn refresh_credits(&self, account_id: &str) -> Result<Option<Available>, LabError> {
-        self.inner.refresh_credits(account_id).await
+    pub async fn refresh_balance(&self, project_id: &str) -> Result<Option<Available>, LabError> {
+        self.inner.refresh_balance(project_id).await
     }
 
-    pub async fn meilisearch(
-        &self,
-        account_id: &str,
-        url: Option<&str>,
-    ) -> Result<Option<MeiliTarget>, LabError> {
-        self.inner.meilisearch(account_id, url).await
+    /// `GET /internal/projects/{id}/meilisearch`: the project's one
+    /// Meilisearch; `None` when it has none the engine can call (404).
+    pub async fn meilisearch(&self, project_id: &str) -> Result<Option<MeiliTarget>, LabError> {
+        self.inner.meilisearch(project_id).await
     }
 
-    /// `GET /internal/accounts/{id}/ai`: the Lumen target for this account's
+    /// `GET /internal/projects/{id}/ai`: the Lumen target for this project's
     /// LLM calls; `None` when the Lab has none for it (404). A
     /// `rejected_key_id` (the key Lumen just refused) skips the cache, asks
     /// the Lab for a replacement and makes that the cached answer.
     pub async fn ai(
         &self,
-        account_id: &str,
+        project_id: &str,
         rejected_key_id: Option<&str>,
     ) -> Result<Option<AiTarget>, LabError> {
-        self.inner.ai(account_id, rejected_key_id).await
+        self.inner.ai(project_id, rejected_key_id).await
     }
 
     #[cfg(test)]
@@ -594,8 +635,9 @@ impl LabClient {
         kind: CredentialKind,
         credential: &str,
         account_id: Option<&str>,
+        project_id: Option<&str>,
     ) -> Option<Duration> {
-        let key = hashed(&["i", kind.as_str(), credential, account_id.unwrap_or("")]);
+        let key = introspect_key(kind, credential, account_id, project_id);
         self.inner
             .identities
             .lock()
@@ -638,9 +680,9 @@ impl Inner {
             Err(e) => Err(LabError::Unavailable(e.to_string())),
             Ok(resp) => match resp.status().as_u16() {
                 401 => Err(LabError::CredentialsRejected),
-                // The Meilisearch and AI lookups' 404 means "no engine" / "no AI",
-                // handled by the caller.
-                404 if matches!(endpoint, "meilisearch" | "ai") => Ok(resp),
+                // The project lookups' 404 means "no such project" / "no
+                // Meilisearch" / "no AI", handled by the caller.
+                404 if matches!(endpoint, "project" | "meilisearch" | "ai") => Ok(resp),
                 c @ 300..=499 => Err(LabError::BadResponse(c)),
                 s if s >= 500 => Err(LabError::Unavailable(format!("HTTP {s}"))),
                 _ => Ok(resp),
@@ -676,24 +718,32 @@ impl Inner {
             count(endpoint, "unavailable");
             LabError::Unavailable(format!("malformed: {e}"))
         })?;
-        if a.active && (a.account_id.is_none() || a.tier.is_none()) {
+        Self::checked(endpoint, a)
+    }
+
+    /// An active answer names its team, tier and spend flag; anything else
+    /// is malformed (never a positive answer).
+    fn checked(endpoint: &'static str, a: Answer) -> Result<Answer, LabError> {
+        if a.active && (a.account_id.is_none() || a.tier.is_none() || a.can_spend.is_none()) {
             count(endpoint, "unavailable");
             return Err(LabError::Unavailable(
-                "malformed: active answer without account".into(),
+                "malformed: active answer without team, tier or can_spend".into(),
             ));
         }
         Ok(a)
     }
 
-    /// Take a new balance snapshot. Usage this engine recorded since is in
-    /// the outbox and is debited by the Lab when delivered; the engine does
-    /// not price it (decision B), so the snapshot is the Lab's number.
-    fn remember_balance(&self, account_id: &str, credits: &Option<Credits>, ttl: Duration) {
-        if let Some(c) = credits {
+    /// Take a new balance snapshot of `project_id`. Usage this engine
+    /// recorded since is in the outbox and is debited by the Lab when
+    /// delivered; the engine does not price it (decision B), so the snapshot
+    /// is the Lab's number.
+    fn remember_balance(&self, project_id: &str, a: &Answer, ttl: Duration) {
+        if let Some(can_spend) = a.can_spend {
             self.balances.lock().unwrap().insert(
-                account_id.to_string(),
+                project_id.to_string(),
                 Balance {
-                    balance: c.balance,
+                    can_spend,
+                    balance_micro_usd: a.balance_micro_usd.unwrap_or(0),
                     fetched: Instant::now(),
                     ttl,
                     retry_at: None,
@@ -855,11 +905,14 @@ impl Inner {
         }
         count(endpoint, "ok");
         let ttl = self.ttl_from(a.cache_ttl);
-        let account_id = a.account_id.unwrap_or_default();
-        self.remember_balance(&account_id, &a.credits, ttl);
+        let project_id = a.project_id.clone().filter(|p| !p.is_empty());
+        if let Some(p) = &project_id {
+            self.remember_balance(p, &a, ttl);
+        }
         (
             Some(Identity {
-                account_id,
+                project_id,
+                account_id: a.account_id.unwrap_or_default(),
                 tier: a.tier.unwrap_or_default(),
                 role: a.role,
                 api_key_id: a.api_key_id,
@@ -894,9 +947,11 @@ impl Inner {
         kind: CredentialKind,
         credential: &str,
         account_id: Option<&str>,
+        project_id: Option<&str>,
     ) -> Result<Option<Identity>, LabError> {
-        let key = hashed(&["i", kind.as_str(), credential, account_id.unwrap_or("")]);
-        let body = serde_json::json!({"kind": kind.as_str(), "credential": credential, "account_id": account_id});
+        let key = introspect_key(kind, credential, account_id, project_id);
+        let body = serde_json::json!({"kind": kind.as_str(), "credential": credential,
+                                      "account_id": account_id, "project_id": project_id});
         self.cached("introspect", identities, key, || {
             let inner = self.clone();
             let req = self
@@ -911,87 +966,114 @@ impl Inner {
         .await
     }
 
-    async fn account(self: &Arc<Self>, account_id: &str) -> Result<Option<Identity>, LabError> {
-        let key = hashed(&["a", account_id]);
-        self.cached("account", identities, key, || {
-            let inner = self.clone();
-            let account_id = account_id.to_string();
-            async move {
-                let a = inner
-                    .answer(
-                        "account",
-                        inner
-                            .http
-                            .get(format!("{}/internal/accounts/{account_id}", inner.base)),
-                    )
-                    .await?;
-                let (identity, ttl) = inner.to_identity("account", a).await;
-                if identity.is_none() {
-                    inner.forget_balance(&account_id);
-                }
-                Ok((identity, ttl))
+    /// One `GET /internal/projects/{id}`: a 404 (unknown project) is an
+    /// inactive answer, as `{"active": false}` is.
+    async fn fetch_project(
+        self: &Arc<Self>,
+        project_id: &str,
+    ) -> Result<(Option<Identity>, Duration), LabError> {
+        let (status, body) = self
+            .request(
+                "project",
+                self.http
+                    .get(format!("{}/internal/projects/{project_id}", self.base)),
+            )
+            .await?;
+        let a = if status == 404 {
+            Answer {
+                active: false,
+                project_id: None,
+                account_id: None,
+                tier: None,
+                role: None,
+                api_key_id: None,
+                balance_micro_usd: None,
+                can_spend: None,
+                limits: None,
+                cache_ttl: None,
             }
+        } else if (200..300).contains(&status) {
+            let a: Answer = serde_json::from_slice(&body).map_err(|e| {
+                count("project", "unavailable");
+                LabError::Unavailable(format!("malformed: {e}"))
+            })?;
+            let mut a = Self::checked("project", a)?;
+            // The answer is about the project asked for, whatever it says.
+            a.project_id = Some(project_id.to_string());
+            a
+        } else {
+            count("project", "unavailable");
+            return Err(LabError::Unavailable(format!("HTTP {status}")));
+        };
+        let (identity, ttl) = self.to_identity("project", a).await;
+        if identity.is_none() {
+            self.forget_balance(project_id);
+        }
+        Ok((identity, ttl))
+    }
+
+    async fn project(self: &Arc<Self>, project_id: &str) -> Result<Option<Identity>, LabError> {
+        let key = hashed(&["p", project_id]);
+        self.cached("project", identities, key, || {
+            let inner = self.clone();
+            let project_id = project_id.to_string();
+            async move { inner.fetch_project(&project_id).await }
         })
         .await
     }
 
-    /// An inactive account must never keep a positive balance snapshot.
-    fn forget_balance(&self, account_id: &str) {
-        self.balances.lock().unwrap().remove(account_id);
+    /// An inactive project must never keep a balance snapshot.
+    fn forget_balance(&self, project_id: &str) {
+        self.balances.lock().unwrap().remove(project_id);
     }
 
-    async fn available_credits(&self, account_id: &str) -> Result<Option<Available>, LabError> {
-        if let Some(b) = self.balances.lock().unwrap().get(account_id) {
+    async fn available_balance(
+        self: &Arc<Self>,
+        project_id: &str,
+    ) -> Result<Option<Available>, LabError> {
+        if let Some(b) = self.balances.lock().unwrap().get(project_id) {
             if b.fetched.elapsed() < b.ttl {
                 return Ok(Some(Available {
-                    credits: b.balance,
+                    can_spend: b.can_spend,
+                    balance_micro_usd: b.balance_micro_usd,
                     cached: true,
                 }));
             }
         }
-        self.refresh_credits(account_id).await
+        self.refresh_balance(project_id).await
     }
 
-    async fn refresh_credits(&self, account_id: &str) -> Result<Option<Available>, LabError> {
+    async fn refresh_balance(
+        self: &Arc<Self>,
+        project_id: &str,
+    ) -> Result<Option<Available>, LabError> {
         let stale = |b: &Balance| b.servable_stale(self.timing.stale_grace);
-        let served = |credits| {
+        let served = |b: &Balance| {
             Ok(Some(Available {
-                credits,
+                can_spend: b.can_spend,
+                balance_micro_usd: b.balance_micro_usd,
                 cached: false,
             }))
         };
-        if let Some(b) = self.balances.lock().unwrap().get(account_id) {
+        if let Some(b) = self.balances.lock().unwrap().get(project_id) {
             if b.retry_at.is_some_and(|t| Instant::now() < t) && stale(b) {
-                count("account", "stale");
-                return served(b.balance);
+                count("project", "stale");
+                return served(b);
             }
         }
-        match self
-            .answer(
-                "account",
-                self.http
-                    .get(format!("{}/internal/accounts/{account_id}", self.base)),
-            )
-            .await
-        {
-            Ok(a) => {
-                let (id, _) = self.to_identity("account", a).await;
-                if id.is_none() {
-                    self.forget_balance(account_id);
-                    return Ok(None);
-                }
-                match self.balances.lock().unwrap().get(account_id) {
-                    Some(b) => served(b.balance),
-                    None => Ok(None),
-                }
-            }
+        match self.fetch_project(project_id).await {
+            Ok((None, _)) => Ok(None),
+            Ok((Some(_), _)) => match self.balances.lock().unwrap().get(project_id) {
+                Some(b) => served(b),
+                None => Ok(None),
+            },
             Err(LabError::Unavailable(m)) => {
                 let mut guard = self.balances.lock().unwrap();
-                match guard.get_mut(account_id) {
+                match guard.get_mut(project_id) {
                     Some(b) if stale(b) => {
-                        count("account", "stale");
+                        count("project", "stale");
                         b.retry_at = Some(Instant::now() + self.timing.stale_retry);
-                        served(b.balance)
+                        served(b)
                     }
                     _ => Err(LabError::Unavailable(m)),
                 }
@@ -1002,30 +1084,22 @@ impl Inner {
 
     async fn meilisearch(
         self: &Arc<Self>,
-        account_id: &str,
-        url: Option<&str>,
+        project_id: &str,
     ) -> Result<Option<MeiliTarget>, LabError> {
-        let key = hashed(&[
-            "m",
-            account_id,
-            url.map(|u| u.trim_end_matches('/')).unwrap_or(""),
-        ]);
+        let key = hashed(&["m", project_id]);
         let meili_ttl = self.timing.meili_ttl;
         let negative_ttl = self.timing.negative_ttl;
         self.cached("meilisearch", meili, key, || {
             let inner = self.clone();
-            let mut req = self.http.get(format!(
-                "{}/internal/accounts/{account_id}/meilisearch",
+            let req = self.http.get(format!(
+                "{}/internal/projects/{project_id}/meilisearch",
                 self.base
             ));
-            if let Some(u) = url {
-                req = req.query(&[("url", u)]);
-            }
             async move {
                 let (status, body) = inner.request("meilisearch", req).await?;
                 if status == 404 {
-                    // "No engine" is a negative answer: re-asked after 5 s, so
-                    // an engine added in Settings is picked up quickly.
+                    // "No Meilisearch" is a negative answer: re-asked after
+                    // 5 s, so one added to the project is picked up quickly.
                     count("meilisearch", "inactive");
                     return Ok((None, negative_ttl));
                 }
@@ -1052,23 +1126,23 @@ impl Inner {
 
     async fn ai(
         self: &Arc<Self>,
-        account_id: &str,
+        project_id: &str,
         rejected_key_id: Option<&str>,
     ) -> Result<Option<AiTarget>, LabError> {
-        let key = hashed(&["ai", account_id]);
+        let key = hashed(&["ai", project_id]);
         let Some(rejected) = rejected_key_id else {
             return self
                 .cached("ai", ai, key, || {
                     let inner = self.clone();
-                    let account_id = account_id.to_string();
-                    async move { inner.fetch_ai(&account_id, None).await }
+                    let project_id = project_id.to_string();
+                    async move { inner.fetch_ai(&project_id, None).await }
                 })
                 .await;
         };
         // Never served stale: the cached entry is the key that was refused.
         // Not a flight either: the answer depends on the refused key, and it
         // replaces whatever a flight asked for earlier lands with.
-        let (target, ttl) = self.fetch_ai(account_id, Some(rejected)).await?;
+        let (target, ttl) = self.fetch_ai(project_id, Some(rejected)).await?;
         let mut c = self.ai.lock().unwrap();
         match &target {
             Some(t) => {
@@ -1085,18 +1159,18 @@ impl Inner {
 
     async fn fetch_ai(
         &self,
-        account_id: &str,
+        project_id: &str,
         rejected_key_id: Option<&str>,
     ) -> Result<(Option<AiTarget>, Duration), LabError> {
         let mut req = self
             .http
-            .get(format!("{}/internal/accounts/{account_id}/ai", self.base));
+            .get(format!("{}/internal/projects/{project_id}/ai", self.base));
         if let Some(id) = rejected_key_id {
             req = req.query(&[("rejected_key_id", id)]);
         }
         let (status, body) = self.request("ai", req).await?;
         if status == 404 {
-            // "No AI for this account" is a negative answer, re-asked after
+            // "No AI for this project" is a negative answer, re-asked after
             // 5 s so one enabled in the Lab is picked up quickly.
             count("ai", "inactive");
             return Ok((None, self.timing.negative_ttl));
@@ -1150,13 +1224,16 @@ pub mod testing {
     pub struct FakeLabState {
         /// "kind:credential" → introspection JSON.
         pub credentials: Mutex<HashMap<String, Value>>,
-        pub accounts: Mutex<HashMap<String, Value>>,
-        /// "account|url" (url "" = default) → {"id","url","api_key"}.
+        /// Every introspection request body, in order.
+        pub introspections: Mutex<Vec<Value>>,
+        /// project → `GET /internal/projects/{id}` answer (absent: 404).
+        pub projects: Mutex<HashMap<String, Value>>,
+        /// project → {"id","url","api_key"} (absent: 404).
         pub meili: Mutex<HashMap<String, Value>>,
-        /// account → `/ai` answer ({base_url, api_key, key_id, default_model,
+        /// project → `/ai` answer ({base_url, api_key, key_id, default_model,
         /// vision_model, cache_ttl}).
         pub ai: Mutex<HashMap<String, Value>>,
-        /// account → the answer served (and then made current) to a call that
+        /// project → the answer served (and then made current) to a call that
         /// carries a `rejected_key_id`.
         pub ai_rotated: Mutex<HashMap<String, Value>>,
         /// The `rejected_key_id` of every `/ai` call, in order.
@@ -1231,56 +1308,37 @@ pub mod testing {
                                 if s.malformed.load(Ordering::SeqCst) {
                                     return Ok::<_, StatusCode>(Json(json!({"active": "yes"})));
                                 }
-                                let key = format!(
-                                    "{}:{}",
-                                    b["kind"].as_str().unwrap_or(""),
-                                    b["credential"].as_str().unwrap_or("")
-                                );
-                                Ok(Json(
-                                    s.credentials
-                                        .lock()
-                                        .unwrap()
-                                        .get(&key)
-                                        .cloned()
-                                        .unwrap_or(json!({"active": false})),
-                                ))
+                                s.introspections.lock().unwrap().push(b.clone());
+                                let kind = b["kind"].as_str().unwrap_or("");
+                                let key =
+                                    format!("{kind}:{}", b["credential"].as_str().unwrap_or(""));
+                                let mut v = s
+                                    .credentials
+                                    .lock()
+                                    .unwrap()
+                                    .get(&key)
+                                    .cloned()
+                                    .unwrap_or(json!({"active": false}));
+                                // Like the Lab: a session's project is the
+                                // request's `project_id` hint.
+                                if kind == "session" && v["active"] == json!(true) {
+                                    v["project_id"] = b["project_id"].clone();
+                                }
+                                Ok(Json(v))
                             },
                         ),
                     )
                     .route(
-                        "/internal/accounts/{id}",
+                        "/internal/projects/{id}",
                         get(
                             |State(s): State<Arc<FakeLabState>>,
                              h: HeaderMap,
                              Path(id): Path<String>| async move {
                                 gate(&s, &h).await?;
-                                Ok::<_, StatusCode>(Json(
-                                    s.accounts
-                                        .lock()
-                                        .unwrap()
-                                        .get(&id)
-                                        .cloned()
-                                        .unwrap_or(json!({"active": false})),
-                                ))
-                            },
-                        ),
-                    )
-                    .route(
-                        "/internal/accounts/{id}/meilisearch",
-                        get(
-                            |State(s): State<Arc<FakeLabState>>,
-                             h: HeaderMap,
-                             Path(id): Path<String>,
-                             Query(q): Query<HashMap<String, String>>| async move {
-                                gate(&s, &h).await?;
-                                let key = format!(
-                                    "{id}|{}",
-                                    q.get("url").map(|u| u.trim_end_matches('/')).unwrap_or("")
-                                );
-                                s.meili
+                                s.projects
                                     .lock()
                                     .unwrap()
-                                    .get(&key)
+                                    .get(&id)
                                     .cloned()
                                     .map(Json)
                                     .ok_or(StatusCode::NOT_FOUND)
@@ -1288,7 +1346,24 @@ pub mod testing {
                         ),
                     )
                     .route(
-                        "/internal/accounts/{id}/ai",
+                        "/internal/projects/{id}/meilisearch",
+                        get(
+                            |State(s): State<Arc<FakeLabState>>,
+                             h: HeaderMap,
+                             Path(id): Path<String>| async move {
+                                gate(&s, &h).await?;
+                                s.meili
+                                    .lock()
+                                    .unwrap()
+                                    .get(&id)
+                                    .cloned()
+                                    .map(Json)
+                                    .ok_or(StatusCode::NOT_FOUND)
+                            },
+                        ),
+                    )
+                    .route(
+                        "/internal/projects/{id}/ai",
                         get(
                             |State(s): State<Arc<FakeLabState>>,
                              h: HeaderMap,
@@ -1322,18 +1397,37 @@ pub mod testing {
             json!({"instance_id": INSTANCE_ID, "kind": "hosted", "product": "scrapix",
                    "region": "eu-west-1", "lab_url": "http://lab"})
         }
-        pub fn identity(account: &str, tier: &str, balance: i64) -> Value {
-            let limits = match tier {
+        /// The team every fake project belongs to.
+        pub const TEAM: &'static str = "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0";
+
+        fn limits(tier: &str) -> Value {
+            match tier {
                 "pro" => {
                     json!({"concurrent_jobs": 10, "rate_limit_rpm": 1200, "max_depth": 10, "js_rendering": true})
                 }
                 _ => {
                     json!({"concurrent_jobs": 1, "rate_limit_rpm": 60, "max_depth": 3, "js_rendering": false})
                 }
-            };
-            json!({"active": true, "account_id": account, "tier": tier, "role": null, "api_key_id": null,
-                   "principal": {"type": "api_key", "user_id": null}, "credits": {"balance": balance},
-                   "limits": limits})
+            }
+        }
+
+        /// An active introspection answer for a credential of `project`
+        /// (team [`Self::TEAM`]); `can_spend` while `balance` (micro-USD) is
+        /// positive.
+        pub fn identity(project: &str, tier: &str, balance: i64) -> Value {
+            json!({"active": true, "project_id": project, "account_id": Self::TEAM, "tier": tier,
+                   "role": null, "api_key_id": null,
+                   "principal": {"type": "api_key", "user_id": null},
+                   "balance_micro_usd": balance, "can_spend": balance > 0,
+                   "limits": Self::limits(tier)})
+        }
+
+        /// A `GET /internal/projects/{id}` answer for an active project of
+        /// team [`Self::TEAM`].
+        pub fn project(project: &str, tier: &str, balance: i64) -> Value {
+            json!({"project_id": project, "account_id": Self::TEAM, "active": true, "tier": tier,
+                   "balance_micro_usd": balance, "can_spend": balance > 0,
+                   "limits": Self::limits(tier)})
         }
         pub fn set_credential(&self, kind: &str, credential: &str, v: Value) {
             self.state
@@ -1342,34 +1436,50 @@ pub mod testing {
                 .unwrap()
                 .insert(format!("{kind}:{credential}"), v);
         }
-        pub fn set_account(&self, account: &str, v: Value) {
+        /// The project's `GET /internal/projects/{id}` answer.
+        pub fn set_project(&self, project: &str, v: Value) {
             self.state
-                .accounts
+                .projects
                 .lock()
                 .unwrap()
-                .insert(account.to_string(), v);
+                .insert(project.to_string(), v);
+        }
+        /// The project's Meilisearch (`None` → 404).
+        pub fn set_meilisearch(&self, project: &str, url: Option<&str>, api_key: &str) {
+            let mut m = self.state.meili.lock().unwrap();
+            match url {
+                Some(u) => m.insert(
+                    project.to_string(),
+                    json!({"id": "m1", "url": u, "api_key": api_key}),
+                ),
+                None => m.remove(project),
+            };
+        }
+        /// Every introspection request body so far.
+        pub fn introspections(&self) -> Vec<Value> {
+            self.state.introspections.lock().unwrap().clone()
         }
         fn ai_json(&self, t: &AiTarget) -> Value {
             json!({"base_url": t.base_url, "api_key": t.api_key, "key_id": t.key_id,
                    "default_model": t.default_model, "vision_model": t.vision_model,
                    "cache_ttl": self.state.ai_cache_ttl.load(Ordering::SeqCst)})
         }
-        /// The account's `/ai` answer (`None` → 404).
-        pub fn set_ai(&self, account: &str, target: Option<AiTarget>) {
+        /// The project's `/ai` answer (`None` → 404).
+        pub fn set_ai(&self, project: &str, target: Option<AiTarget>) {
             let mut ai = self.state.ai.lock().unwrap();
             match target {
-                Some(t) => ai.insert(account.to_string(), self.ai_json(&t)),
-                None => ai.remove(account),
+                Some(t) => ai.insert(project.to_string(), self.ai_json(&t)),
+                None => ai.remove(project),
             };
         }
         /// What a call carrying a `rejected_key_id` is served (and is current
         /// from then on).
-        pub fn rotate_ai(&self, account: &str, target: AiTarget) {
+        pub fn rotate_ai(&self, project: &str, target: AiTarget) {
             self.state
                 .ai_rotated
                 .lock()
                 .unwrap()
-                .insert(account.to_string(), self.ai_json(&target));
+                .insert(project.to_string(), self.ai_json(&target));
         }
         pub fn set_ai_cache_ttl(&self, secs: i64) {
             self.state.ai_cache_ttl.store(secs, Ordering::SeqCst)
@@ -1412,10 +1522,10 @@ mod tests {
         }
     }
 
-    async fn credits(c: &LabClient, account: &str) -> Result<Option<i64>, LabError> {
-        c.available_credits(account)
+    async fn credits(c: &LabClient, project: &str) -> Result<Option<i64>, LabError> {
+        c.available_balance(project)
             .await
-            .map(|a| a.map(|a| a.credits))
+            .map(|a| a.map(|a| a.balance_micro_usd))
     }
 
     async fn setup() -> (FakeLab, LabClient) {
@@ -1476,11 +1586,11 @@ mod tests {
         let (lab, c) = setup().await;
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .is_some());
-        assert!(c.account(ACCT).await.is_ok());
+        assert!(c.project(ACCT).await.is_ok());
         // `authorized` in the fake requires X-Lab-Instance-Id on every gated
         // route; a client without it would have been 401 (CredentialsRejected).
         assert_eq!(lab.calls(), 2);
@@ -1491,11 +1601,18 @@ mod tests {
         let (lab, c) = setup().await;
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
         let id = c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((id.account_id.as_str(), id.tier.as_str()), (ACCT, "pro"));
+        assert_eq!(
+            (
+                id.project_id.as_deref(),
+                id.account_id.as_str(),
+                id.tier.as_str()
+            ),
+            (Some(ACCT), FakeLab::TEAM, "pro")
+        );
         assert_eq!(
             id.limits,
             Some(scrapix_auth::Limits {
@@ -1505,12 +1622,12 @@ mod tests {
                 js_rendering: true
             })
         );
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap();
         assert_eq!(lab.calls(), 1, "second call served from cache");
         tokio::time::sleep(Duration::from_millis(250)).await;
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap();
         assert_eq!(lab.calls(), 2, "refetched after ttl");
@@ -1520,18 +1637,18 @@ mod tests {
     async fn inactive_is_cached_briefly() {
         let (lab, c) = setup().await;
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_x", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_x", None, None)
             .await
             .unwrap()
             .is_none());
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_x", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_x", None, None)
             .await
             .unwrap()
             .is_none());
         assert_eq!(lab.calls(), 1);
         tokio::time::sleep(Duration::from_millis(150)).await;
-        c.introspect(CredentialKind::ApiKey, "sk_live_x", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_x", None, None)
             .await
             .unwrap();
         assert_eq!(lab.calls(), 2);
@@ -1542,16 +1659,16 @@ mod tests {
         let (lab, c) = setup().await;
         lab.set_credential("session", "jwt", FakeLab::identity(ACCT, "free", 1));
         assert!(c
-            .introspect(CredentialKind::Bearer, "jwt", None)
+            .introspect(CredentialKind::Bearer, "jwt", None, None)
             .await
             .unwrap()
             .is_none());
         assert!(c
-            .introspect(CredentialKind::Session, "jwt", None)
+            .introspect(CredentialKind::Session, "jwt", None, None)
             .await
             .unwrap()
             .is_some());
-        c.introspect(CredentialKind::Session, "jwt", Some(ACCT))
+        c.introspect(CredentialKind::Session, "jwt", Some(ACCT), None)
             .await
             .unwrap();
         assert_eq!(lab.calls(), 3);
@@ -1561,7 +1678,7 @@ mod tests {
     async fn lab_down_serves_stale_then_fails_closed() {
         let (lab, c) = setup().await;
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap();
         lab.set_down(true);
@@ -1570,7 +1687,7 @@ mod tests {
             scrapix_core::metrics::lab_requests_total().with_label_values(&["introspect", "stale"]);
         let stale_before = stale.get();
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .is_some());
@@ -1580,7 +1697,7 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(450)).await; // past grace
         assert!(matches!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await,
             Err(LabError::Unavailable(_))
         ));
@@ -1596,14 +1713,14 @@ mod tests {
         v["cache_ttl"] = json!(0);
         lab.set_credential("session", "jwt_expiring", v);
         assert!(c
-            .introspect(CredentialKind::Session, "jwt_expiring", None)
+            .introspect(CredentialKind::Session, "jwt_expiring", None, None)
             .await
             .unwrap()
             .is_some());
         lab.set_down(true);
         assert!(
             matches!(
-                c.introspect(CredentialKind::Session, "jwt_expiring", None)
+                c.introspect(CredentialKind::Session, "jwt_expiring", None, None)
                     .await,
                 Err(LabError::Unavailable(_))
             ),
@@ -1615,7 +1732,7 @@ mod tests {
         // served stale either.
         lab.set_down(false);
         lab.set_credential("bearer", "tok", FakeLab::identity(ACCT, "pro", 50));
-        c.introspect(CredentialKind::Bearer, "tok", None)
+        c.introspect(CredentialKind::Bearer, "tok", None, None)
             .await
             .unwrap()
             .unwrap();
@@ -1623,13 +1740,14 @@ mod tests {
         let mut v = FakeLab::identity(ACCT, "pro", 50);
         v["cache_ttl"] = json!(0);
         lab.set_credential("bearer", "tok", v);
-        c.introspect(CredentialKind::Bearer, "tok", None)
+        c.introspect(CredentialKind::Bearer, "tok", None, None)
             .await
             .unwrap()
             .unwrap();
         lab.set_down(true);
         assert!(matches!(
-            c.introspect(CredentialKind::Bearer, "tok", None).await,
+            c.introspect(CredentialKind::Bearer, "tok", None, None)
+                .await,
             Err(LabError::Unavailable(_))
         ));
     }
@@ -1639,11 +1757,9 @@ mod tests {
     #[tokio::test]
     async fn a_cache_ttl_0_balance_is_never_served_stale() {
         let (lab, c) = setup().await;
-        lab.set_account(
-            ACCT,
-            json!({"active": true, "account_id": ACCT, "tier": "pro",
-                   "credits": {"balance": 100}, "cache_ttl": 0}),
-        );
+        let mut v = FakeLab::project(ACCT, "pro", 100);
+        v["cache_ttl"] = json!(0);
+        lab.set_project(ACCT, v);
         assert_eq!(credits(&c, ACCT).await.unwrap(), Some(100));
         lab.set_down(true);
         assert!(matches!(
@@ -1651,7 +1767,7 @@ mod tests {
             Err(LabError::Unavailable(_))
         ));
         assert!(matches!(
-            c.account(ACCT).await,
+            c.project(ACCT).await,
             Err(LabError::Unavailable(_))
         ));
     }
@@ -1661,7 +1777,7 @@ mod tests {
         let (lab, c) = setup().await;
         lab.set_down(true);
         assert!(matches!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_new", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_new", None, None)
                 .await,
             Err(LabError::Unavailable(_))
         ));
@@ -1675,7 +1791,7 @@ mod tests {
             .store(1_000, std::sync::atomic::Ordering::SeqCst);
         let started = std::time::Instant::now();
         assert!(matches!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await,
             Err(LabError::Unavailable(_))
         ));
@@ -1692,7 +1808,7 @@ mod tests {
             .malformed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(matches!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await,
             Err(LabError::Unavailable(_))
         ));
@@ -1704,20 +1820,20 @@ mod tests {
         let mut v = FakeLab::identity(ACCT, "pro", 1);
         v["cache_ttl"] = json!(-5);
         lab.set_credential("api_key", "sk_live_neg", v.clone());
-        c.introspect(CredentialKind::ApiKey, "sk_live_neg", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_neg", None, None)
             .await
             .unwrap();
-        c.introspect(CredentialKind::ApiKey, "sk_live_neg", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_neg", None, None)
             .await
             .unwrap();
         assert_eq!(lab.calls(), 2, "ttl <= 0 means no caching");
         v["cache_ttl"] = json!(1_000_000_000u64);
         lab.set_credential("api_key", "sk_live_big", v);
-        c.introspect(CredentialKind::ApiKey, "sk_live_big", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_big", None, None)
             .await
             .unwrap();
         assert!(
-            c.cached_ttl_for_test(CredentialKind::ApiKey, "sk_live_big", None)
+            c.cached_ttl_for_test(CredentialKind::ApiKey, "sk_live_big", None, None)
                 .unwrap()
                 <= Duration::from_secs(300)
         );
@@ -1731,7 +1847,7 @@ mod tests {
             "sk_live_secret_value",
             FakeLab::identity(ACCT, "pro", 1),
         );
-        c.introspect(CredentialKind::ApiKey, "sk_live_secret_value", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_secret_value", None, None)
             .await
             .unwrap();
         assert!(!c
@@ -1749,7 +1865,7 @@ mod tests {
                 &format!("k{i}"),
                 FakeLab::identity(ACCT, "pro", 1),
             );
-            c.introspect(CredentialKind::ApiKey, &format!("k{i}"), None)
+            c.introspect(CredentialKind::ApiKey, &format!("k{i}"), None, None)
                 .await
                 .unwrap();
         }
@@ -1759,49 +1875,39 @@ mod tests {
     #[tokio::test]
     async fn balance_is_the_labs_number_and_refreshes_after_ttl() {
         let (lab, c) = setup().await;
-        lab.set_account(
-            ACCT,
-            json!({"active": true, "account_id": ACCT, "tier": "pro", "credits": {"balance": 100}}),
-        );
+        lab.set_project(ACCT, FakeLab::project(ACCT, "pro", 100));
         assert_eq!(credits(&c, ACCT).await.unwrap(), Some(100));
-        lab.set_account(
-            ACCT,
-            json!({"active": true, "account_id": ACCT, "tier": "pro", "credits": {"balance": 70}}),
-        );
+        lab.set_project(ACCT, FakeLab::project(ACCT, "pro", 70));
         assert_eq!(credits(&c, ACCT).await.unwrap(), Some(100), "cached");
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(credits(&c, ACCT).await.unwrap(), Some(70), "fresh snapshot");
     }
 
     #[tokio::test]
-    async fn inactive_account_never_regains_a_balance_from_the_stale_snapshot() {
+    async fn inactive_project_never_regains_a_balance_from_the_stale_snapshot() {
         let (lab, c) = setup().await;
-        let active =
-            json!({"active": true, "account_id": ACCT, "tier": "pro", "credits": {"balance": 100}});
-        lab.set_account(ACCT, active.clone());
+        let active = FakeLab::project(ACCT, "pro", 100);
+        lab.set_project(ACCT, active.clone());
         assert_eq!(credits(&c, ACCT).await.unwrap(), Some(100));
-        lab.set_account(ACCT, json!({"active": false}));
+        lab.set_project(ACCT, json!({"active": false}));
         tokio::time::sleep(Duration::from_millis(250)).await; // past ttl
         assert_eq!(credits(&c, ACCT).await.unwrap(), None);
         lab.set_down(true);
         let r = credits(&c, ACCT).await;
         assert!(
             matches!(r, Ok(None) | Err(LabError::Unavailable(_))),
-            "deactivated account must not get a balance back: {r:?}"
+            "deactivated project must not get a balance back: {r:?}"
         );
     }
 
     #[tokio::test]
-    async fn account_inactive_answer_drops_the_balance_snapshot() {
+    async fn project_inactive_answer_drops_the_balance_snapshot() {
         let (lab, c) = setup().await;
-        lab.set_account(
-            ACCT,
-            json!({"active": true, "account_id": ACCT, "tier": "pro", "credits": {"balance": 100}}),
-        );
-        assert!(c.account(ACCT).await.unwrap().is_some());
-        lab.set_account(ACCT, json!({"active": false}));
+        lab.set_project(ACCT, FakeLab::project(ACCT, "pro", 100));
+        assert!(c.project(ACCT).await.unwrap().is_some());
+        lab.set_project(ACCT, json!({"active": false}));
         tokio::time::sleep(Duration::from_millis(250)).await; // past ttl
-        assert!(c.account(ACCT).await.unwrap().is_none());
+        assert!(c.project(ACCT).await.unwrap().is_none());
         lab.set_down(true);
         let r = credits(&c, ACCT).await;
         assert!(
@@ -1814,7 +1920,7 @@ mod tests {
     async fn lab_4xx_is_bad_response_and_never_served_stale() {
         let (lab, c) = setup().await;
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap();
         lab.state
@@ -1822,7 +1928,7 @@ mod tests {
             .store(400, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(250)).await; // past ttl, inside grace
         assert_eq!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await,
             Err(LabError::BadResponse(400))
         );
@@ -1845,60 +1951,119 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_account_has_no_balance() {
+    async fn unknown_project_has_no_balance() {
         let (_lab, c) = setup().await;
         assert_eq!(credits(&c, ACCT).await.unwrap(), None);
     }
 
     #[tokio::test]
-    async fn meilisearch_lookup_default_and_by_url() {
+    async fn meilisearch_is_the_projects_one() {
         let (lab, c) = setup().await;
-        lab.state.meili.lock().unwrap().insert(
-            format!("{ACCT}|"),
-            json!({"id": "e1", "url": "http://m:7700", "api_key": "k"}),
-        );
-        lab.state.meili.lock().unwrap().insert(
-            format!("{ACCT}|http://b:7700"),
-            json!({"id": "e2", "url": "http://b:7700/", "api_key": ""}),
-        );
-        let d = c.meilisearch(ACCT, None).await.unwrap().unwrap();
+        lab.set_meilisearch(ACCT, Some("http://m:7700/"), "k");
+        let d = c.meilisearch(ACCT).await.unwrap().unwrap();
         assert_eq!(
             (d.url.as_str(), d.api_key.as_deref()),
             ("http://m:7700", Some("k"))
         );
-        let b = c
-            .meilisearch(ACCT, Some("http://b:7700/"))
-            .await
-            .unwrap()
-            .unwrap();
+        let other = "22222222-2222-2222-2222-222222222222";
+        lab.set_meilisearch(other, Some("http://b:7700"), "");
+        let b = c.meilisearch(other).await.unwrap().unwrap();
         assert_eq!(b.api_key, None, "empty key maps to None");
-        assert!(c
-            .meilisearch(ACCT, Some("http://none:7700"))
-            .await
-            .unwrap()
-            .is_none());
     }
 
-    /// Important 3: "no engine" is a negative answer, re-asked after
+    /// Important 3: "no Meilisearch" is a negative answer, re-asked after
     /// `negative_ttl`, not the positive `meili_ttl`.
     #[tokio::test]
-    async fn missing_meilisearch_engine_is_cached_briefly() {
+    async fn missing_meilisearch_is_cached_briefly() {
         let (lab, c) = setup().await; // negative_ttl 100 ms, meili_ttl 200 ms
-        assert!(c.meilisearch(ACCT, None).await.unwrap().is_none());
-        assert!(c.meilisearch(ACCT, None).await.unwrap().is_none());
+        assert!(c.meilisearch(ACCT).await.unwrap().is_none());
+        assert!(c.meilisearch(ACCT).await.unwrap().is_none());
         assert_eq!(lab.calls(), 1, "negative cached");
-        lab.state.meili.lock().unwrap().insert(
-            format!("{ACCT}|"),
-            json!({"id": "e1", "url": "http://m:7700", "api_key": "k"}),
-        );
+        lab.set_meilisearch(ACCT, Some("http://m:7700"), "k");
         tokio::time::sleep(Duration::from_millis(150)).await; // past negative, inside meili_ttl
         assert_eq!(
-            c.meilisearch(ACCT, None).await.unwrap().unwrap().url,
+            c.meilisearch(ACCT).await.unwrap().unwrap().url,
             "http://m:7700"
         );
         assert_eq!(lab.calls(), 2);
-        c.meilisearch(ACCT, None).await.unwrap();
+        c.meilisearch(ACCT).await.unwrap();
         assert_eq!(lab.calls(), 2, "positive cached");
+    }
+
+    /// The tenant is the project: introspection carries it, and a session's
+    /// project is the `project_id` hint it was asked with, which is part of
+    /// the cache key (two projects of one session never share an answer).
+    #[tokio::test]
+    async fn a_sessions_project_hint_reaches_the_lab_and_keys_the_cache() {
+        let (lab, c) = setup().await;
+        let mut v = FakeLab::identity(ACCT, "pro", 10);
+        v["project_id"] = serde_json::Value::Null;
+        lab.set_credential("session", "jwt", v);
+        let p1 = "33333333-3333-3333-3333-333333333333";
+        let p2 = "44444444-4444-4444-4444-444444444444";
+        let none = c
+            .introspect(CredentialKind::Session, "jwt", None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(none.project_id, None, "no hint: no tenant");
+        let one = c
+            .introspect(CredentialKind::Session, "jwt", Some(ACCT), Some(p1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.project_id.as_deref(), Some(p1));
+        assert_eq!(one.account_id, FakeLab::TEAM);
+        let two = c
+            .introspect(CredentialKind::Session, "jwt", Some(ACCT), Some(p2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(two.project_id.as_deref(), Some(p2));
+        assert_eq!(lab.calls(), 3, "one cache entry per project hint");
+        let bodies = lab.introspections();
+        assert_eq!(bodies[1]["project_id"], json!(p1));
+        assert_eq!(bodies[1]["account_id"], json!(ACCT));
+        assert_eq!(bodies[0]["project_id"], serde_json::Value::Null);
+        // An API key's project is its own; its balance is remembered for it.
+        lab.set_credential("api_key", "sk_live_p", FakeLab::identity(p1, "pro", 7));
+        let id = c
+            .introspect(CredentialKind::ApiKey, "sk_live_p", None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id.project_id.as_deref(), Some(p1));
+        let calls = lab.calls();
+        let a = c.available_balance(p1).await.unwrap().unwrap();
+        assert_eq!(
+            (a.can_spend, a.balance_micro_usd, a.cached),
+            (true, 7, true)
+        );
+        assert_eq!(lab.calls(), calls, "snapshot taken from the introspection");
+    }
+
+    /// `GET /internal/projects/{id}`: a 404 and an inactive (deleted)
+    /// project are both no tenant; `can_spend` false is a tenant that may
+    /// not start billable work.
+    #[tokio::test]
+    async fn project_lookup_and_can_spend() {
+        let (lab, c) = setup().await;
+        assert_eq!(c.project(ACCT).await.unwrap(), None, "404");
+        assert_eq!(c.available_balance(ACCT).await.unwrap(), None);
+        lab.set_project(ACCT, FakeLab::project(ACCT, "pro", 0));
+        tokio::time::sleep(Duration::from_millis(150)).await; // past negative ttl
+        let id = c.project(ACCT).await.unwrap().unwrap();
+        assert_eq!(
+            (id.project_id.as_deref(), id.account_id.as_str()),
+            (Some(ACCT), FakeLab::TEAM)
+        );
+        let a = c.available_balance(ACCT).await.unwrap().unwrap();
+        assert!(!a.can_spend);
+        let mut deleted = FakeLab::project(ACCT, "pro", 100);
+        deleted["active"] = json!(false);
+        deleted["can_spend"] = json!(false);
+        lab.set_project(ACCT, deleted);
+        assert_eq!(c.refresh_balance(ACCT).await.unwrap(), None);
     }
 
     fn ai_target(key_id: &str) -> AiTarget {
@@ -1990,14 +2155,14 @@ mod tests {
     async fn a_stale_key_backs_off_before_asking_the_lab_again() {
         let (lab, c) = setup().await; // ttl 200, grace 400, stale_retry 100 (ms)
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap();
         lab.set_down(true);
         tokio::time::sleep(Duration::from_millis(250)).await; // past ttl
         for _ in 0..5 {
             assert!(c
-                .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+                .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await
                 .unwrap()
                 .is_some());
@@ -2005,14 +2170,14 @@ mod tests {
         assert_eq!(lab.calls(), 2, "one failed retry, then served stale");
         tokio::time::sleep(Duration::from_millis(120)).await; // backoff over
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .is_some());
         assert_eq!(lab.calls(), 3, "retried after the backoff");
         tokio::time::sleep(Duration::from_millis(300)).await; // 670 ms: past ttl + grace
         assert!(matches!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await,
             Err(LabError::Unavailable(_))
         ));
@@ -2021,10 +2186,7 @@ mod tests {
     #[tokio::test]
     async fn a_stale_balance_backs_off_before_asking_the_lab_again() {
         let (lab, c) = setup().await;
-        lab.set_account(
-            ACCT,
-            json!({"active": true, "account_id": ACCT, "tier": "pro", "credits": {"balance": 100}}),
-        );
+        lab.set_project(ACCT, FakeLab::project(ACCT, "pro", 100));
         assert_eq!(credits(&c, ACCT).await.unwrap(), Some(100));
         lab.set_down(true);
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2054,11 +2216,13 @@ mod tests {
             .store(500, std::sync::atomic::Ordering::SeqCst);
         let first = {
             let c = c.clone();
-            tokio::spawn(async move { c.introspect(CredentialKind::ApiKey, "k1", None).await })
+            tokio::spawn(
+                async move { c.introspect(CredentialKind::ApiKey, "k1", None, None).await },
+            )
         };
         tokio::time::sleep(Duration::from_millis(50)).await; // k1 holds the only slot
         let started = Instant::now();
-        let second = c.introspect(CredentialKind::ApiKey, "k2", None).await;
+        let second = c.introspect(CredentialKind::ApiKey, "k2", None, None).await;
         assert_eq!(
             second,
             Err(LabError::Unavailable("Lab client saturated".into()))
@@ -2080,19 +2244,24 @@ mod tests {
     async fn negative_answers_never_evict_positive_ones() {
         let (lab, c) = setup().await; // capacity 3 each
         lab.set_credential("api_key", "sk_live_good", FakeLab::identity(ACCT, "pro", 1));
-        c.introspect(CredentialKind::ApiKey, "sk_live_good", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_good", None, None)
             .await
             .unwrap();
         for i in 0..20 {
             assert!(c
-                .introspect(CredentialKind::ApiKey, &format!("sk_live_spray{i}"), None)
+                .introspect(
+                    CredentialKind::ApiKey,
+                    &format!("sk_live_spray{i}"),
+                    None,
+                    None
+                )
                 .await
                 .unwrap()
                 .is_none());
         }
         let calls = lab.calls();
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_good", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_good", None, None)
             .await
             .unwrap()
             .is_some());
@@ -2104,13 +2273,13 @@ mod tests {
     async fn a_negative_answer_replaces_a_positive_one() {
         let (lab, c) = setup().await;
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 1));
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap();
         lab.set_credential("api_key", "sk_live_a", json!({"active": false}));
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .is_none());
@@ -2118,7 +2287,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await; // negative expired
         assert!(
             matches!(
-                c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+                c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                     .await,
                 Err(LabError::Unavailable(_))
             ),
@@ -2164,7 +2333,7 @@ mod tests {
         assert_eq!(c.instances_me().await, Err(LabError::BadResponse(307)));
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 1));
         assert_eq!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await,
             Err(LabError::BadResponse(307))
         );
@@ -2193,7 +2362,7 @@ mod tests {
         let tasks: Vec<_> = (0..n)
             .map(|_| {
                 let c = c.clone();
-                tokio::spawn(async move { c.introspect(kind, credential, None).await })
+                tokio::spawn(async move { c.introspect(kind, credential, None, None).await })
             })
             .collect();
         let mut out = Vec::new();
@@ -2210,7 +2379,7 @@ mod tests {
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
         slow(&lab, 50);
         for answer in herd(&c, CredentialKind::ApiKey, "sk_live_a", 20).await {
-            assert_eq!(answer.unwrap().unwrap().account_id, ACCT);
+            assert_eq!(answer.unwrap().unwrap().project_id.as_deref(), Some(ACCT));
         }
         assert_eq!(lab.calls(), 1, "a cold key: one call for 20 callers");
         tokio::time::sleep(Duration::from_millis(250)).await; // past ttl
@@ -2247,7 +2416,7 @@ mod tests {
         assert_eq!(flights_in_the_air(&c), 0);
         lab.set_down(false);
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .is_some());
@@ -2261,7 +2430,7 @@ mod tests {
         let (lab, c) = setup().await; // ttl 200, grace 400 (ms)
         let c = Arc::new(c);
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap();
         lab.set_down(true);
@@ -2284,7 +2453,7 @@ mod tests {
         let first = {
             let c = c.clone();
             tokio::spawn(async move {
-                c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+                c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                     .await
             })
         };
@@ -2292,7 +2461,7 @@ mod tests {
         let second = {
             let c = c.clone();
             tokio::spawn(async move {
-                c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+                c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                     .await
             })
         };
@@ -2312,7 +2481,7 @@ mod tests {
         let only = {
             let c = c.clone();
             tokio::spawn(async move {
-                c.introspect(CredentialKind::ApiKey, "sk_live_b", None)
+                c.introspect(CredentialKind::ApiKey, "sk_live_b", None, None)
                     .await
             })
         };
@@ -2322,7 +2491,7 @@ mod tests {
         assert_eq!(flights_in_the_air(&c), 0);
         slow(&lab, 0);
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_b", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_b", None, None)
             .await
             .unwrap()
             .is_some());
@@ -2331,6 +2500,7 @@ mod tests {
 
     fn some_identity() -> Identity {
         Identity {
+            project_id: Some(ACCT.into()),
             account_id: ACCT.into(),
             tier: "pro".into(),
             role: None,
@@ -2409,7 +2579,7 @@ mod tests {
             timing,
         ));
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .unwrap();
@@ -2420,7 +2590,7 @@ mod tests {
     async fn an_entry_close_to_expiry_is_served_and_refreshed_in_the_background() {
         let (lab, c) = setup_refresh(Duration::from_millis(400)).await;
         tokio::time::sleep(Duration::from_millis(1000)).await;
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2444,7 +2614,7 @@ mod tests {
         // a Lab call on the request path.
         let started = Instant::now();
         let id = c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .unwrap();
@@ -2472,7 +2642,7 @@ mod tests {
         lab.set_down(true);
         for _ in 0..3 {
             assert!(c
-                .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+                .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await
                 .unwrap()
                 .is_some());
@@ -2482,7 +2652,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await; // 2.1 s: past the ttl
         assert!(
             matches!(
-                c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+                c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                     .await,
                 Err(LabError::Unavailable(_))
             ),
@@ -2497,19 +2667,19 @@ mod tests {
         let (lab, c) = setup_refresh(Duration::from_millis(400)).await;
         tokio::time::sleep(Duration::from_millis(1700)).await;
         lab.set_down(true);
-        c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+        c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .unwrap();
         tokio::time::sleep(Duration::from_millis(400)).await; // 2.1 s: stale
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .is_some());
         tokio::time::sleep(Duration::from_millis(400)).await; // 2.5 s: past ttl + grace
         assert!(matches!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await,
             Err(LabError::Unavailable(_))
         ));
@@ -2523,13 +2693,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1700)).await;
         lab.set_credential("api_key", "sk_live_a", json!({"active": false}));
         assert!(c
-            .introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            .introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
             .await
             .unwrap()
             .is_some());
         tokio::time::sleep(Duration::from_millis(50)).await; // 1.75 s: refreshed
         assert_eq!(
-            c.introspect(CredentialKind::ApiKey, "sk_live_a", None)
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
                 .await,
             Ok(None),
             "still inside the first answer's ttl"
@@ -2553,13 +2723,15 @@ mod tests {
         let keys: Vec<String> = (0..5).map(|i| format!("sk_live_{i}")).collect();
         for k in &keys {
             lab.set_credential("api_key", k, FakeLab::identity(ACCT, "pro", 50));
-            c.introspect(CredentialKind::ApiKey, k, None).await.unwrap();
+            c.introspect(CredentialKind::ApiKey, k, None, None)
+                .await
+                .unwrap();
         }
         tokio::time::sleep(Duration::from_millis(1700)).await;
         slow(&lab, 200);
         for k in &keys {
             assert!(c
-                .introspect(CredentialKind::ApiKey, k, None)
+                .introspect(CredentialKind::ApiKey, k, None, None)
                 .await
                 .unwrap()
                 .is_some());
@@ -2591,7 +2763,7 @@ mod tests {
             assert!(answer.unwrap().is_some());
         }
         assert_eq!(lab.calls(), 5 + 5);
-        c.introspect(CredentialKind::Session, "jwt_expiring", None)
+        c.introspect(CredentialKind::Session, "jwt_expiring", None, None)
             .await
             .unwrap();
         assert_eq!(lab.calls(), 11, "a later caller fetches again");

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 const RAILS_TABLES: &[&str] = &[
     "accounts",
+    "projects",
+    "instances",
     "account_members",
     "users",
     "api_keys",

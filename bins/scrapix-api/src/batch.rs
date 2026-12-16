@@ -544,7 +544,7 @@ async fn run_batch(
     concurrency: usize,
 ) {
     let started = std::time::Instant::now();
-    let account_id = account_ctx.as_ref().map(|c| c.account_id.clone());
+    let account_id = account_ctx.as_ref().map(|c| c.project_id.clone());
 
     let mut outcomes = ScrapeTasks::new(
         state.clone(),

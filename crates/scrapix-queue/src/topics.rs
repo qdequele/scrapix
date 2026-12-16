@@ -42,7 +42,8 @@ pub struct UrlMessage {
     /// Source identifier for multi-tenant indexing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Account ID for billing attribution
+    /// The tenant, for billing attribution: hosted, the Lab project id
+    /// (the wire name predates projects); standalone, unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     /// Message ID for tracking
@@ -251,7 +252,8 @@ pub struct RawPageMessage {
     /// Source identifier for multi-tenant indexing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Account ID for billing attribution
+    /// The tenant, for billing attribution: hosted, the Lab project id
+    /// (the wire name predates projects); standalone, unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     /// Message ID

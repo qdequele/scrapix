@@ -11,7 +11,7 @@ Scrapix enriches crawled content with summaries, structured data extraction, and
 
 ### Hosted
 
-Nothing to configure: no `AI_PROVIDER`, no provider key. Every AI feature (`/scrape` `ai`, `/extract`, `/parse`, crawl `ai_summary` / `ai_extraction`, vision OCR) runs through your team's Lumen gateway with a key the Lab issues for your team. Lumen bills the tokens to the team, so Scrapix charges credits for pages, maps and searches only, never for AI. A team without AI gets `503 service_unavailable` ("AI is not available for this account") on AI requests to `/scrape`, `/extract` and `/parse`; a crawl is still accepted, and its pages are indexed without enrichment (the job carries a warning). The `model` options below default to the Lab's default model for your team.
+Nothing to configure: no `AI_PROVIDER`, no provider key. Every AI feature (`/scrape` `ai`, `/extract`, `/parse`, crawl `ai_summary` / `ai_extraction`, vision OCR) runs through your project's Lumen gateway with a key the Lab issues for the project. Lumen bills the tokens to the team, so Scrapix charges credits for pages, maps and searches only, never for AI. A project without AI gets `503 service_unavailable` ("AI is not available for this project") on AI requests to `/scrape`, `/extract` and `/parse`; a crawl is still accepted, and its pages are indexed without enrichment (the job carries a warning). The `model` options below default to the Lab's default model for your project.
 
 ### Standalone
 

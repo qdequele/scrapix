@@ -232,7 +232,7 @@ pub(crate) async fn handle_stats(
     account_ext: Option<Extension<AuthenticatedAccount>>,
 ) -> Json<SystemStatsResponse> {
     let ctx = extract_account_context(&account_ext).await;
-    let scope = ctx.as_ref().map(|c| c.account_id.as_str());
+    let scope = ctx.as_ref().map(|c| c.project_id.as_str());
 
     let mut jobs = JobSummary {
         total: 0,
@@ -242,7 +242,7 @@ pub(crate) async fn handle_stats(
         pending: 0,
     };
     for job in state.crawl.jobs.read().values() {
-        if !visible(scope, job.account_id.as_deref()) {
+        if !visible(scope, job.project_id.as_deref()) {
             continue;
         }
         jobs.total += 1;
@@ -298,7 +298,7 @@ pub(crate) async fn handle_errors(
     Query(params): Query<ErrorsQuery>,
 ) -> Json<ErrorsResponse> {
     let ctx = extract_account_context(&account_ext).await;
-    let scope = ctx.as_ref().map(|c| c.account_id.as_str());
+    let scope = ctx.as_ref().map(|c| c.project_id.as_str());
 
     let filtered: Vec<ErrorRecord> = state
         .diagnostics
@@ -343,7 +343,7 @@ pub(crate) async fn handle_domains(
     Query(params): Query<DomainsQuery>,
 ) -> Json<DomainsResponse> {
     let ctx = extract_account_context(&account_ext).await;
-    let scope = ctx.as_ref().map(|c| c.account_id.as_str());
+    let scope = ctx.as_ref().map(|c| c.project_id.as_str());
 
     let mut sorted: Vec<(String, DomainCounter)> = state
         .diagnostics
@@ -385,7 +385,8 @@ mod tests {
 
     fn tenant(account_id: &str) -> Option<Extension<AuthenticatedAccount>> {
         Some(Extension(AuthenticatedAccount {
-            account_id: account_id.to_string(),
+            project_id: account_id.to_string(),
+            account_id: "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0".into(),
             tier: "free".to_string(),
             api_key_id: None,
             role: None,
@@ -399,7 +400,7 @@ mod tests {
         let bus = ChannelBus::new();
         let state = crate::results::test_support::test_state(&bus);
         for (job_id, account, domain) in [("job-a", A, "a.test"), ("job-b", B, "b.test")] {
-            let mut job = JobState::with_account(job_id, "idx", account);
+            let mut job = JobState::with_project(job_id, "idx", account);
             job.start();
             state.insert_job(job);
             state.process_event(

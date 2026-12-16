@@ -57,7 +57,7 @@ fn row_to_job(row: &SqliteRow) -> JobState {
     JobState {
         status: str_to_status(&row.get::<String, _>("status")),
         index_uid: row.get("index_uid"),
-        account_id: row.get("account_id"),
+        project_id: row.get("project_id"),
         api_key_id: row.get("api_key_id"),
         pages_crawled: row.get::<i64, _>("pages_crawled") as u64,
         pages_indexed: row.get::<i64, _>("pages_indexed") as u64,
@@ -141,7 +141,7 @@ impl JobStore for SqliteJobStore {
 
     async fn insert_job(&self, job: &JobState) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO jobs (job_id, status, index_uid, account_id, api_key_id,
+            "INSERT INTO jobs (job_id, status, index_uid, project_id, api_key_id,
                 pages_crawled, pages_indexed, documents_sent, errors, bytes_downloaded,
                 started_at, completed_at, crawl_rate, eta_seconds, error_message,
                 start_urls, max_pages, config, swap_temp_index, swap_meilisearch_url, swap_meilisearch_api_key)
@@ -151,7 +151,7 @@ impl JobStore for SqliteJobStore {
         .bind(&job.job_id)
         .bind(status_to_str(&job.status))
         .bind(&job.index_uid)
-        .bind(&job.account_id)
+        .bind(&job.project_id)
         .bind(&job.api_key_id)
         .bind(job.pages_crawled as i64)
         .bind(job.pages_indexed as i64)
@@ -309,10 +309,10 @@ impl JobStore for SqliteJobStore {
             })
     }
 
-    async fn get_job(&self, job_id: &str, account_id: Option<&str>) -> Option<JobState> {
-        let q = match account_id {
+    async fn get_job(&self, job_id: &str, project_id: Option<&str>) -> Option<JobState> {
+        let q = match project_id {
             None => sqlx::query("SELECT * FROM jobs WHERE job_id = ?").bind(job_id),
-            Some(a) => sqlx::query("SELECT * FROM jobs WHERE job_id = ? AND account_id = ?")
+            Some(a) => sqlx::query("SELECT * FROM jobs WHERE job_id = ? AND project_id = ?")
                 .bind(job_id)
                 .bind(a),
         };
@@ -325,16 +325,16 @@ impl JobStore for SqliteJobStore {
 
     async fn list_jobs(
         &self,
-        account_id: Option<&str>,
+        project_id: Option<&str>,
         status: Option<&str>,
         limit: i64,
         offset: i64,
     ) -> Vec<JobState> {
         sqlx::query(
-            "SELECT * FROM jobs WHERE (?1 IS NULL OR account_id = ?1) AND (?2 IS NULL OR status = ?2)
+            "SELECT * FROM jobs WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR status = ?2)
              ORDER BY created_at DESC, rowid DESC LIMIT ?3 OFFSET ?4",
         )
-        .bind(account_id)
+        .bind(project_id)
         .bind(status)
         .bind(limit)
         .bind(offset)
@@ -347,25 +347,25 @@ impl JobStore for SqliteJobStore {
             })
     }
 
-    async fn delete_job(&self, job_id: &str, account_id: Option<&str>) -> Result<bool, StoreError> {
+    async fn delete_job(&self, job_id: &str, project_id: Option<&str>) -> Result<bool, StoreError> {
         // `job_results` rows go with it (ON DELETE CASCADE, foreign keys on).
         sqlx::query(
-            "DELETE FROM jobs WHERE job_id = ?1 AND (?2 IS NULL OR account_id = ?2)
+            "DELETE FROM jobs WHERE job_id = ?1 AND (?2 IS NULL OR project_id = ?2)
              AND status IN ('completed','failed','cancelled')",
         )
         .bind(job_id)
-        .bind(account_id)
+        .bind(project_id)
         .execute(&self.pool)
         .await
         .map(|r| r.rows_affected() > 0)
         .map_err(other)
     }
 
-    async fn active_job_ids(&self, account_id: &str) -> Result<Vec<String>, StoreError> {
+    async fn active_job_ids(&self, project_id: &str) -> Result<Vec<String>, StoreError> {
         sqlx::query_scalar(
-            "SELECT job_id FROM jobs WHERE account_id = ? AND status IN ('pending','running')",
+            "SELECT job_id FROM jobs WHERE project_id = ? AND status IN ('pending','running')",
         )
-        .bind(account_id)
+        .bind(project_id)
         .fetch_all(&self.pool)
         .await
         .map_err(other)

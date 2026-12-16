@@ -1,6 +1,6 @@
-//! Which AI service an account's LLM calls use. Standalone: the env-configured
-//! service. Hosted: the team's Lumen gateway, with the key the Lab serves
-//! (`GET /internal/accounts/{id}/ai`), one service per key.
+//! Which AI service a request's LLM calls use. Standalone: the env-configured
+//! service. Hosted: the project's Lumen gateway, with the key the Lab serves
+//! (`GET /internal/projects/{id}/ai`), one service per key.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use scrapix_core::ScrapixError;
 use crate::lab_client::{log_lab_error, LabError};
 use crate::{AccountContext, ApiError, AppState};
 
-/// Refusal for AI work when the account has no AI service.
-pub(crate) const NO_AI_MESSAGE: &str = "AI is not available for this account";
+/// Refusal for AI work when the project has no AI service.
+pub(crate) const NO_AI_MESSAGE: &str = "AI is not available for this project";
 
 /// The AI service for one request, and what is needed to call it.
 #[derive(Clone)]
@@ -36,7 +36,7 @@ impl std::fmt::Debug for ResolvedAi {
 }
 
 /// The AI service for a request. Standalone: the env service (`None` when
-/// no provider is configured). Hosted: the account's Lumen target from the
+/// no provider is configured). Hosted: the project's Lumen target from the
 /// Lab (`None` when it has none); `rejected_key_id` is the key Lumen just
 /// refused, so the Lab replaces it.
 pub(crate) async fn resolve_ai(
@@ -51,12 +51,12 @@ pub(crate) async fn resolve_ai(
             key_id: None,
         }));
     };
-    // Hosted requests are always authenticated; without an account there is
-    // no team, so no AI (never the operator's env service).
+    // Hosted requests are always authenticated; without a project there is
+    // no tenant, so no AI (never the operator's env service).
     let Some(ctx) = ctx else {
         return Ok(None);
     };
-    let target = match lab.ai(&ctx.account_id, rejected_key_id).await {
+    let target = match lab.ai(&ctx.project_id, rejected_key_id).await {
         Ok(Some(target)) => target,
         Ok(None) => return Ok(None),
         Err(e @ LabError::Unavailable(_)) => {
@@ -129,7 +129,7 @@ mod tests {
 
     fn ctx() -> AccountContext {
         AccountContext {
-            account_id: ACCOUNT.into(),
+            project_id: ACCOUNT.into(),
             api_key_id: None,
             tier: "pro".into(),
             user_role: None,

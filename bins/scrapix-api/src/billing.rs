@@ -1,20 +1,23 @@
 //! The hosted engine's balance pre-check (platform contract v2 §8). Prices
 //! live in the Lab (`saas/config/pricing.yml`): the engine reports units
-//! and only refuses to start billable work when the balance is gone.
+//! and only refuses to start billable work when the Lab says the project
+//! may not spend (`can_spend`, the team's balance used up).
 
 use crate::ApiError;
 
 #[derive(Debug)]
 pub(crate) enum BillingError {
-    InsufficientCredits { available: i64 },
-    AccountNotFound,
+    /// The team's balance is used up (`can_spend: false`).
+    InsufficientCredits,
+    /// An unknown project, a deleted one or an inactive team.
+    ProjectNotFound,
 }
 
 impl BillingError {
     fn code(&self) -> &'static str {
         match self {
-            BillingError::InsufficientCredits { .. } => "insufficient_credits",
-            BillingError::AccountNotFound => "not_found",
+            BillingError::InsufficientCredits => "insufficient_credits",
+            BillingError::ProjectNotFound => "not_found",
         }
     }
 }
@@ -22,13 +25,10 @@ impl BillingError {
 impl std::fmt::Display for BillingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BillingError::InsufficientCredits { available } => {
-                write!(
-                    f,
-                    "Insufficient credits: {available} available, top up to continue"
-                )
-            }
-            BillingError::AccountNotFound => f.write_str("Account not found or inactive"),
+            BillingError::InsufficientCredits => f.write_str(
+                "Insufficient credits: the team's balance is used up, top up to continue",
+            ),
+            BillingError::ProjectNotFound => f.write_str("Project not found or inactive"),
         }
     }
 }
@@ -39,25 +39,26 @@ impl From<BillingError> for ApiError {
     }
 }
 
-/// Refuse when the Lab's balance for `account_id` is `<= 0`. A snapshot
-/// that says so is refreshed once first, so a top-up made since counts.
-/// While the Lab is unreachable the last snapshot is served for the stale
-/// window (`Timing::stale_grace`, 300 s); past it the check is a 503 with
-/// `Retry-After: 5` (spec §8.1), which is what `LabClient::refresh_credits`
-/// already does today (`Err(LabError::Unavailable)` once no snapshot is
-/// usable): this function only maps that error, it adds no new rule.
+/// Refuse billable work for `project_id` unless the Lab says it may spend
+/// (`active && can_spend`); returns the team's balance in micro-USD
+/// (informative). A snapshot that says it may not is refreshed once first,
+/// so a top-up made since counts. While the Lab is unreachable the last
+/// snapshot is served for the stale window (`Timing::stale_grace`, 300 s);
+/// past it the check is a 503 with `Retry-After: 5` (spec §8.1), which is
+/// what `LabClient::refresh_balance` already does (`Err(LabError::Unavailable)`
+/// once no snapshot is usable): this function only maps that error.
 pub(crate) async fn check_credits(
     lab: &crate::lab_client::LabClient,
-    account_id: &str,
+    project_id: &str,
 ) -> Result<i64, ApiError> {
-    let answer = match lab.available_credits(account_id).await {
-        Ok(Some(a)) if a.cached && a.credits <= 0 => lab.refresh_credits(account_id).await,
+    let answer = match lab.available_balance(project_id).await {
+        Ok(Some(a)) if a.cached && !a.can_spend => lab.refresh_balance(project_id).await,
         other => other,
     };
-    match answer.map(|a| a.map(|a| a.credits)) {
-        Ok(Some(available)) if available > 0 => Ok(available),
-        Ok(Some(available)) => Err(BillingError::InsufficientCredits { available }.into()),
-        Ok(None) => Err(BillingError::AccountNotFound.into()),
+    match answer {
+        Ok(Some(a)) if a.can_spend => Ok(a.balance_micro_usd),
+        Ok(Some(_)) => Err(BillingError::InsufficientCredits.into()),
+        Ok(None) => Err(BillingError::ProjectNotFound.into()),
         Err(e) => {
             crate::lab_client::log_lab_error(&e, "credit check");
             Err(ApiError::new(
@@ -81,19 +82,19 @@ mod lab_balance_tests {
     const ACCT: &str = "11111111-1111-1111-1111-111111111111";
 
     fn account(balance: i64) -> serde_json::Value {
-        json!({"active": true, "account_id": ACCT, "tier": "free", "credits": {"balance": balance}})
+        FakeLab::project(ACCT, "free", balance)
     }
 
     #[tokio::test]
     async fn a_zero_or_negative_balance_is_402() {
         let lab = FakeLab::start().await;
         let c = LabClient::new(&lab.url, INSTANCE_ID, SECRET);
-        lab.set_account(ACCT, account(0));
+        lab.set_project(ACCT, account(0));
         assert_eq!(
             check_credits(&c, ACCT).await.unwrap_err().code,
             "insufficient_credits"
         );
-        lab.set_account(ACCT, account(-3));
+        lab.set_project(ACCT, account(-3));
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         // The refusal refreshes once, so the new negative balance is seen.
         assert_eq!(
@@ -106,12 +107,12 @@ mod lab_balance_tests {
     async fn a_top_up_counts_before_a_402_with_one_refresh_per_check() {
         let lab = FakeLab::start().await;
         let c = LabClient::new(&lab.url, INSTANCE_ID, SECRET);
-        lab.set_account(ACCT, account(1));
+        lab.set_project(ACCT, account(1));
         assert_eq!(check_credits(&c, ACCT).await.unwrap(), 1);
         let calls = lab.calls();
         assert_eq!(check_credits(&c, ACCT).await.unwrap(), 1);
         assert_eq!(lab.calls(), calls, "positive snapshot: no Lab call");
-        lab.set_account(ACCT, account(0));
+        lab.set_project(ACCT, account(0));
         assert_eq!(
             check_credits(&c, ACCT).await.unwrap(),
             1,
@@ -122,7 +123,7 @@ mod lab_balance_tests {
             check_credits(&c, ACCT).await.unwrap_err().code,
             "insufficient_credits"
         );
-        lab.set_account(ACCT, account(10));
+        lab.set_project(ACCT, account(10));
         let calls = lab.calls();
         assert_eq!(
             check_credits(&c, ACCT).await.unwrap(),
@@ -162,7 +163,7 @@ mod lab_balance_tests {
                 ..Timing::default()
             },
         );
-        lab.set_account(ACCT, account(5));
+        lab.set_project(ACCT, account(5));
         assert_eq!(check_credits(&c, ACCT).await.unwrap(), 5);
         lab.set_down(true);
         tokio::time::sleep(Duration::from_millis(120)).await; // past ttl, inside grace
@@ -178,8 +179,21 @@ mod lab_balance_tests {
         );
     }
 
+    /// A deleted project (or an inactive team) is `active: false`: no
+    /// billable work, whatever its team's balance.
     #[tokio::test]
-    async fn unknown_account_is_not_found_and_lab_down_is_503() {
+    async fn an_inactive_project_is_refused() {
+        let lab = FakeLab::start().await;
+        let c = LabClient::new(&lab.url, INSTANCE_ID, SECRET);
+        let mut v = account(1_000);
+        v["active"] = json!(false);
+        v["can_spend"] = json!(false);
+        lab.set_project(ACCT, v);
+        assert_eq!(check_credits(&c, ACCT).await.unwrap_err().code, "not_found");
+    }
+
+    #[tokio::test]
+    async fn unknown_project_is_not_found_and_lab_down_is_503() {
         let lab = FakeLab::start().await;
         let c = LabClient::new(&lab.url, INSTANCE_ID, SECRET);
         assert_eq!(check_credits(&c, ACCT).await.unwrap_err().code, "not_found");

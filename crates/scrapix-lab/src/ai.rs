@@ -1,4 +1,4 @@
-//! Calling an account's Lumen gateway with the key the Lab serves
+//! Calling a project's Lumen gateway with the key the Lab serves
 //! ([`LabClient::ai`](crate::LabClient::ai)): one AI service per key, and
 //! the one-retry rule for a key Lumen refuses. Shared by the API server and
 //! the content worker.
@@ -18,7 +18,7 @@ use crate::AiTarget;
 /// Past this many keys the hosted service cache starts over.
 const MAX_HOSTED_CLIENTS: usize = 1024;
 
-/// One [`AiService`] per Lab-minted key, so calls for a team share a client
+/// One [`AiService`] per Lab-minted key, so calls for a project share a client
 /// (connection pool, concurrency limit). Keyed by `key_id`; an entry whose
 /// target changed (URL, models, secret) is rebuilt.
 #[derive(Default)]

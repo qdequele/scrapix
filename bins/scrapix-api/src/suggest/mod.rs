@@ -539,7 +539,7 @@ impl SuggestRunner {
         self.account_ctx
             .as_ref()
             .as_ref()
-            .map(|c| c.account_id.clone())
+            .map(|c| c.project_id.clone())
     }
 
     async fn save(&self, summary: &SuggestSummary) {
@@ -1144,7 +1144,7 @@ impl SuggestRunner {
             return Ok(None);
         };
         if let (Some(lab), Some(ctx)) = (&self.state.lab_api, self.account_ctx.as_ref()) {
-            billing::check_credits(lab, &ctx.account_id)
+            billing::check_credits(lab, &ctx.project_id)
                 .await
                 .map_err(|e| e.error)?;
         }
