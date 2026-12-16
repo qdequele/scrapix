@@ -336,7 +336,7 @@ that names a Lab-owned table, reads included).
 
 - **Rust crawl engine (`bins/scrapix-api`, port 8080)** — /scrape, /map,
   /search, /crawl*, jobs, WebSockets, diagnostics, and the analytics pipes
-  (`/analytics/v0/pipes/*`, scoped per account). It keeps its own store
+  (`/analytics/v0/pipes/*`, scoped per tenant). It keeps its own store
   (`DATABASE_URL`: jobs, job results, the lab-events outbox; SQLite by default
   or its own Postgres, migrated by the engine itself in **both** modes) and,
   when hosted, resolves everything it needs from the Lab through `LabClient`
@@ -350,27 +350,26 @@ that names a Lab-owned table, reads included).
   Lab is down is a 503 with `Retry-After: 5`; so a revoked key keeps working
   on the engine for up to `cache_ttl`, documented in
   `docs/configuration/environment-variables.mdx`), the Meilisearch target comes
-  from `GET /internal/accounts/{id}/meilisearch` (a hosted tenant without one
-  cannot crawl; `MEILISEARCH_URL` is ignored in hosted mode, never a
-  fallback), the account's AI gateway target from
-  `GET /internal/accounts/{id}/ai[?rejected_key_id=]` (a Lumen `base_url`,
-  a `lab-scrapix` key, the team's default and vision models; 404 = no AI for
-  the account; cached for the answer's `cache_ttl`; **every hosted LLM call**
+  from `GET /internal/projects/{id}/meilisearch` (the project's one
+  Meilisearch; a project without one cannot crawl, a `meilisearch.url` naming
+  another instance is 400 `validation_error`; `MEILISEARCH_URL` is ignored in
+  hosted mode, never a fallback), the project's AI gateway target from
+  `GET /internal/projects/{id}/ai[?rejected_key_id=]` (a Lumen `base_url`,
+  a `lab-scrapix` key, the default and vision models; 404 = no AI for
+  the project; cached for the answer's `cache_ttl`; **every hosted LLM call**
   goes through it, so hosted needs no `AI_PROVIDER` or provider key, and a key
   Lumen refuses (`LM-4004`) is re-resolved once with `rejected_key_id` and the
-  call retried once), and the balance and plan `limits` (`concurrent_jobs`,
-  `rate_limit_rpm`, `max_depth`, `js_rendering`) from introspect /
-  `GET /internal/accounts/{id}`. The engine enforces concurrent jobs,
+  call retried once), and the balance (`balance_micro_usd`, `can_spend`) and
+  plan `limits` (`concurrent_jobs`, `rate_limit_rpm`, `max_depth`,
+  `js_rendering`) from introspect / `GET /internal/projects/{id}`. The engine
+  enforces concurrent jobs,
   `max_depth` (a hosted crawl without one gets the plan's) and JS rendering
   (crawl, scrape, batch, extract, `/map` with `render_js`), not
-  `rate_limit_rpm`; it refuses billable work at a balance `<= 0` (402
-  `insufficient_credits`, 503 past the stale window). It reports raw units
-  (incl. `feature_pages`, the per-feature surcharge) and, for the contract
-  v2 transition release only, the pre-v2 `credits`
-  (`bins/scrapix-api/src/legacy_credits.rs`), which the Lab debits as
-  authoritative for scrapix (removed next release; never used for a
-  pre-check); `provider_cost_micro_usd` is 0 (the engine knows token
-  counts, not provider prices). It issues no
+  `rate_limit_rpm`; it refuses billable work when the project cannot spend
+  (`can_spend` false: 402 `insufficient_credits`; inactive or unknown: 404;
+  503 past the stale window). It reports raw units (incl. `feature_pages`,
+  the per-feature surcharge), never a price; `provider_cost_micro_usd` is 0
+  (the engine knows token counts, not provider prices). It issues no
   credentials and reads no Lab table. At startup it calls
   `GET {LAB_URL}/internal/instances/me` and refuses to start on a 401
   (re-issue the credentials), a 404 (wrong `LAB_URL` or a pre-v2 Lab) or an
@@ -399,6 +398,23 @@ the Lab vendors a byte copy of `openapi.json` and drift-checks it, so change
 it only intentionally (see `contracts/README.md`). The engine vendors two
 Lab-owned files under `contracts/vendor/lab/` (`lab-internal.openapi.json`,
 `lab-events.schema.json`).
+
+#### The hosted tenant is the Lab project (SCR-97)
+
+Hosted, every owned thing (jobs, job results, lab events, diagnostics,
+analytics scoping, the concurrent-job limit, the OCR daily budget, the
+Meilisearch target, the AI key) belongs to a Lab **project**, not a team.
+`AuthenticatedAccount.project_id` / `AccountContext.project_id` /
+`JobState.project_id` carry it; `AuthenticatedAccount.account_id` is the
+team, informational only. API keys and OAuth tokens carry their project; a
+console session names it with `X-Project-Id` (forwarded to introspection as
+the `project_id` hint, with `X-Account-Id` as `account_id`, and part of the
+cache key), and a session without one is 400 `project_required`. Lab service
+calls send `X-Scrapix-Project-Id`. The store columns are
+`jobs.project_id` and `lab_events.project_id`; events name `project_id`.
+Pipeline messages, `CrawlEvent`s, documents and ClickHouse rows keep the
+field name `account_id`, which now holds the project id (hosted). Standalone
+is unchanged (no tenant).
 
 #### Standalone vs hosted
 
@@ -609,9 +625,9 @@ rename without updating the scrape config there. Current metrics:
 `scrapix_consumer_uncommitted{topic}`, `scrapix_lab_events_pending`,
 `scrapix_lab_events_delivered_total{outcome}` (`accepted`|`rejected`|`failed`|`dropped`),
 `scrapix_lab_requests_total{endpoint,outcome}` (the engine's calls to the Lab's
-`/internal/*` API; endpoint `instances_me`|`introspect`|`account`|`meilisearch`|`ai`.
-The boot check was `endpoint="ping"` before contract v2: dashboards filtering
-on it go empty).
+`/internal/*` API; endpoint `instances_me`|`introspect`|`project`|`meilisearch`|`ai`.
+`project` replaced `account` with the Lab's projects, and the boot check was
+`endpoint="ping"` before contract v2: dashboards filtering on those go empty).
 
 ### Webhooks (SCR-72)
 
@@ -697,18 +713,14 @@ and `scrapix-core::billing` are gone): it reports raw units in
 `usage.recorded` events (incl. `feature_pages`, counted by the permanent
 `bins/scrapix-api/src/usage_units.rs`) and enforces the plan `limits` the
 Lab returns. `bins/scrapix-api/src/billing.rs` is only the balance
-pre-check. **Transition release:** every `usage.recorded` also carries
-`credits`, the pre-v2 price from `bins/scrapix-api/src/legacy_credits.rs`
-(the only price formula left, used only for that field; it reuses the
-`usage_units` counters), which the Lab debits as authoritative for product
-scrapix; delete the module and the field next release (units, including
-`feature_pages`, are unaffected). `provider_cost_micro_usd` is 0: the engine knows token counts, not
+pre-check (`can_spend`). The engine sends no price (the pre-v2 `credits`
+field and `legacy_credits.rs` are gone): the Lab prices the units.
+`provider_cost_micro_usd` is 0: the engine knows token counts, not
 provider prices. **AI is not charged by Scrapix**: hosted LLM calls (`/scrape`
-`ai`, `/extract`, `/parse`, crawl AI, vision OCR) go through the team's Lumen
-gateway, which bills the tokens to the team, so the AI terms of
-`legacy_credits` (summary, extraction, `pages_ai`, OCR pages) are 0 and
-`/extract` emits no usage event; pages, maps and searches are unchanged. The
-units still report `ai_summary`, `ai_extraction`, `pages_ai` and `pages_ocr`.
+`ai`, `/extract`, `/parse`, crawl AI, vision OCR) go through the project's
+Lumen gateway, which bills the tokens to the team, and `/extract` emits no
+usage event. The units still report `ai_summary`, `ai_extraction`,
+`pages_ai` and `pages_ocr`.
 
 ### ClickHouse Analytics Queries
 
@@ -759,7 +771,7 @@ GROUP BY date ORDER BY date;
 | `LAB_URL` | API and content worker, hosted only, required: the Lab's base URL (`http://`/`https://`, no path, e.g. `http://127.0.0.1:8091`). Events go to `{LAB_URL}/internal/events`, everything else to `{LAB_URL}/internal/*`. Ignored in standalone (the worker warns) |
 | `LAB_EVENTS_URL` | **Deprecated** fallback for `LAB_URL` (the old `…/internal/events` URL; the base is derived from it, with a warning). Do not set it |
 | `LAB_INSTANCE_ID` / `LAB_INSTANCE_SECRET` | API and content worker (the API's values), hosted only, required; the standalone API refuses them (a standalone worker ignores them, warned). Minted by the Lab (`bin/rails lab:hosted_engine:create PRODUCT=scrapix REGION=... URL=... CREDENTIAL=<LAB_SERVICE_TOKEN>` prints `LAB_URL`, `LAB_INSTANCE_ID`, `LAB_INSTANCE_SECRET` once; rotate with `lab:hosted_engine:rotate ID=`): a uuid and 64 hex chars. Sent as `X-Lab-Instance-Id` + `Authorization: Bearer <secret>` on `{LAB_URL}/internal/*`; the secret also signs event batches (`X-Lab-Signature`) |
-| `LAB_SERVICE_TOKEN` | API, hosted only, required (≥32 chars; generated first and passed to the Lab at mint time as `CREDENTIAL=`, stored per engine), inbound only: the Lab presents it (with `X-Scrapix-Account-Id`) when it calls the engine for an account (saved-config cron). Never sent to the Lab |
+| `LAB_SERVICE_TOKEN` | API, hosted only, required (≥32 chars; generated first and passed to the Lab at mint time as `CREDENTIAL=`, stored per engine), inbound only: the Lab presents it (with `X-Scrapix-Project-Id`) when it calls the engine for a project (saved-config cron). Never sent to the Lab |
 | `LAB_EVENTS_SECRET` | **Deprecated, ignored** (warned at boot): batches are signed with `LAB_INSTANCE_SECRET` |
 | `DOMAIN_DELAY_MS` | Frontier: starting per-domain delay, then adaptive (default `250`) |
 | `MIN_DOMAIN_DELAY_MS` | Frontier: lowest adaptive per-domain delay (default `25`) |

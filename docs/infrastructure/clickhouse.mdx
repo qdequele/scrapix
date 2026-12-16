@@ -118,7 +118,7 @@ curl "http://localhost:8080/analytics/v0/pipes/error_distribution.json?hours=24"
 | `depth` | UInt32 | Crawl depth |
 | `worker_id` | String | Worker attribution |
 | `job_id` | String | Job attribution |
-| `account_id` | String | Billing attribution |
+| `account_id` | String | Billing attribution: the tenant. On a hosted engine it holds the Lab **project** id (the column keeps its name); standalone rows have none |
 | `crawled_at` | DateTime | Timestamp |
 | `error` | String | Error message (if failed) |
 | `links_extracted` | UInt32 | Links found on page |
