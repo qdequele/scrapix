@@ -2,16 +2,13 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Meilisearch Lab internal API",
-    "version": "1",
-    "description": "Service API the hosted product engines (Scrapix, Lumen, glutony, meili-connect) call on the Lab (Rails) control plane instead of reading the Lab database. Every endpoint except `POST /internal/events` requires `X-Lab-Instance-Id` plus `Authorization: Bearer <LAB_INSTANCE_SECRET>`; a missing or wrong credential gets 401. For one transition release the legacy `Authorization: Bearer <LAB_SERVICE_TOKEN>` without an instance id is still accepted and acts as the hosted Scrapix engine. `POST /internal/events` is signed per deployment instead (see its description)."
+    "version": "2",
+    "description": "Service API the hosted product engines (Scrapix, Lumen, glutony, meili-connect) call on the Lab (Rails) control plane instead of reading the Lab database. Every endpoint except `POST /internal/events` requires `X-Lab-Instance-Id` plus `Authorization: Bearer <LAB_INSTANCE_SECRET>`; a missing or wrong credential gets 401. `POST /internal/events` is signed per deployment instead (see its description). The tenant every engine holds is a Lab project (`project_id`, a UUID); its team is `account_id`. The balance is the team's: engines branch only on `can_spend`."
   },
   "security": [
     {
       "instanceSecret": [],
       "instanceId": []
-    },
-    {
-      "bearerAuth": []
     }
   ],
   "paths": {
@@ -39,7 +36,7 @@
     "/internal/auth/introspect": {
       "post": {
         "operationId": "introspectCredential",
-        "summary": "Resolve a client credential to an account (RFC 7662 style)",
+        "summary": "Resolve a client credential to its project and team (RFC 7662 style)",
         "description": "Always 200 with `{\"active\":false}` for any invalid credential. 400 for an unknown `kind` or a missing `credential`.",
         "requestBody": {
           "required": true,
@@ -71,59 +68,62 @@
         }
       }
     },
-    "/internal/accounts/{id}": {
+    "/internal/projects/{project_id}": {
       "get": {
-        "operationId": "getAccount",
-        "summary": "Tier and spendable balance of an account",
-        "description": "200 with `{\"active\":false}` for an unknown or inactive account, or a non-UUID id.",
+        "operationId": "getProject",
+        "summary": "The tenant an engine holds: a project, its team and the team's balance",
+        "description": "`active` is false for a deleted project (deleted projects are still found, so anything an engine left running stops instead of billing) or an inactive team; `can_spend` is then false too. `can_spend` is the one field engines branch on: false once the team's spendable balance is used up. Connect holds the project's syncs (`out_of_credits`) while it is false. 404 `{\"error\":\"not_found\"}` for an unknown project or a non-UUID id.",
         "parameters": [
           {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Account lookup",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AccountLookup"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          }
-        }
-      }
-    },
-    "/internal/accounts/{account_id}/meilisearch": {
-      "get": {
-        "operationId": "getAccountMeilisearch",
-        "summary": "The account's Meilisearch target (decrypted key)",
-        "description": "Only the hosted Scrapix engine may call it (any other product gets 403 `{\"error\":\"forbidden\"}`). With `url`, the account's engine whose URL matches (trailing slash ignored); without it, the default engine. `api_key` is the decrypted key, `\"\"` when none is set. 404 `{\"error\":\"not_found\"}` when nothing matches or the account id is not a UUID.",
-        "parameters": [
-          {
-            "name": "account_id",
+            "name": "project_id",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
               "format": "uuid"
             }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTenant"
+                }
+              }
+            }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Unknown project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFound"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/internal/projects/{project_id}/meilisearch": {
+      "get": {
+        "operationId": "getProjectMeilisearch",
+        "summary": "The project's Meilisearch (decrypted key)",
+        "description": "Only the hosted Scrapix engine may call it (any other product gets 403 `{\"error\":\"forbidden\"}`). The project's one Meilisearch. `api_key` is the decrypted key, `\"\"` when none is set. 404 `{\"error\":\"not_found\"}` for an unknown or deleted project, a non-UUID id, an empty Meilisearch slot, or one nothing can call yet (a hosted instance still deploying or suspended).",
+        "parameters": [
           {
-            "name": "url",
-            "in": "query",
-            "required": false,
+            "name": "project_id",
+            "in": "path",
+            "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -161,7 +161,7 @@
             }
           },
           "404": {
-            "description": "No matching engine",
+            "description": "No usable Meilisearch for this project",
             "content": {
               "application/json": {
                 "schema": {
@@ -173,14 +173,14 @@
         }
       }
     },
-    "/internal/accounts/{account_id}/ai": {
+    "/internal/projects/{project_id}/ai": {
       "get": {
-        "operationId": "getAccountAi",
-        "summary": "A hosted engine's LLM target: the team's Gateway and the engine's key",
-        "description": "Only the hosted Scrapix and Pipelines engines may call it (any other product gets 403 `{\"error\":\"forbidden\"}`). `base_url` is the team's hosted Gateway (Lumen) OpenAI-compatible base (`<engine url>/v1`); `api_key` is the team's virtual key for the calling engine (`lab-scrapix` for Scrapix, `lab-pipelines` for Pipelines), minted on first use and kept by the Lab; `key_id` names it. `default_model` and `vision_model` are the models to ask for; Pipelines also gets `decision_model`, the model its `jev_enricher` asks for. `cache_ttl` is the seconds the answer may be cached. When the Gateway refuses the key, call again with `rejected_key_id` set to the `key_id` it refused: the Lab replaces the stored key only if it is still that one, so a stale id gets the current key back. 404 `{\"error\":\"not_found\"}` when the account id is not a UUID, the team has no built-in Gateway or it has no hosted engine. 502 `{\"error\":\"gateway_unavailable\",\"message\":...}` when the Gateway could not mint the key.",
+        "operationId": "getProjectAi",
+        "summary": "A hosted engine's LLM target: the project's Gateway and the engine's key",
+        "description": "Only the hosted Scrapix and Pipelines engines may call it (any other product gets 403 `{\"error\":\"forbidden\"}`). `base_url` is the hosted Gateway (Lumen) OpenAI-compatible base (`<engine url>/v1`); `api_key` is the calling engine's virtual key in the project's Gateway group (`lab-scrapix` for Scrapix, `lab-pipelines` for Pipelines), minted on first use and kept by the Lab; `key_id` names it. `default_model` and `vision_model` are the models to ask for; Pipelines also gets `decision_model`, the model its `jev_enricher` asks for. `cache_ttl` is the seconds the answer may be cached. When the Gateway refuses the key, call again with `rejected_key_id` set to the `key_id` it refused: the Lab replaces the stored key only if it is still that one, so a stale id gets the current key back. 404 `{\"error\":\"not_found\"}` for an unknown or deleted project, a non-UUID id, or when no hosted Gateway engine is registered. 502 `{\"error\":\"gateway_unavailable\",\"message\":...}` when the Gateway could not mint the key.",
         "parameters": [
           {
-            "name": "account_id",
+            "name": "project_id",
             "in": "path",
             "required": true,
             "schema": {
@@ -232,7 +232,7 @@
             }
           },
           "404": {
-            "description": "No Gateway for this account",
+            "description": "No Gateway for this project",
             "content": {
               "application/json": {
                 "schema": {
@@ -271,7 +271,6 @@
       "get": {
         "operationId": "getSelf",
         "summary": "What the Lab knows about the calling deployment",
-        "description": "On the legacy service-token path there is no deployment row, so `instance_id` and `region` can be null.",
         "responses": {
           "200": {
             "description": "Self description",
@@ -288,11 +287,9 @@
                   ],
                   "properties": {
                     "instance_id": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "description": "The deployment's LAB_INSTANCE_ID; null on the legacy service-token path"
+                      "type": "string",
+                      "format": "uuid",
+                      "description": "The deployment's LAB_INSTANCE_ID"
                     },
                     "kind": {
                       "enum": [
@@ -312,7 +309,7 @@
                         "string",
                         "null"
                       ],
-                      "description": "Null when the deployment has no region (always on the legacy path)"
+                      "description": "Null when the deployment has no region"
                     },
                     "lab_url": {
                       "type": "string"
@@ -332,7 +329,7 @@
       "post": {
         "operationId": "postEvents",
         "summary": "Report usage and job events (contract v2 section 4)",
-        "description": "Signed per deployment: X-Lab-Instance-Id, X-Lab-Timestamp (unix seconds, within 300 s) and X-Lab-Signature: sha256=HMAC-SHA256(LAB_INSTANCE_SECRET, \"<timestamp>.<raw body>\"). For one transition release the legacy `X-Scrapix-Signature: sha256=HMAC-SHA256(LAB_EVENTS_SECRET, \"<raw body>\")` without an instance id is still accepted (503 when the Lab has no legacy secret configured). At most 500 events. Events are described by contracts/lab-events.schema.json. Ids missing from `accepted` were skipped (logged by the Lab) and must be dropped by the engine after 24 h.",
+        "description": "Signed per deployment: X-Lab-Instance-Id, X-Lab-Timestamp (unix seconds, within 300 s) and X-Lab-Signature: sha256=HMAC-SHA256(LAB_INSTANCE_SECRET, \"<timestamp>.<raw body>\"). At most 500 events. Events are described by contracts/lab-events.schema.json: each names its tenant with `project_id`, `account_id` or both (an `account_id` that is not the project's team skips the event). Ids missing from `accepted` were skipped (logged by the Lab) and must be dropped by the engine after 24 h.",
         "security": [],
         "parameters": [
           {
@@ -409,9 +406,6 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
-          },
-          "503": {
-            "description": "Legacy path only: the Lab has no legacy events secret configured"
           }
         }
       }
@@ -708,11 +702,6 @@
   },
   "components": {
     "securitySchemes": {
-      "bearerAuth": {
-        "type": "http",
-        "scheme": "bearer",
-        "description": "Deprecated: legacy LAB_SERVICE_TOKEN, removed next release"
-      },
       "instanceSecret": {
         "type": "http",
         "scheme": "bearer",
@@ -755,18 +744,6 @@
           }
         }
       },
-      "Credits": {
-        "type": "object",
-        "required": [
-          "balance"
-        ],
-        "properties": {
-          "balance": {
-            "type": "integer",
-            "description": "Stored balance minus usage received but not yet debited"
-          }
-        }
-      },
       "IntrospectionRequest": {
         "type": "object",
         "required": [
@@ -794,6 +771,13 @@
               "null"
             ],
             "description": "Session only: the selected account (X-Account-Id). Defaults to the first membership."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Session only: the project the request acts in (the caller's X-Project-Id, its id). Answered back as `project_id` when it is a live project of the session's team, else null."
           }
         }
       },
@@ -825,11 +809,13 @@
         "required": [
           "active",
           "account_id",
+          "project_id",
           "tier",
           "role",
           "api_key_id",
           "principal",
-          "credits",
+          "balance_micro_usd",
+          "can_spend",
           "cache_ttl"
         ],
         "properties": {
@@ -840,6 +826,14 @@
           "account_id": {
             "type": "string",
             "format": "uuid"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project the credential acts in, the engines' tenant: an API key's or an OAuth connection's own; for a session, the request's `project_id` hint when it names a live project of the team, else null (a session call then has no tenant)"
           },
           "tier": {
             "type": "string",
@@ -867,8 +861,13 @@
           "principal": {
             "$ref": "#/components/schemas/Principal"
           },
-          "credits": {
-            "$ref": "#/components/schemas/Credits"
+          "balance_micro_usd": {
+            "type": "integer",
+            "description": "The team's spendable balance in micro-USD (stored balance minus usage received but not yet debited); informative, may be negative"
+          },
+          "can_spend": {
+            "type": "boolean",
+            "description": "Whether the engine may start billable work for this credential. False once the team's spendable balance is used up. The one field engines branch on"
           },
           "cache_ttl": {
             "type": "integer",
@@ -889,23 +888,39 @@
           }
         ]
       },
-      "AccountActive": {
+      "ProjectTenant": {
         "type": "object",
         "required": [
-          "active",
+          "project_id",
           "account_id",
+          "active",
+          "can_spend",
+          "balance_micro_usd",
           "tier",
-          "credits",
+          "limits",
           "cache_ttl"
         ],
         "properties": {
-          "active": {
-            "type": "boolean",
-            "const": true
+          "project_id": {
+            "type": "string",
+            "format": "uuid"
           },
           "account_id": {
             "type": "string",
-            "format": "uuid"
+            "format": "uuid",
+            "description": "The project's team, which holds the balance"
+          },
+          "active": {
+            "type": "boolean",
+            "description": "False for a deleted project or an inactive team"
+          },
+          "can_spend": {
+            "type": "boolean",
+            "description": "False once the team's spendable balance is used up, and whenever `active` is false. The one field engines branch on"
+          },
+          "balance_micro_usd": {
+            "type": "integer",
+            "description": "The team's spendable balance in micro-USD; informative, may be negative"
           },
           "tier": {
             "type": "string",
@@ -916,30 +931,14 @@
               "enterprise"
             ]
           },
-          "credits": {
-            "$ref": "#/components/schemas/Credits"
-          },
-          "can_spend": {
-            "type": "boolean",
-            "description": "False once the spendable balance (credits.balance) is used up. Connect holds the team's syncs (`out_of_credits`) while it is false and resumes them when it is true again."
-          },
-          "cache_ttl": {
-            "type": "integer"
-          },
           "limits": {
             "$ref": "#/components/schemas/PlanLimits"
+          },
+          "cache_ttl": {
+            "type": "integer",
+            "description": "Seconds the engine may cache this answer"
           }
         }
-      },
-      "AccountLookup": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/AccountActive"
-          },
-          {
-            "$ref": "#/components/schemas/Inactive"
-          }
-        ]
       },
       "MeilisearchTarget": {
         "type": "object",
@@ -975,11 +974,11 @@
         "properties": {
           "base_url": {
             "type": "string",
-            "description": "OpenAI-compatible base of the team's hosted Gateway, ending in /v1"
+            "description": "OpenAI-compatible base of the hosted Gateway, ending in /v1"
           },
           "api_key": {
             "type": "string",
-            "description": "The calling engine's virtual key on the team's Gateway (fg-...): lab-scrapix or lab-pipelines"
+            "description": "The calling engine's virtual key in the project's Gateway group (fg-...): lab-scrapix or lab-pipelines"
           },
           "key_id": {
             "type": "string",
@@ -1015,7 +1014,7 @@
       },
       "PlanLimits": {
         "type": "object",
-        "description": "Limits an engine enforces for the account (contract v2 section 5). Pricing is usage-based, so every account gets the same limits whatever its tier",
+        "description": "Limits an engine enforces for the project (contract v2 section 5). Pricing is usage-based, so every team gets the same limits whatever its tier",
         "required": [
           "concurrent_jobs",
           "rate_limit_rpm",
