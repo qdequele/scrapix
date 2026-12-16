@@ -419,7 +419,7 @@ fn token_count(model: &str) -> impl Fn(&str) -> usize + '_ {
     responses(
         (status = 200, body = CreateExtractResponse),
         (status = 400, body = ApiError),
-        (status = 402, description = "Not enough credits", body = ApiError),
+        (status = 402, description = "The project cannot spend: its team's balance is used up, or it is over its monthly budget", body = ApiError),
         (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError),
         (status = 503, description = "No AI provider is configured on the server (hosted: no AI for this project)", body = ApiError)
     ),

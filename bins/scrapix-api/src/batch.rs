@@ -228,7 +228,7 @@ fn redacted_options(options: &Map<String, Value>) -> Value {
     responses(
         (status = 200, body = BatchScrapeResponse),
         (status = 400, body = ApiError),
-        (status = 402, description = "The project cannot spend: its team's credits are used up", body = ApiError),
+        (status = 402, description = "The project cannot spend: its team's balance is used up, or it is over its monthly budget", body = ApiError),
         (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError)
     ),
     security(("api_key" = []))
@@ -480,7 +480,7 @@ impl ScrapeTasks {
                         index,
                         &url,
                         "insufficient_credits",
-                        "Skipped: the account ran out of credits during the batch".to_string(),
+                        "Skipped: the project could no longer spend during the batch (no balance left or over its monthly budget)".to_string(),
                     ));
                 }
                 // A panic fails this URL, not the job.

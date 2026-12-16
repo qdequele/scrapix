@@ -116,9 +116,37 @@ pub struct Available {
     /// The team's spendable balance in micro-USD; informative, may be
     /// negative.
     pub balance_micro_usd: i64,
+    /// Why `can_spend` is false, as the Lab said it (`reason`); `None` while
+    /// it may spend or when the Lab did not say. Words a refusal only.
+    pub reason: Option<SpendReason>,
     /// Served from a fresh snapshot without asking the Lab (a refresh may
     /// show a top-up made since).
     pub cached: bool,
+}
+
+/// Why the Lab says a project may not spend (the optional `reason` of its
+/// answers). Informative: the engine branches on `can_spend` only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendReason {
+    /// The team's balance is used up.
+    Balance,
+    /// The project reached its monthly budget.
+    Budget,
+    /// A deleted project or an inactive team.
+    Inactive,
+}
+
+impl SpendReason {
+    /// The Lab's value; `None` for null, a missing field or a value this
+    /// engine does not know.
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value? {
+            "balance" => Some(Self::Balance),
+            "budget" => Some(Self::Budget),
+            "inactive" => Some(Self::Inactive),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +209,8 @@ struct Answer {
     balance_micro_usd: Option<i64>,
     #[serde(default)]
     can_spend: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
     #[serde(default)]
     limits: Option<scrapix_auth::Limits>,
     #[serde(default)]
@@ -269,6 +299,7 @@ impl<T> Entry<T> {
 struct Balance {
     can_spend: bool,
     balance_micro_usd: i64,
+    reason: Option<SpendReason>,
     fetched: Instant,
     ttl: Duration,
     retry_at: Option<Instant>,
@@ -744,6 +775,7 @@ impl Inner {
                 Balance {
                     can_spend,
                     balance_micro_usd: a.balance_micro_usd.unwrap_or(0),
+                    reason: SpendReason::parse(a.reason.as_deref()),
                     fetched: Instant::now(),
                     ttl,
                     retry_at: None,
@@ -989,6 +1021,7 @@ impl Inner {
                 api_key_id: None,
                 balance_micro_usd: None,
                 can_spend: None,
+                reason: None,
                 limits: None,
                 cache_ttl: None,
             }
@@ -1036,6 +1069,7 @@ impl Inner {
                 return Ok(Some(Available {
                     can_spend: b.can_spend,
                     balance_micro_usd: b.balance_micro_usd,
+                    reason: b.reason,
                     cached: true,
                 }));
             }
@@ -1052,6 +1086,7 @@ impl Inner {
             Ok(Some(Available {
                 can_spend: b.can_spend,
                 balance_micro_usd: b.balance_micro_usd,
+                reason: b.reason,
                 cached: false,
             }))
         };

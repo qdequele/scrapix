@@ -10,7 +10,7 @@ pub use ai::{retry_on_key_refused, HostedAiClients};
 
 pub use client::{
     log_lab_error, AiTarget, Available, CredentialKind, Identity, InstanceInfo, LabClient,
-    LabError, MeiliTarget, Timing,
+    LabError, MeiliTarget, SpendReason, Timing,
 };
 
 #[cfg(any(test, feature = "testing"))]

@@ -293,7 +293,7 @@ struct SuggestSummary {
     responses(
         (status = 200, body = CreateSuggestResponse),
         (status = 400, body = ApiError),
-        (status = 402, description = "Not enough credits", body = ApiError),
+        (status = 402, description = "The project cannot spend: its team's balance is used up, or it is over its monthly budget", body = ApiError),
         (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError)
     ),
     security(("api_key" = []))

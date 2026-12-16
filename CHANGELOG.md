@@ -23,9 +23,18 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   of the account lookups, takes `X-Scrapix-Project-Id` on the Lab's service
   calls, and its lab events name `project_id`. The job store's
   `jobs.account_id` and `lab_events.account_id` columns become `project_id`
-  (migration `0004`, which drops undelivered pre-project events). ClickHouse
+  (migration `0004`, which drops undelivered pre-project events).
+  **Upgrade note: drain the Lab events outbox before upgrading** (stop
+  taking hosted work and wait for `scrapix_lab_events_pending` to reach 0):
+  events still queued when `0004` runs are deleted, never sent. ClickHouse
   keeps its `account_id` columns, which now hold the project id. Standalone
   is unchanged.
+- **A refusal says whether the balance or the project's monthly budget
+  stops it**, from the optional `reason` of the Lab's project answer: the
+  `402` message is "Over budget: this project is over its monthly budget"
+  or "Insufficient balance: the team's balance is used up". The code stays
+  `insufficient_credits` (public contract); messages and docs say
+  "balance" instead of "credits".
 - **The metric `scrapix_lab_requests_total`'s `endpoint="account"` is now
   `endpoint="project"`.** Dashboards filtering on `account` go empty.
 

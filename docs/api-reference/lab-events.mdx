@@ -244,7 +244,8 @@ Plan limits come from the Lab; ...`). `rate_limit_rpm` is not enforced by the en
 answer without `limits` (a pre-v2 Lab) logs one warning and enforces none of them.
 Before billable work the engine also checks the project: `can_spend: false`
 is refused with `402 insufficient_credits` (a stale snapshot is refreshed
-once first, so a top-up counts), an inactive or unknown project with `404`, and past the 5-minute stale
+once first, so a top-up counts; the message follows the answer's optional
+`reason`: "Over budget" for `budget`, "Insufficient balance" otherwise), an inactive or unknown project with `404`, and past the 5-minute stale
 window with the Lab down the check answers `503` with `Retry-After: 5`.
 
 Calls are counted by `scrapix_lab_requests_total{endpoint,outcome}` (the boot check is `endpoint="instances_me"`).

@@ -1,14 +1,22 @@
 //! The hosted engine's balance pre-check (platform contract v2 §8). Prices
 //! live in the Lab (`saas/config/pricing.yml`): the engine reports units
 //! and only refuses to start billable work when the Lab says the project
-//! may not spend (`can_spend`, the team's balance used up).
+//! may not spend (`can_spend`: the team's balance used up, or the project
+//! over its monthly budget). The public error code stays
+//! `insufficient_credits` (frozen in the public contract); the message says
+//! which, from the Lab's optional `reason`.
 
+use crate::lab_client::SpendReason;
 use crate::ApiError;
 
 #[derive(Debug)]
 pub(crate) enum BillingError {
-    /// The team's balance is used up (`can_spend: false`).
+    /// The team's balance is used up (`can_spend: false`, `reason` balance
+    /// or none).
     InsufficientCredits,
+    /// The project reached its monthly budget (`can_spend: false`, `reason`
+    /// budget). Same code as [`Self::InsufficientCredits`].
+    OverBudget,
     /// An unknown project, a deleted one or an inactive team.
     ProjectNotFound,
 }
@@ -16,7 +24,7 @@ pub(crate) enum BillingError {
 impl BillingError {
     fn code(&self) -> &'static str {
         match self {
-            BillingError::InsufficientCredits => "insufficient_credits",
+            BillingError::InsufficientCredits | BillingError::OverBudget => "insufficient_credits",
             BillingError::ProjectNotFound => "not_found",
         }
     }
@@ -26,7 +34,11 @@ impl std::fmt::Display for BillingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BillingError::InsufficientCredits => f.write_str(
-                "Insufficient credits: the team's balance is used up, top up to continue",
+                "Insufficient balance: the team's balance is used up, top up to continue",
+            ),
+            BillingError::OverBudget => f.write_str(
+                "Over budget: this project is over its monthly budget, raise it in the Lab \
+                 or wait for next month",
             ),
             BillingError::ProjectNotFound => f.write_str("Project not found or inactive"),
         }
@@ -57,10 +69,13 @@ pub(crate) async fn check_credits(
     };
     match answer {
         Ok(Some(a)) if a.can_spend => Ok(a.balance_micro_usd),
+        Ok(Some(a)) if a.reason == Some(SpendReason::Budget) => {
+            Err(BillingError::OverBudget.into())
+        }
         Ok(Some(_)) => Err(BillingError::InsufficientCredits.into()),
         Ok(None) => Err(BillingError::ProjectNotFound.into()),
         Err(e) => {
-            crate::lab_client::log_lab_error(&e, "credit check");
+            crate::lab_client::log_lab_error(&e, "balance check");
             Err(ApiError::new(
                 "Billing service unavailable, retry shortly",
                 "service_unavailable",
@@ -101,6 +116,37 @@ mod lab_balance_tests {
             check_credits(&c, ACCT).await.unwrap_err().code,
             "insufficient_credits"
         );
+    }
+
+    #[tokio::test]
+    async fn the_message_says_budget_or_balance_and_the_code_stays() {
+        use axum::response::IntoResponse;
+        let lab = FakeLab::start().await;
+        let c = LabClient::new(&lab.url, INSTANCE_ID, SECRET);
+        let mut v = account(1_000);
+        v["can_spend"] = json!(false);
+        v["reason"] = json!("budget");
+        lab.set_project(ACCT, v);
+        let err = check_credits(&c, ACCT).await.unwrap_err();
+        assert_eq!(err.code, "insufficient_credits");
+        assert!(err.error.contains("monthly budget"), "{}", err.error);
+        assert_eq!(err.into_response().status(), 402);
+
+        let other = "22222222-2222-2222-2222-222222222222";
+        for reason in [json!("balance"), serde_json::Value::Null] {
+            let mut v = FakeLab::project(other, "free", 0);
+            v["reason"] = reason.clone();
+            lab.set_project(other, v);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let err = check_credits(&c, other).await.unwrap_err();
+            assert_eq!(err.code, "insufficient_credits");
+            assert!(
+                err.error.contains("balance is used up"),
+                "{reason}: {}",
+                err.error
+            );
+            assert!(!err.error.contains("credit"), "{}", err.error);
+        }
     }
 
     #[tokio::test]

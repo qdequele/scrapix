@@ -72,7 +72,7 @@
       "get": {
         "operationId": "getProject",
         "summary": "The tenant an engine holds: a project, its team and the team's balance",
-        "description": "`active` is false for a deleted project (deleted projects are still found, so anything an engine left running stops instead of billing) or an inactive team; `can_spend` is then false too. `can_spend` is the one field engines branch on: false once the team's spendable balance is used up. Connect holds the project's syncs (`out_of_credits`) while it is false. 404 `{\"error\":\"not_found\"}` for an unknown project or a non-UUID id.",
+        "description": "`active` is false for a deleted project (deleted projects are still found, so anything an engine left running stops instead of billing) or an inactive team; `can_spend` is then false too. `can_spend` is the one field engines branch on: false once the team's spendable balance is used up or the project reached its monthly budget (`reason` says which). Connect holds the project's syncs (`out_of_credits`) while it is false. 404 `{\"error\":\"not_found\"}` for an unknown project or a non-UUID id.",
         "parameters": [
           {
             "name": "project_id",
@@ -115,7 +115,7 @@
       "get": {
         "operationId": "getProjectMeilisearch",
         "summary": "The project's Meilisearch (decrypted key)",
-        "description": "Only the hosted Scrapix engine may call it (any other product gets 403 `{\"error\":\"forbidden\"}`). The project's one Meilisearch. `api_key` is the decrypted key, `\"\"` when none is set. 404 `{\"error\":\"not_found\"}` for an unknown or deleted project, a non-UUID id, an empty Meilisearch slot, or one nothing can call yet (a hosted instance still deploying or suspended).",
+        "description": "Only the hosted Scrapix engine may call it (any other product gets 403 `{\"error\":\"forbidden\"}`). The project's one Meilisearch. `api_key` is the decrypted key, `\"\"` when none is set. 404 `{\"error\":\"not_found\"}` for an unknown or deleted project, a project of an inactive team, a non-UUID id, an empty Meilisearch slot, or one nothing can call yet (a hosted instance still deploying or suspended).",
         "parameters": [
           {
             "name": "project_id",
@@ -177,7 +177,7 @@
       "get": {
         "operationId": "getProjectAi",
         "summary": "A hosted engine's LLM target: the project's Gateway and the engine's key",
-        "description": "Only the hosted Scrapix and Pipelines engines may call it (any other product gets 403 `{\"error\":\"forbidden\"}`). `base_url` is the hosted Gateway (Lumen) OpenAI-compatible base (`<engine url>/v1`); `api_key` is the calling engine's virtual key in the project's Gateway group (`lab-scrapix` for Scrapix, `lab-pipelines` for Pipelines), minted on first use and kept by the Lab; `key_id` names it. `default_model` and `vision_model` are the models to ask for; Pipelines also gets `decision_model`, the model its `jev_enricher` asks for. `cache_ttl` is the seconds the answer may be cached. When the Gateway refuses the key, call again with `rejected_key_id` set to the `key_id` it refused: the Lab replaces the stored key only if it is still that one, so a stale id gets the current key back. 404 `{\"error\":\"not_found\"}` for an unknown or deleted project, a non-UUID id, or when no hosted Gateway engine is registered. 502 `{\"error\":\"gateway_unavailable\",\"message\":...}` when the Gateway could not mint the key.",
+        "description": "Only the hosted Scrapix and Pipelines engines may call it (any other product gets 403 `{\"error\":\"forbidden\"}`). `base_url` is the hosted Gateway (Lumen) OpenAI-compatible base (`<engine url>/v1`); `api_key` is the calling engine's virtual key in the project's Gateway group (`lab-scrapix` for Scrapix, `lab-pipelines` for Pipelines), minted on first use and kept by the Lab; `key_id` names it. `default_model` and `vision_model` are the models to ask for; Pipelines also gets `decision_model`, the model its `jev_enricher` asks for. `cache_ttl` is the seconds the answer may be cached. When the Gateway refuses the key, call again with `rejected_key_id` set to the `key_id` it refused: the Lab replaces the stored key only if it is still that one, so a stale id gets the current key back. 404 `{\"error\":\"not_found\"}` for an unknown or deleted project, a project of an inactive team, a non-UUID id, or when no hosted Gateway engine is registered. 502 `{\"error\":\"gateway_unavailable\",\"message\":...}` when the Gateway could not mint the key.",
         "parameters": [
           {
             "name": "project_id",
@@ -777,7 +777,7 @@
               "string",
               "null"
             ],
-            "description": "Session only: the project the request acts in (the caller's X-Project-Id, its id). Answered back as `project_id` when it is a live project of the session's team, else null."
+            "description": "Session only: the project the request acts in (the caller's X-Project-Id, the project's id or ref). Answered back as `project_id`, the project's id, when it names a live project of the session's team, else null."
           }
         }
       },
@@ -867,7 +867,12 @@
           },
           "can_spend": {
             "type": "boolean",
-            "description": "Whether the engine may start billable work for this credential. False once the team's spendable balance is used up. The one field engines branch on"
+            "description": "Whether the engine may start billable work for this credential. False once the team's spendable balance is used up, or once the credential's project reached its monthly budget. The one field engines branch on"
+          },
+          "reason": {
+            "type": ["string", "null"],
+            "enum": ["balance", "budget", "inactive", null],
+            "description": "Why `can_spend` is false: `inactive` (a deleted project or an inactive team), `balance` (the team's balance is used up) or `budget` (the project reached its monthly budget, by calendar month in UTC); null while it may spend. Optional: informative, engines branch on `can_spend` only"
           },
           "cache_ttl": {
             "type": "integer",
@@ -916,7 +921,12 @@
           },
           "can_spend": {
             "type": "boolean",
-            "description": "False once the team's spendable balance is used up, and whenever `active` is false. The one field engines branch on"
+            "description": "False once the team's spendable balance is used up, once the project reached its monthly budget, and whenever `active` is false. The one field engines branch on"
+          },
+          "reason": {
+            "type": ["string", "null"],
+            "enum": ["balance", "budget", "inactive", null],
+            "description": "Why `can_spend` is false: `inactive` (a deleted project or an inactive team), `balance` (the team's balance is used up) or `budget` (the project reached its monthly budget, by calendar month in UTC); null while it may spend. Optional: informative, engines branch on `can_spend` only"
           },
           "balance_micro_usd": {
             "type": "integer",

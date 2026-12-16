@@ -57,7 +57,9 @@ pub mod job_store;
 /// the same lookups); re-exported here so call sites keep their
 /// `crate::lab_client::…` paths.
 pub(crate) mod lab_client {
-    pub(crate) use scrapix_lab::{log_lab_error, CredentialKind, Identity, LabClient, LabError};
+    pub(crate) use scrapix_lab::{
+        log_lab_error, CredentialKind, Identity, LabClient, LabError, SpendReason,
+    };
 
     #[cfg(test)]
     pub(crate) use scrapix_lab::{testing, AiTarget, Timing};
