@@ -45,7 +45,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -67,13 +67,13 @@
         "tags": [
           "analytics"
         ],
-        "summary": "Daily usage for one account.",
+        "summary": "Daily usage for one tenant (hosted: a project).",
         "operationId": "account_daily_usage",
         "parameters": [
           {
             "name": "account_id",
             "in": "query",
-            "description": "Defaults to the caller's account; required with the standalone admin key",
+            "description": "Defaults to the caller's tenant (hosted: its project); required with the standalone admin key",
             "required": false,
             "schema": {
               "type": "string"
@@ -96,7 +96,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "400": {
-            "description": "No account: the admin key must pass `account_id`",
+            "description": "No tenant: the admin key must pass `account_id`",
             "content": {
               "application/json": {
                 "schema": {
@@ -106,7 +106,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -128,13 +128,13 @@
         "tags": [
           "analytics"
         ],
-        "summary": "Daily usage per operation (scrape/map/crawl) for one account.",
+        "summary": "Daily usage per operation (scrape/map/crawl) for one tenant (hosted: a project).",
         "operationId": "account_daily_usage_by_operation",
         "parameters": [
           {
             "name": "account_id",
             "in": "query",
-            "description": "Defaults to the caller's account; required with the standalone admin key",
+            "description": "Defaults to the caller's tenant (hosted: its project); required with the standalone admin key",
             "required": false,
             "schema": {
               "type": "string"
@@ -157,7 +157,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "400": {
-            "description": "No account: the admin key must pass `account_id`",
+            "description": "No tenant: the admin key must pass `account_id`",
             "content": {
               "application/json": {
                 "schema": {
@@ -167,7 +167,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -189,13 +189,13 @@
         "tags": [
           "analytics"
         ],
-        "summary": "Usage summary for one account (an all-zeros row when it has no data).",
+        "summary": "Usage summary for one tenant (hosted: a project) (an all-zeros row when it has no data).",
         "operationId": "account_usage",
         "parameters": [
           {
             "name": "account_id",
             "in": "query",
-            "description": "Defaults to the caller's account; required with the standalone admin key",
+            "description": "Defaults to the caller's tenant (hosted: its project); required with the standalone admin key",
             "required": false,
             "schema": {
               "type": "string"
@@ -218,7 +218,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "400": {
-            "description": "No account: the admin key must pass `account_id`",
+            "description": "No tenant: the admin key must pass `account_id`",
             "content": {
               "application/json": {
                 "schema": {
@@ -228,7 +228,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -267,7 +267,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -279,7 +279,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -301,13 +301,13 @@
         "tags": [
           "analytics"
         ],
-        "summary": "Usage per API key for one account.",
+        "summary": "Usage per API key for one tenant (hosted: a project).",
         "operationId": "api_key_usage",
         "parameters": [
           {
             "name": "account_id",
             "in": "query",
-            "description": "Defaults to the caller's account; required with the standalone admin key",
+            "description": "Defaults to the caller's tenant (hosted: its project); required with the standalone admin key",
             "required": false,
             "schema": {
               "type": "string"
@@ -330,7 +330,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "400": {
-            "description": "No account: the admin key must pass `account_id`",
+            "description": "No tenant: the admin key must pass `account_id`",
             "content": {
               "application/json": {
                 "schema": {
@@ -340,7 +340,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -379,7 +379,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -391,7 +391,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -439,7 +439,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -461,7 +461,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -500,7 +500,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -512,7 +512,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -551,7 +551,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -563,7 +563,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -600,7 +600,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -622,7 +622,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -659,7 +659,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -681,7 +681,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -729,7 +729,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -751,7 +751,7 @@
             }
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -790,7 +790,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -802,7 +802,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -852,7 +852,7 @@
           {
             "name": "account_id",
             "in": "query",
-            "description": "Account filter; hosted callers may only name their own account",
+            "description": "Tenant filter (hosted: the Lab project id); hosted callers may only name their own project",
             "required": false,
             "schema": {
               "type": "string"
@@ -864,7 +864,7 @@
             "description": "Tinybird envelope: meta, data, rows, statistics"
           },
           "404": {
-            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)",
+            "description": "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -887,7 +887,7 @@
           "scrape"
         ],
         "summary": "Scrape many URLs as one job",
-        "description": "Starts a job that runs the `/scrape` pipeline for every URL (bounded\nconcurrency) and returns its `job_id` immediately. Track it with\n`GET /job/{id}/status`, `/job/{id}/events` or webhooks, read the pages\nwith `GET /job/{id}/results`, cancel with `DELETE /job/{id}`. A URL that\nfails is reported as a result with `success: false` and an `error`; it\ndoes not fail the batch. Usage is reported like `/scrape`, per URL\nscraped. Refused when the account's balance is gone; once a URL finds it\ngone, the remaining URLs are skipped with `insufficient_credits`.",
+        "description": "Starts a job that runs the `/scrape` pipeline for every URL (bounded\nconcurrency) and returns its `job_id` immediately. Track it with\n`GET /job/{id}/status`, `/job/{id}/events` or webhooks, read the pages\nwith `GET /job/{id}/results`, cancel with `DELETE /job/{id}`. A URL that\nfails is reported as a result with `success: false` and an `error`; it\ndoes not fail the batch. Usage is reported like `/scrape`, per URL\nscraped. Refused when the project's balance is gone; once a URL finds it\ngone, the remaining URLs are skipped with `insufficient_credits`.",
         "operationId": "batch_scrape",
         "requestBody": {
           "content": {
@@ -921,7 +921,7 @@
             }
           },
           "402": {
-            "description": "The account's credit balance is exhausted",
+            "description": "The project cannot spend: its team's balance is used up, or it is over its monthly budget",
             "content": {
               "application/json": {
                 "schema": {
@@ -1103,7 +1103,7 @@
             }
           },
           "402": {
-            "description": "Not enough credits",
+            "description": "The project cannot spend: its team's balance is used up, or it is over its monthly budget",
             "content": {
               "application/json": {
                 "schema": {
@@ -1261,7 +1261,7 @@
           "health"
         ],
         "summary": "Domain stats",
-        "description": "Per-domain request counters of the caller's jobs (every account's with\nthe standalone admin key), busiest first.",
+        "description": "Per-domain request counters of the caller's jobs (every tenant's with\nthe standalone admin key), busiest first.",
         "operationId": "handle_domains",
         "parameters": [
           {
@@ -1320,7 +1320,7 @@
           "health"
         ],
         "summary": "Recent errors",
-        "description": "The last failed pages of the caller's jobs (every account's with the\nstandalone admin key), most recent first.",
+        "description": "The last failed pages of the caller's jobs (every tenant's with the\nstandalone admin key), most recent first.",
         "operationId": "handle_errors",
         "parameters": [
           {
@@ -1413,7 +1413,7 @@
             }
           },
           "402": {
-            "description": "Not enough credits",
+            "description": "The project cannot spend: its team's balance is used up, or it is over its monthly budget",
             "content": {
               "application/json": {
                 "schema": {
@@ -1433,7 +1433,7 @@
             }
           },
           "503": {
-            "description": "No AI provider is configured on the server (hosted: no AI for this account)",
+            "description": "No AI provider is configured on the server (hosted: no AI for this project)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2151,7 +2151,7 @@
         "tags": [
           "search"
         ],
-        "summary": "Proxy search to the account's default Meilisearch engine.",
+        "summary": "Proxy search to the project's Meilisearch.",
         "operationId": "search_url",
         "requestBody": {
           "content": {
@@ -2201,7 +2201,7 @@
           "health"
         ],
         "summary": "System stats",
-        "description": "Jobs, recent errors and domain counters since API startup, for the\ncaller's account (every account with the standalone admin key).",
+        "description": "Jobs, recent errors and domain counters since API startup, for the\ncaller's tenant (every tenant with the standalone admin key).",
         "operationId": "handle_stats",
         "responses": {
           "200": {
@@ -2947,7 +2947,7 @@
           },
           "meilisearch": {
             "$ref": "#/components/schemas/MeilisearchConfig",
-            "description": "Meilisearch settings (optional — resolved from account's default engine when empty)"
+            "description": "Meilisearch settings. Hosted: optional, and the crawl indexes into\nits project's Meilisearch; a `url` naming another instance is\nrefused (400 `validation_error`)."
           },
           "proxy": {
             "oneOf": [
@@ -4474,7 +4474,7 @@
           },
           "url": {
             "type": "string",
-            "description": "Meilisearch URL"
+            "description": "Meilisearch URL. Hosted: leave it out, or name the project's own\nMeilisearch; any other URL is refused."
           }
         }
       },
@@ -6168,7 +6168,7 @@
               },
               {
                 "$ref": "#/components/schemas/MeilisearchStats",
-                "description": "The engine's own Meilisearch (standalone); omitted for an account,\nwhose Meilisearch is resolved per account."
+                "description": "The engine's own Meilisearch (standalone); omitted for a hosted\ncaller, whose Meilisearch is its project's."
               }
             ]
           }
@@ -6488,7 +6488,8 @@
       "api_key": {
         "type": "apiKey",
         "in": "header",
-        "name": "x-api-key"
+        "name": "x-api-key",
+        "description": "Standalone: the operator key. Hosted: a Lab API key or OAuth token acts in its own project. A console session (Authorization: Bearer <session JWT> or the scrapix_session cookie) names the project with the X-Project-Id header (and may name the team with X-Account-Id); a session without X-Project-Id is 400 project_required."
       }
     }
   },
@@ -6532,7 +6533,7 @@
     },
     {
       "name": "analytics",
-      "description": "Tinybird-style analytics pipes over ClickHouse, scoped per account"
+      "description": "Tinybird-style analytics pipes over ClickHouse, scoped per tenant (hosted: the Lab project)"
     }
   ]
 }

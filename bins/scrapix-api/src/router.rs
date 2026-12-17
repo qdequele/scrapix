@@ -660,11 +660,7 @@ mod tests {
             with_role(serde_json::Value::Null),
         );
         lab.set_credential("bearer", "sk_live_team", with_role(serde_json::Value::Null));
-        lab.set_account(
-            TEAM,
-            serde_json::json!({"active": true, "account_id": TEAM, "tier": "pro",
-                               "credits": {"balance": 100}}),
-        );
+        lab.set_project(TEAM, FakeLab::project(TEAM, "pro", 100));
         let client = std::sync::Arc::new(crate::lab_client::LabClient::new(
             &lab.url,
             INSTANCE_ID,
@@ -676,7 +672,7 @@ mod tests {
         )));
         let bus = scrapix_queue::ChannelBus::new();
         let state = crate::results::test_support::test_state(&bus);
-        let mut job = scrapix_core::JobState::with_account(JOB, "idx", TEAM);
+        let mut job = scrapix_core::JobState::with_project(JOB, "idx", TEAM);
         job.start();
         state.insert_job(job);
         (lab, build_router(state, &auth))
@@ -689,11 +685,11 @@ mod tests {
             "api_key_bearer" => vec![("Authorization", "Bearer sk_live_team".into())],
             "service" => vec![
                 ("Authorization", format!("Bearer {SERVICE}")),
-                (auth::middleware::SERVICE_ACCOUNT_HEADER, TEAM.into()),
+                (auth::middleware::SERVICE_PROJECT_HEADER, TEAM.into()),
             ],
             s if s.starts_with("s_") => vec![
                 ("Cookie", format!("scrapix_session={s}")),
-                ("X-Account-Id", TEAM.into()),
+                (auth::middleware::PROJECT_HEADER, TEAM.into()),
             ],
             o => vec![("Authorization", format!("Bearer {o}"))],
         }

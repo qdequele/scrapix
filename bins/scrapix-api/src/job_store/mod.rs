@@ -86,24 +86,24 @@ pub trait JobStore: Send + Sync {
     async fn load_active_jobs(&self) -> Vec<JobState>;
     /// Persisted accounting of running/paused jobs, for startup recovery.
     async fn load_active_job_accounting(&self) -> Vec<(String, serde_json::Value)>;
-    /// One job, scoped to `account_id` when given.
-    async fn get_job(&self, job_id: &str, account_id: Option<&str>) -> Option<JobState>;
-    /// Jobs newest first, scoped to `account_id` and to `status` (a
+    /// One job, scoped to `project_id` when given.
+    async fn get_job(&self, job_id: &str, project_id: Option<&str>) -> Option<JobState>;
+    /// Jobs newest first, scoped to `project_id` and to `status` (a
     /// `status_to_str` value) when given.
     async fn list_jobs(
         &self,
-        account_id: Option<&str>,
+        project_id: Option<&str>,
         status: Option<&str>,
         limit: i64,
         offset: i64,
     ) -> Vec<JobState>;
     /// Delete a finished (completed, failed or cancelled) job and its
-    /// results, scoped to `account_id` when given. `Ok(false)`: no such
+    /// results, scoped to `project_id` when given. `Ok(false)`: no such
     /// finished job.
-    async fn delete_job(&self, job_id: &str, account_id: Option<&str>) -> Result<bool, StoreError>;
-    /// Ids of an account's pending/running jobs (concurrent-job quota;
+    async fn delete_job(&self, job_id: &str, project_id: Option<&str>) -> Result<bool, StoreError>;
+    /// Ids of a project's pending/running jobs (concurrent-job quota;
     /// see `AppState::active_job_count`).
-    async fn active_job_ids(&self, account_id: &str) -> Result<Vec<String>, StoreError>;
+    async fn active_job_ids(&self, project_id: &str) -> Result<Vec<String>, StoreError>;
     /// Store result `seq` of an engine-run job (an existing `seq` is kept).
     async fn store_result_page(
         &self,

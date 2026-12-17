@@ -69,10 +69,10 @@ A URL that fails doesn't fail the batch. It comes back as a result item with
 you sent) and `index` (its position in `urls`), because results arrive in the order
 the URLs finish.
 
-**Credits.** Each URL costs what the same `/scrape` request costs, charged as it is
-scraped. The batch is rejected with `402` up front if your balance can't cover every
-URL. If the balance runs out anyway, the remaining URLs are skipped with
-`insufficient_credits`.
+**Balance.** Each URL costs what the same `/scrape` request costs, charged as it is
+scraped. The batch is rejected with `402` up front if the project cannot spend (no
+balance left, or over its monthly budget). If that happens during the batch, the
+remaining URLs are skipped with `insufficient_credits`.
 
 ## Extract
 

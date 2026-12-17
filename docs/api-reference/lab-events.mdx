@@ -5,8 +5,8 @@ description: The signed events the hosted engine reports to the Lab for usage bi
 
 # Lab Events
 
-In **hosted** mode the engine never touches the Lab's database (accounts,
-credit ledger, saved configs, emails, OAuth). Instead it reports what
+In **hosted** mode the engine never touches the Lab's database (teams,
+projects, credit ledger, saved configs, emails, OAuth). Instead it reports what
 happened as **lab events** to the Lab (the Rails control plane, in
 [`meilisearch/lab`](https://github.com/meilisearch/lab)), which owns
 pricing, billing and email, and it asks the Lab's [internal API](#lab-internal-api)
@@ -33,7 +33,7 @@ Hosted mode only. A **standalone** engine emits no lab events and its API refuse
   "id": "0198a3f2-7c1e-7d3a-9b40-5e2f8a1c6d07",
   "type": "usage.recorded",
   "occurred_at": "2026-09-29T14:03:21.418Z",
-  "account_id": "550e8400-e29b-41d4-a716-446655440000",
+  "project_id": "550e8400-e29b-41d4-a716-446655440000",
   "api_key_id": "key_01H...",
   "product": "scrapix",
   "data": { }
@@ -45,7 +45,7 @@ Hosted mode only. A **standalone** engine emits no lab events and its API refuse
 | `id` | UUID | Idempotency key — the Lab stores and processes each id once. See [Ids](#ids). |
 | `type` | string | `usage.recorded`, `job.completed`, `job.failed` or `job.cancelled`. |
 | `occurred_at` | RFC 3339 timestamp | When the engine recorded the event. |
-| `account_id` | UUID | The account to bill or notify. |
+| `project_id` | UUID | The Lab project the event belongs to (the engine's tenant). The Lab bills or notifies the project's team. The schema also allows an `account_id` (a team), which Scrapix never sends. |
 | `api_key_id` | string or `null` | The API key that made the request, when there was one. |
 | `product` | string | `"scrapix"` for this engine (`lumen`, `glutony` for the other engines). |
 | `data` | object | Type-specific payload (below). |
@@ -54,24 +54,14 @@ Hosted mode only. A **standalone** engine emits no lab events and its API refuse
 
 ### `usage.recorded`
 
-One billable operation, reported as raw units plus, for the contract v2
-transition release, its pre-v2 price in `credits`.
-
-<Warning>
-**Transition release.** The price card for units is not decided yet, so every
-Scrapix `usage.recorded` event also carries `credits`: what the engine charged
-before contract v2 for the same work (`bins/scrapix-api/src/legacy_credits.rs`).
-For product `scrapix` the Lab treats `credits` as authoritative: it debits it
-and stores the `units` without pricing them. `credits` (and
-`legacy_credits.rs`) is removed next release, together with the Lab, once
-`pricing.yml` prices the units.
-</Warning>
+One billable operation, reported as raw units. The engine sends no price:
+the Lab prices the units (`Pricing.quote`). The pre-v2 `credits` field is
+gone from the contract.
 
 | `data` field | Type | Description |
 |--------------|------|-------------|
 | `operation` | string | `scrape`, `map`, `search`, `parse`, `ocr` or `crawl` (the schema still allows `extract`, which the engine no longer emits: see below). |
-| `credits` | integer ≥ 0 | Deprecated, transition release only: the pre-v2 price of this usage, debited as-is by the Lab (see below). |
-| `units` | object of integer ≥ 0 | Raw units (`pages_http`, `pages_browser`, `requests`, `documents`, `feature_pages`) plus informational counters (`ai_summary`, `ai_extraction`, `urls_found`, `results`, `pages_ai`, `pages_ocr`). The Lab stores them all; a future `pricing.yml` prices them. |
+| `units` | object of integer ≥ 0 | Raw units (`pages_http`, `pages_browser`, `requests`, `documents`, `feature_pages`) plus informational counters (`ai_summary`, `ai_extraction`, `urls_found`, `results`, `pages_ai`, `pages_ocr`). The Lab stores them all and prices them. |
 | `provider_cost_micro_usd` | integer ≥ 0 | Upstream provider money the engine paid, in micro-USD. Always `0` for Scrapix: the engine only knows the token counts its AI and OCR providers report, not what the provider charged. |
 | `description` | string | Text shown on the ledger row. |
 | `job_id` | string, optional | Present for job-scoped usage (a `crawl`). |
@@ -82,23 +72,14 @@ Per operation: `scrape` `{pages_http | pages_browser: 1, ai_summary, ai_extracti
 pages `scrape` events, and the AI calls run on the team's Lumen gateway, which
 bills the tokens to the team. Likewise no Scrapix price applies to AI: the AI
 and OCR counters (`ai_summary`, `ai_extraction`, `pages_ai`, `pages_ocr`) are
-informational units, and the `ocr` event carries `credits: 0`.
+informational units.
 
-`feature_pages` is the per-feature surcharge as a unit, so a future
-`pricing.yml` can price it: for `scrape` and `parse`, the number of feature
+`feature_pages` is the per-feature surcharge as a unit, so the Lab can
+price it: for `scrape` and `parse`, the number of feature
 formats requested for that one page (`markdown`, `links`, `metadata`,
 `screenshot`, `schema`, `blocks`; `html`, `rawhtml` and `content` are free);
 for `crawl`, `(pages_http + pages_browser) × <enabled non-AI features>`
 (`metadata`, `markdown`, `block_split`, `schema`, `custom_selectors`).
-
-`credits` during the transition (the pre-v2 formula):
-
-| Operation | `credits` |
-|-----------|-----------|
-| `scrape` (incl. a document URL), `parse` | `max(feature formats, 1)` (AI summary and extraction add `0`: the team's gateway bills them) |
-| `ocr` | `0` (vision OCR is metered by the team's gateway) |
-| `map`, `search` | `2` |
-| `crawl` | `pages_http × (1 + F) + pages_browser × (2 + F)`, with `F` the enabled non-AI features (AI features and OCR pages add `0`) |
 
 A crawl is reported **once**, when the job reaches a terminal state, from what
 was actually delivered (`operation: "crawl"`). Requests such as `/scrape`,
@@ -147,7 +128,7 @@ Sent when someone cancels a running crawl.
 | `documents_indexed` | integer | Documents sent to Meilisearch before the cancel. |
 
 The Lab turns `job.completed` / `job.failed` / `job.cancelled` into **one**
-email per job, sent to the account owner if they opted in to job emails. Only
+email per job, sent to the project's team owner if they opted in to job emails. Only
 crawls run by the pipeline send them (not batch scrapes or extracts).
 
 ## Ids
@@ -247,12 +228,12 @@ drifts from the Lab's `main`.
 | Endpoint | Purpose |
 |----------|---------|
 | `GET /internal/instances/me` | Called once at boot to confirm the credentials and log the deployment's product and region. A 401 or 404 aborts startup (a 404 means a wrong `LAB_URL` or a Lab that predates contract v2), and so does an instance that is not a hosted `scrapix` engine. |
-| `POST /internal/auth/introspect` | Resolves a client credential (API key, OAuth token, session JWT) to an account, tier, role, effective credit balance and plan `limits`, RFC 7662 style. The engine caches the answer for the Lab's `cache_ttl` (default 30 s, at most 300 s) and keeps serving a stale answer for up to 5 minutes if the Lab is down, except answers with `cache_ttl` 0 (expired or expiring), which are never served stale; an unknown credential while the Lab is down gets `503` with `Retry-After: 5`. |
-| `GET /internal/accounts/{id}` | Tier, spendable balance and plan `limits` of an account (balance pre-check). |
-| `GET /internal/accounts/{account_id}/meilisearch` | The account's Meilisearch target with the decrypted key. The engine caches it for 60 s. A hosted tenant without a target cannot crawl: the engine never falls back to the operator's `MEILISEARCH_URL`. |
-| `GET /internal/accounts/{account_id}/ai[?rejected_key_id=<id>]` | The account's AI gateway target: Lumen `base_url`, a `lab-scrapix` `api_key` and its `key_id`, the team's `default_model` and `vision_model` (OCR), and a `cache_ttl`. Every hosted LLM call (the API's `/scrape`, `/extract`, `/parse` and the content workers' crawl AI and OCR) goes through it, and the team's Lumen bills the tokens. The engine caches the answer for `cache_ttl` (stale for up to 5 minutes if the Lab is down); a `404` means "no AI for this account" (cached 5 s: the AI request is refused with `503`, crawl pages are indexed without enrichment); a `5xx` is treated like an unreachable Lab (`503` with `Retry-After: 5` when nothing is cached). When Lumen refuses the key (`LM-4004`) the engine asks again once with `rejected_key_id` (never served from cache) and retries the call once. |
+| `POST /internal/auth/introspect` | Resolves a client credential (API key, OAuth token, session JWT) to a project (`project_id`), its team (`account_id`), tier, role, spendable balance (`balance_micro_usd`, `can_spend`) and plan `limits`, RFC 7662 style. A session names its project with the caller's `X-Project-Id` header, which the engine forwards as the `project_id` hint (and `X-Account-Id` as `account_id`); the Lab answers `project_id: null` for a session without a live project of the team, and the engine refuses it with `400 project_required`. API keys and OAuth tokens carry their own project. The cache key includes the hint, so each project of a session is its own introspection. The engine caches the answer for the Lab's `cache_ttl` (default 30 s, at most 300 s) and keeps serving a stale answer for up to 5 minutes if the Lab is down, except answers with `cache_ttl` 0 (expired or expiring), which are never served stale; an unknown credential while the Lab is down gets `503` with `Retry-After: 5`. |
+| `GET /internal/projects/{project_id}` | The project's team, `active`, tier, plan `limits`, `balance_micro_usd` and `can_spend` (balance pre-check, and the service calls below). `404` for an unknown project, which the engine treats as inactive. |
+| `GET /internal/projects/{project_id}/meilisearch` | The project's one Meilisearch, with its decrypted key, or `404` when it has none. The engine caches it for 60 s. A hosted project without one cannot crawl: the engine never falls back to the operator's `MEILISEARCH_URL`. A hosted crawl indexes into it: a `meilisearch.url` naming any other instance is refused with `400 validation_error`, and none (or the same URL) means the project's. |
+| `GET /internal/projects/{project_id}/ai[?rejected_key_id=<id>]` | The project's AI gateway target: Lumen `base_url`, a `lab-scrapix` `api_key` and its `key_id` (minted in the project's Gateway group), the `default_model` and `vision_model` (OCR), and a `cache_ttl`. Every hosted LLM call (the API's `/scrape`, `/extract`, `/parse` and the content workers' crawl AI and OCR) goes through it, and the team's Lumen bills the tokens. The engine caches the answer for `cache_ttl` (stale for up to 5 minutes if the Lab is down); a `404` means "no AI for this project" (cached 5 s: the AI request is refused with `503`, crawl pages are indexed without enrichment); a `5xx` is treated like an unreachable Lab (`503` with `Retry-After: 5` when nothing is cached). When Lumen refuses the key (`LM-4004`) the engine asks again once with `rejected_key_id` (never served from cache) and retries the call once. |
 
-Introspect and account answers carry `limits`
+Introspect and project answers carry `limits`
 (`concurrent_jobs`, `rate_limit_rpm`, `max_depth`, `js_rendering`), which the
 engine enforces: it refuses a job past `concurrent_jobs`, a `max_depth`
 above the plan's (a hosted crawl that sets none gets the plan's), and JS
@@ -261,9 +242,10 @@ with `render_js`), each as `429 quota_exceeded` naming the plan and the limit
 (for example `max_depth 15 exceeds the pro plan's max_depth limit of 10.
 Plan limits come from the Lab; ...`). `rate_limit_rpm` is not enforced by the engine today. An
 answer without `limits` (a pre-v2 Lab) logs one warning and enforces none of them.
-Before billable work the engine also checks the balance: a balance `<= 0`
-is refused with `402 insufficient_credits` (a stale low snapshot is
-refreshed once first, so a top-up counts), and past the 5-minute stale
+Before billable work the engine also checks the project: `can_spend: false`
+is refused with `402 insufficient_credits` (a stale snapshot is refreshed
+once first, so a top-up counts; the message follows the answer's optional
+`reason`: "Over budget" for `budget`, "Insufficient balance" otherwise), an inactive or unknown project with `404`, and past the 5-minute stale
 window with the Lab down the check answers `503` with `Retry-After: 5`.
 
 Calls are counted by `scrapix_lab_requests_total{endpoint,outcome}` (the boot check is `endpoint="instances_me"`).
@@ -271,9 +253,10 @@ Calls are counted by `scrapix_lab_requests_total{endpoint,outcome}` (the boot ch
 ## Service calls (Lab → engine)
 
 The Lab's saved-config cron calls the engine on behalf of the config's
-account with `Authorization: Bearer <LAB_SERVICE_TOKEN>` and
-`X-Scrapix-Account-Id: <account uuid>`. The engine accepts this only in
-hosted mode. `LAB_SERVICE_TOKEN` is inbound only: the engine never presents
+project with `Authorization: Bearer <LAB_SERVICE_TOKEN>` and
+`X-Scrapix-Project-Id: <project uuid>`, which the engine looks up with
+`GET /internal/projects/{project_id}` (an unknown or inactive project is
+`401`). The engine accepts this only in hosted mode. `LAB_SERVICE_TOKEN` is inbound only: the engine never presents
 it to the Lab. It is the only service call today: requests made through the
 MCP server forward the caller's own credentials instead.
 
@@ -285,7 +268,7 @@ The engine exposes the outbox state at `GET /metrics`:
 |--------|-------------|
 | `scrapix_lab_events_pending` | Undelivered events in the outbox. Should hover near zero; a growing value means the Lab is unreachable or rejecting events. |
 | `scrapix_lab_events_delivered_total{outcome}` | Events by delivery outcome: `accepted`, `rejected` (the Lab answered but did not take them), `failed` (unreachable or unreadable response) or `dropped` (never acknowledged for 24 h). |
-| `scrapix_lab_requests_total{endpoint,outcome}` | The engine's calls to the Lab's internal API, by endpoint (`instances_me`, `introspect`, `account`, `meilisearch`, `ai`) and outcome. `instances_me` replaced `ping`: dashboards filtering on `endpoint="ping"` go empty. |
+| `scrapix_lab_requests_total{endpoint,outcome}` | The engine's calls to the Lab's internal API, by endpoint (`instances_me`, `introspect`, `project`, `meilisearch`, `ai`) and outcome. `project` replaced `account` with the Lab's projects, and `instances_me` replaced `ping`: dashboards filtering on `endpoint="account"` or `endpoint="ping"` go empty. |
 
 ## Configuration
 

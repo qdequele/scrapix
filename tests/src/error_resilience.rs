@@ -501,11 +501,11 @@ fn test_job_state_failure() {
 }
 
 #[test]
-fn test_job_state_with_account() {
+fn test_job_state_with_project() {
     use scrapix_core::JobState;
 
-    let job = JobState::with_account("job-1", "index-1", "acct_123");
-    assert_eq!(job.account_id, Some("acct_123".to_string()));
+    let job = JobState::with_project("job-1", "index-1", "acct_123");
+    assert_eq!(job.project_id, Some("acct_123".to_string()));
 }
 
 #[test]

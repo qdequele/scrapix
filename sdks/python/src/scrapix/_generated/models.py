@@ -2443,7 +2443,7 @@ class MeilisearchConfig(BaseModel):
     settings: Optional[MeilisearchSettings] = None
     url: str
     """
-    Meilisearch URL
+    Meilisearch URL. Hosted: leave it out, or name the project's own Meilisearch; any other URL is refused.
     """
 
 
@@ -2894,7 +2894,7 @@ class CrawlConfig(BaseModel):
     """
     meilisearch: Optional[MeilisearchConfig] = None
     """
-    Meilisearch settings (optional — resolved from account's default engine when empty)
+    Meilisearch settings. Hosted: optional, and the crawl indexes into its project's Meilisearch; a `url` naming another instance is refused (400 `validation_error`).
     """
     proxy: Optional[ProxyConfig] = None
     rate_limit: Optional[RateLimitConfig] = None

@@ -12,26 +12,26 @@ pub fn same_url(a: &str, b: &str) -> bool {
 
 /// Resolves which Meilisearch instance a crawl/search/results request
 /// should use, in standalone mode (env-configured) or hosted mode (the
-/// account's engines, from the Lab).
+/// project's one Meilisearch, from the Lab).
 #[async_trait::async_trait]
 pub(crate) trait MeilisearchResolver: Send + Sync {
-    /// The default target for `account` (None when unauthenticated/standalone).
+    /// The default target for `project` (None when unauthenticated/standalone).
     async fn default_target(
         &self,
-        account_id: Option<&str>,
+        project_id: Option<&str>,
     ) -> Result<Option<MeiliTarget>, ApiError>;
     /// A known target whose URL matches `url` (to recover its key); None if unknown.
     async fn target_for_url(
         &self,
-        account_id: Option<&str>,
+        project_id: Option<&str>,
         url: &str,
     ) -> Result<Option<MeiliTarget>, ApiError>;
     /// Message for the 400 returned when a crawl has no target.
     fn missing_message(&self) -> &'static str;
     /// Message for the 400 returned when a crawl names a `meilisearch.url`
     /// that is not a known target. `Some` means only known targets are ever
-    /// contacted (hosted: the account's instances, which the Lab vetted when
-    /// they were added), with or without an `api_key`. `None` lets the crawl
+    /// contacted (hosted: the project's Meilisearch, which the Lab vetted
+    /// when it was added), with or without an `api_key`. `None` lets the crawl
     /// go on to any URL (standalone: the operator's own choice), without a
     /// key when none is given (an unsecured instance).
     fn unknown_url_message(&self) -> Option<&'static str>;
@@ -67,9 +67,10 @@ impl MeilisearchResolver for EnvResolver {
     }
 }
 
-/// Hosted: the account's engines as the Lab reports them
-/// (`GET /internal/accounts/{id}/meilisearch`), and nothing else: a
-/// tenant's crawl never lands in the operator's Meilisearch.
+/// Hosted: the project's one Meilisearch as the Lab reports it
+/// (`GET /internal/projects/{id}/meilisearch`), and nothing else: a
+/// tenant's crawl never lands in the operator's Meilisearch, nor in an
+/// instance of another project.
 pub(crate) struct LabMeilisearchResolver {
     pub(crate) lab: std::sync::Arc<crate::lab_client::LabClient>,
 }
@@ -87,58 +88,58 @@ fn lab_err(e: crate::lab_client::LabError) -> ApiError {
 impl MeilisearchResolver for LabMeilisearchResolver {
     async fn default_target(
         &self,
-        account_id: Option<&str>,
+        project_id: Option<&str>,
     ) -> Result<Option<MeiliTarget>, ApiError> {
-        let Some(account) = account_id else {
+        let Some(project) = project_id else {
             return Ok(None);
         };
-        self.lab.meilisearch(account, None).await.map_err(lab_err)
+        self.lab.meilisearch(project).await.map_err(lab_err)
     }
+    /// The project's Meilisearch when `url` is its URL; any other URL is
+    /// unknown (a project has exactly one Meilisearch).
     async fn target_for_url(
         &self,
-        account_id: Option<&str>,
+        project_id: Option<&str>,
         url: &str,
     ) -> Result<Option<MeiliTarget>, ApiError> {
-        let Some(account) = account_id else {
-            return Ok(None);
-        };
-        self.lab
-            .meilisearch(account, Some(url))
-            .await
-            .map_err(lab_err)
+        Ok(self
+            .default_target(project_id)
+            .await?
+            .filter(|t| same_url(&t.url, url)))
     }
     fn missing_message(&self) -> &'static str {
-        "No Meilisearch engine configured. Add one in Settings."
+        "This project has no Meilisearch: add one to the project in the Lab."
     }
     fn unknown_url_message(&self) -> Option<&'static str> {
         Some(
-            "meilisearch.url is not one of this account's Meilisearch instances: \
-             add the instance to the Lab first, or leave meilisearch.url out to \
-             use the default one",
+            "meilisearch.url is not this project's Meilisearch: a hosted crawl \
+             indexes into its project's Meilisearch, so leave meilisearch.url \
+             out (or name that instance)",
         )
     }
 }
 
 /// A crawl's own `meilisearch` block wins; else the resolver's default;
 /// else a 400. A block with a `url` but no `api_key` gets the key of the
-/// known target at that URL (hosted: the account's instance, from the Lab).
+/// known target at that URL (hosted: the project's Meilisearch, from the
+/// Lab).
 ///
-/// Hosted ([`MeilisearchResolver::only_known_urls`]), the `url` must be one
-/// of the account's instances even when the block carries its own
-/// `api_key`: the engine's workers and API connect to it, so an arbitrary
-/// URL would let a tenant reach the loopback or private services of the
-/// engine's host (SSRF). The Lab vets an instance's URL when it is added.
-/// Standalone, any URL goes (the operator's own).
+/// Hosted ([`MeilisearchResolver::only_known_urls`]), the `url` must be the
+/// project's Meilisearch even when the block carries its own `api_key`: the
+/// engine's workers and API connect to it, so an arbitrary URL would let a
+/// tenant reach the loopback or private services of the engine's host
+/// (SSRF), or another project's instance. The Lab vets an instance's URL
+/// when it is added. Standalone, any URL goes (the operator's own).
 pub(crate) async fn resolve_crawl_meilisearch(
     resolver: &dyn MeilisearchResolver,
-    account_id: Option<&str>,
+    project_id: Option<&str>,
     mut cfg: MeilisearchConfig,
 ) -> Result<MeilisearchConfig, ApiError> {
     if !cfg.url.is_empty() {
         if !cfg.api_key.is_empty() && !resolver.only_known_urls() {
             return Ok(cfg);
         }
-        match resolver.target_for_url(account_id, &cfg.url).await? {
+        match resolver.target_for_url(project_id, &cfg.url).await? {
             Some(target) => {
                 if cfg.api_key.is_empty() {
                     cfg.api_key = target.api_key.unwrap_or_default();
@@ -157,7 +158,7 @@ pub(crate) async fn resolve_crawl_meilisearch(
         return Ok(cfg);
     }
     let target = resolver
-        .default_target(account_id)
+        .default_target(project_id)
         .await?
         .ok_or_else(|| ApiError::new(resolver.missing_message(), "validation_error"))?;
     cfg.url = target.url;
@@ -236,25 +237,22 @@ mod tests {
             LabClient,
         };
         let lab = FakeLab::start().await;
-        let acct = "11111111-1111-1111-1111-111111111111";
-        lab.state.meili.lock().unwrap().insert(
-            format!("{acct}|"),
-            serde_json::json!({"id": "e", "url": "http://m:7700", "api_key": "k"}),
-        );
+        let project = "11111111-1111-1111-1111-111111111111";
+        lab.set_meilisearch(project, Some("http://m:7700"), "k");
         let r = LabMeilisearchResolver {
             lab: std::sync::Arc::new(LabClient::new(&lab.url, INSTANCE_ID, SECRET)),
         };
         assert_eq!(
-            r.default_target(Some(acct)).await.unwrap().unwrap().url,
+            r.default_target(Some(project)).await.unwrap().unwrap().url,
             "http://m:7700"
         );
         assert_eq!(r.default_target(None).await.unwrap(), None);
         assert_eq!(
-            r.target_for_url(Some(acct), "http://ops:7700/")
+            r.target_for_url(Some(project), "http://ops:7700/")
                 .await
                 .unwrap(),
             None,
-            "a URL the Lab does not know is unknown"
+            "a URL that is not the project's is unknown"
         );
         assert_eq!(
             r.target_for_url(None, "http://ops:7700").await.unwrap(),
@@ -270,7 +268,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "validation_error");
-        assert!(err.error.contains("Settings"), "{}", err.error);
+        assert!(err.error.contains("no Meilisearch"), "{}", err.error);
         lab.set_down(true);
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         let third = "33333333-3333-3333-3333-333333333333";
@@ -280,27 +278,19 @@ mod tests {
         assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
     }
 
-    /// A hosted crawl's `meilisearch` block, against an account with a
-    /// default instance (`http://m:7700`) and a second one (`http://b:7700`).
+    /// A hosted crawl's `meilisearch` block, against a project whose
+    /// Meilisearch is `http://m:7700`; another project's is `http://b:7700`.
     #[tokio::test]
-    async fn hosted_crawl_target_by_url() {
+    async fn hosted_crawl_indexes_into_its_projects_meilisearch() {
         use crate::lab_client::{
             testing::{FakeLab, INSTANCE_ID, SECRET},
             LabClient,
         };
         let lab = FakeLab::start().await;
-        let acct = "11111111-1111-1111-1111-111111111111";
-        {
-            let mut m = lab.state.meili.lock().unwrap();
-            m.insert(
-                format!("{acct}|"),
-                serde_json::json!({"id": "d", "url": "http://m:7700", "api_key": "dkey"}),
-            );
-            m.insert(
-                format!("{acct}|http://b:7700"),
-                serde_json::json!({"id": "b", "url": "http://b:7700", "api_key": "bkey"}),
-            );
-        }
+        let project = "11111111-1111-1111-1111-111111111111";
+        let other = "22222222-2222-2222-2222-222222222222";
+        lab.set_meilisearch(project, Some("http://m:7700"), "dkey");
+        lab.set_meilisearch(other, Some("http://b:7700"), "bkey");
         let r = LabMeilisearchResolver {
             lab: std::sync::Arc::new(LabClient::new(&lab.url, INSTANCE_ID, SECRET)),
         };
@@ -311,45 +301,40 @@ mod tests {
         };
         let pair = |c: &scrapix_core::MeilisearchConfig| (c.url.clone(), c.api_key.clone());
 
-        // URL + key of an instance of the account: its own key is kept.
-        let out = resolve_crawl_meilisearch(&r, Some(acct), block("http://b:7700/", "mine"))
+        // No URL: the project's Meilisearch.
+        let out = resolve_crawl_meilisearch(&r, Some(project), Default::default())
             .await
             .unwrap();
-        assert_eq!(pair(&out), ("http://b:7700".into(), "mine".into()));
+        assert_eq!(pair(&out), ("http://m:7700".into(), "dkey".into()));
 
-        // URL + key of anything else: refused (SSRF: the engine would
-        // connect to whatever the tenant typed, loopback included).
+        // The project's own URL: its key unless the block brings one.
+        let out = resolve_crawl_meilisearch(&r, Some(project), block("http://m:7700/", ""))
+            .await
+            .unwrap();
+        assert_eq!(pair(&out), ("http://m:7700".into(), "dkey".into()));
+        let out = resolve_crawl_meilisearch(&r, Some(project), block("http://m:7700", "mine"))
+            .await
+            .unwrap();
+        assert_eq!(pair(&out), ("http://m:7700".into(), "mine".into()));
+
+        // Anything else is refused up front, with or without a key:
+        // another project's instance of the same team included, and
+        // whatever the tenant typed (SSRF: loopback, metadata service).
         for url in [
+            "http://b:7700",
             "http://own:7700",
             "http://127.0.0.1:7700",
             "http://127.0.0.1:8080/health?x=",
             "http://169.254.169.254",
         ] {
-            let err = resolve_crawl_meilisearch(&r, Some(acct), block(url, "mine"))
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, "validation_error", "{url}");
-            assert!(err.error.contains("meilisearch.url"), "{}", err.error);
+            for key in ["mine", ""] {
+                let err = resolve_crawl_meilisearch(&r, Some(project), block(url, key))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, "validation_error", "{url}");
+                assert!(err.error.contains("meilisearch.url"), "{}", err.error);
+            }
         }
-
-        // URL without key: the key of the account's instance at that URL.
-        let out = resolve_crawl_meilisearch(&r, Some(acct), block("http://b:7700/", ""))
-            .await
-            .unwrap();
-        assert_eq!(pair(&out), ("http://b:7700".into(), "bkey".into()));
-
-        // Unknown URL without key: refused, never crawled unauthenticated.
-        let err = resolve_crawl_meilisearch(&r, Some(acct), block("http://own:7700", ""))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, "validation_error");
-        assert!(err.error.contains("meilisearch.url"), "{}", err.error);
-
-        // No URL: the account's default instance, unchanged.
-        let out = resolve_crawl_meilisearch(&r, Some(acct), Default::default())
-            .await
-            .unwrap();
-        assert_eq!(pair(&out), ("http://m:7700".into(), "dkey".into()));
     }
 
     #[tokio::test]

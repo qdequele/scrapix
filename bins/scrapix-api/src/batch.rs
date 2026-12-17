@@ -218,7 +218,7 @@ fn redacted_options(options: &Map<String, Value>) -> Value {
 /// with `GET /job/{id}/results`, cancel with `DELETE /job/{id}`. A URL that
 /// fails is reported as a result with `success: false` and an `error`; it
 /// does not fail the batch. Usage is reported like `/scrape`, per URL
-/// scraped. Refused when the account's balance is gone; once a URL finds it
+/// scraped. Refused when the project's balance is gone; once a URL finds it
 /// gone, the remaining URLs are skipped with `insufficient_credits`.
 #[utoipa::path(
     post,
@@ -228,7 +228,7 @@ fn redacted_options(options: &Map<String, Value>) -> Value {
     responses(
         (status = 200, body = BatchScrapeResponse),
         (status = 400, body = ApiError),
-        (status = 402, description = "The account's credit balance is exhausted", body = ApiError),
+        (status = 402, description = "The project cannot spend: its team's balance is used up, or it is over its monthly budget", body = ApiError),
         (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError)
     ),
     security(("api_key" = []))
@@ -480,7 +480,7 @@ impl ScrapeTasks {
                         index,
                         &url,
                         "insufficient_credits",
-                        "Skipped: the account ran out of credits during the batch".to_string(),
+                        "Skipped: the project could no longer spend during the batch (no balance left or over its monthly budget)".to_string(),
                     ));
                 }
                 // A panic fails this URL, not the job.
@@ -544,7 +544,7 @@ async fn run_batch(
     concurrency: usize,
 ) {
     let started = std::time::Instant::now();
-    let account_id = account_ctx.as_ref().map(|c| c.account_id.clone());
+    let account_id = account_ctx.as_ref().map(|c| c.project_id.clone());
 
     let mut outcomes = ScrapeTasks::new(
         state.clone(),

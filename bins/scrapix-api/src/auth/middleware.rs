@@ -13,9 +13,16 @@ use tracing::debug;
 use super::{AuthState, AuthenticatedAccount};
 use crate::lab_client::{CredentialKind, Identity, LabError};
 
-/// Header naming the account a Rails service call acts as (hosted only,
+/// Header naming the project a Lab service call acts for (hosted only,
 /// together with `Authorization: Bearer <LAB_SERVICE_TOKEN>`).
-pub(crate) const SERVICE_ACCOUNT_HEADER: &str = "X-Scrapix-Account-Id";
+pub(crate) const SERVICE_PROJECT_HEADER: &str = "X-Scrapix-Project-Id";
+
+/// Header naming the project a console session acts in. A session has no
+/// project of its own: the engine hands this header to the Lab as the
+/// introspection's `project_id` hint (next to `X-Account-Id`'s
+/// `account_id`), and the Lab answers it back when it is a live project of
+/// the session's team.
+pub(crate) const PROJECT_HEADER: &str = "X-Project-Id";
 
 /// Longest credential ever sent to the Lab; an empty or longer one is rejected
 /// locally with the credential's usual 401.
@@ -59,6 +66,16 @@ impl AuthError {
         }
     }
 
+    /// The credential is valid but names no project (a session without a
+    /// live `X-Project-Id` of its team): a hosted request has no tenant.
+    pub(crate) fn project_required() -> Self {
+        Self {
+            error: "No project: send X-Project-Id with a project of the selected team".into(),
+            code: "project_required".into(),
+            status: StatusCode::BAD_REQUEST,
+        }
+    }
+
     /// The Lab could not answer: fail closed with a retryable 503.
     pub(crate) fn unavailable() -> Self {
         Self {
@@ -85,6 +102,34 @@ fn resolved(
             Err(AuthError::unavailable())
         }
     }
+}
+
+/// The request's tenant from a Lab identity: its project, else a 400
+/// `project_required`. The API key id and role are the credential's.
+fn tenant(
+    id: Identity,
+    api_key_id: Option<String>,
+    role: Option<String>,
+) -> Result<AuthenticatedAccount, AuthError> {
+    let project_id = id.project_id.ok_or_else(AuthError::project_required)?;
+    Ok(AuthenticatedAccount {
+        project_id,
+        account_id: id.account_id,
+        tier: id.tier,
+        api_key_id,
+        role,
+        limits: id.limits,
+    })
+}
+
+/// A uuid header's value, `None` when absent or not a uuid.
+fn uuid_header(request: &Request, name: &str) -> Option<String> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<uuid::Uuid>().ok())
+        .map(|u| u.to_string())
 }
 
 /// Hosted WebSocket routes only, layered in front of
@@ -127,34 +172,23 @@ pub(crate) async fn validate_api_key_or_session(
         let bearer = bearer.to_string();
 
         // Service call from the Lab (Rails): the shared token plus an explicit
-        // account. A matching token never falls through to OAuth, and a
+        // project. A matching token never falls through to OAuth, and a
         // non-matching one is handled exactly as before.
         if let Some(ref service) = auth_state.service_token {
             if service.matches(&bearer) {
-                let account = request
-                    .headers()
-                    .get(SERVICE_ACCOUNT_HEADER)
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|s| s.parse::<uuid::Uuid>().ok())
-                    .ok_or_else(|| {
-                        AuthError::new(
-                            "Service call without a valid X-Scrapix-Account-Id",
-                            "invalid_service_call",
-                        )
-                    })?;
+                let project = uuid_header(&request, SERVICE_PROJECT_HEADER).ok_or_else(|| {
+                    AuthError::new(
+                        "Service call without a valid X-Scrapix-Project-Id",
+                        "invalid_service_call",
+                    )
+                })?;
                 let id = resolved(
-                    lab.account(&account.to_string()).await,
-                    "Unknown or inactive account",
+                    lab.project(&project).await,
+                    "Unknown or inactive project",
                     "invalid_service_call",
                 )?;
-                debug!(account_id = %id.account_id, tier = %id.tier, "Service call authenticated");
-                let account = AuthenticatedAccount {
-                    account_id: id.account_id,
-                    tier: id.tier,
-                    api_key_id: None,
-                    role: None,
-                    limits: id.limits,
-                };
+                debug!(project_id = %project, account_id = %id.account_id, tier = %id.tier, "Service call authenticated");
+                let account = tenant(id, None, None)?;
                 return admit(request, account, next).await;
             }
         }
@@ -166,20 +200,16 @@ pub(crate) async fn validate_api_key_or_session(
             ));
         }
         let id = resolved(
-            lab.introspect(CredentialKind::Bearer, &bearer, None).await,
+            lab.introspect(CredentialKind::Bearer, &bearer, None, None)
+                .await,
             "Invalid or expired Bearer token",
             "invalid_bearer_token",
         )?;
-        debug!(account_id = %id.account_id, tier = %id.tier, "Bearer token validated");
+        debug!(project_id = ?id.project_id, account_id = %id.account_id, tier = %id.tier, "Bearer token validated");
         // An API key sent as Bearer is introspected as `api_key` and keeps its
         // id, exactly as through `X-API-Key`; OAuth tokens carry none.
-        let account = AuthenticatedAccount {
-            account_id: id.account_id,
-            tier: id.tier,
-            api_key_id: id.api_key_id,
-            role: id.role,
-            limits: id.limits,
-        };
+        let (api_key_id, role) = (id.api_key_id.clone(), id.role.clone());
+        let account = tenant(id, api_key_id, role)?;
         return admit(request, account, next).await;
     }
 
@@ -197,18 +227,14 @@ pub(crate) async fn validate_api_key_or_session(
 
         debug!(prefix = %api_key.get(..12).unwrap_or("???"), "Validating API key");
         let id = resolved(
-            lab.introspect(CredentialKind::ApiKey, api_key, None).await,
+            lab.introspect(CredentialKind::ApiKey, api_key, None, None)
+                .await,
             "Invalid or inactive API key",
             "invalid_api_key",
         )?;
-        debug!(account_id = %id.account_id, tier = %id.tier, "API key validated");
-        let account = AuthenticatedAccount {
-            account_id: id.account_id,
-            tier: id.tier,
-            api_key_id: id.api_key_id,
-            role: None,
-            limits: id.limits,
-        };
+        debug!(project_id = ?id.project_id, account_id = %id.account_id, tier = %id.tier, "API key validated");
+        let api_key_id = id.api_key_id.clone();
+        let account = tenant(id, api_key_id, None)?;
         return admit(request, account, next).await;
     }
 
@@ -224,28 +250,26 @@ pub(crate) async fn validate_api_key_or_session(
         ));
     }
 
-    // Optional X-Account-Id header for account switching
-    let selected = request
-        .headers()
-        .get("X-Account-Id")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<uuid::Uuid>().ok())
-        .map(|u| u.to_string());
+    // A session's hints: X-Account-Id selects the team, X-Project-Id the
+    // project (the tenant), which the Lab answers back when it is a live
+    // project of that team.
+    let selected = uuid_header(&request, "X-Account-Id");
+    let project = uuid_header(&request, PROJECT_HEADER);
 
     let id = resolved(
-        lab.introspect(CredentialKind::Session, &token, selected.as_deref())
-            .await,
+        lab.introspect(
+            CredentialKind::Session,
+            &token,
+            selected.as_deref(),
+            project.as_deref(),
+        )
+        .await,
         "Invalid or expired session",
         "invalid_session",
     )?;
-    debug!(account_id = %id.account_id, tier = %id.tier, "Session validated");
-    let account = AuthenticatedAccount {
-        account_id: id.account_id,
-        tier: id.tier,
-        api_key_id: None,
-        role: id.role,
-        limits: id.limits,
-    };
+    debug!(project_id = ?id.project_id, account_id = %id.account_id, tier = %id.tier, "Session validated");
+    let role = id.role.clone();
+    let account = tenant(id, None, role)?;
     admit(request, account, next).await
 }
 
@@ -262,14 +286,14 @@ fn is_read_only(method: &Method) -> bool {
 /// Last step for every credential: a viewer is refused any method that is
 /// not a read (403 `forbidden`, before the handler runs); anyone else (no
 /// role, `member`, `admin`, `owner`, or a role the engine does not know) is
-/// let through with the account attached to the request.
+/// let through with the tenant attached to the request.
 async fn admit(
     mut request: Request,
     account: AuthenticatedAccount,
     next: Next,
 ) -> Result<Response, AuthError> {
     if account.role.as_deref() == Some(READ_ONLY_ROLE) && !is_read_only(request.method()) {
-        debug!(account_id = %account.account_id, method = %request.method(), "Viewer refused a write");
+        debug!(project_id = %account.project_id, method = %request.method(), "Viewer refused a write");
         return Err(AuthError::viewer_write());
     }
     request.extensions_mut().insert(account);
@@ -298,7 +322,7 @@ mod tests {
                 "/p",
                 get(|a: Option<Extension<AuthenticatedAccount>>| async move {
                     a.map(|Extension(a)| {
-                        format!("{}|{}|{}", a.account_id, a.tier, a.role.unwrap_or_default())
+                        format!("{}|{}|{}", a.project_id, a.tier, a.role.unwrap_or_default())
                     })
                     .unwrap_or_default()
                 }),
@@ -353,7 +377,7 @@ mod tests {
                 get(|Extension(a): Extension<AuthenticatedAccount>| async move {
                     format!(
                         "{}|{}|{}",
-                        a.account_id,
+                        a.project_id,
                         a.tier,
                         a.api_key_id.unwrap_or_default()
                     )
@@ -494,17 +518,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_passes_the_selected_account_and_carries_the_role() {
+    async fn session_passes_the_selected_team_and_project_and_carries_the_role() {
+        const PROJECT: &str = "33333333-3333-3333-3333-333333333333";
         let (lab, s) = state().await;
         let mut v = FakeLab::identity(ACCT, "free", 1);
         v["role"] = json!("viewer");
         lab.set_credential("session", "jwt1", v);
         let r = HttpRequest::get("/p")
             .header("Cookie", "scrapix_session=jwt1")
-            .header("X-Account-Id", ACCT)
+            .header("X-Account-Id", FakeLab::TEAM)
+            .header(PROJECT_HEADER, PROJECT)
             .body(Body::empty())
             .unwrap();
-        assert_eq!(call(app(s), r).await, (200, format!("{ACCT}|free|viewer")));
+        assert_eq!(
+            call(app(s), r).await,
+            (200, format!("{PROJECT}|free|viewer"))
+        );
+        let sent = lab.introspections();
+        assert_eq!(sent[0]["account_id"], json!(FakeLab::TEAM));
+        assert_eq!(sent[0]["project_id"], json!(PROJECT));
+    }
+
+    /// A session that names no project (or one the Lab does not answer
+    /// back) has no tenant: 400 `project_required`, never a pass.
+    #[tokio::test]
+    async fn a_session_without_a_project_is_400_project_required() {
+        let (lab, s) = state().await;
+        lab.set_credential("session", "jwt1", FakeLab::identity(ACCT, "free", 1));
+        for project in [None, Some("not-a-uuid")] {
+            let mut r = HttpRequest::get("/p").header("Cookie", "scrapix_session=jwt1");
+            if let Some(p) = project {
+                r = r.header(PROJECT_HEADER, p);
+            }
+            let (status, body) = call(app(s.clone()), r.body(Body::empty()).unwrap()).await;
+            assert_eq!(status, 400, "{project:?}");
+            assert!(body.contains("project_required"), "{body}");
+        }
+        // Same for any credential the Lab answers without a project.
+        let mut v = FakeLab::identity(ACCT, "pro", 10);
+        v["project_id"] = serde_json::Value::Null;
+        lab.set_credential("api_key", "sk_live_np", v);
+        let r = HttpRequest::get("/p")
+            .header("X-API-Key", "sk_live_np")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call(app(s), r).await.0, 400);
+    }
+
+    /// Two projects of one session are two cache entries (the hint is part
+    /// of the introspection cache key), so neither answer leaks to the other.
+    #[tokio::test]
+    async fn each_project_of_a_session_is_its_own_introspection() {
+        let (lab, s) = state().await;
+        lab.set_credential("session", "jwt1", FakeLab::identity(ACCT, "free", 1));
+        for p in [
+            "33333333-3333-3333-3333-333333333333",
+            "44444444-4444-4444-4444-444444444444",
+        ] {
+            let r = HttpRequest::get("/p")
+                .header("Cookie", "scrapix_session=jwt1")
+                .header(PROJECT_HEADER, p)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(call(app(s.clone()), r).await, (200, format!("{p}|free|")));
+        }
+        assert_eq!(lab.calls(), 2);
     }
 
     #[tokio::test]
@@ -550,21 +628,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_token_uses_the_account_lookup() {
+    async fn service_token_uses_the_project_lookup() {
         let (lab, s) = state().await;
-        lab.set_account(
-            ACCT,
-            json!({"active": true, "account_id": ACCT, "tier": "pro", "credits": {"balance": 5}}),
-        );
+        lab.set_project(ACCT, FakeLab::project(ACCT, "pro", 5));
         let r = HttpRequest::get("/p")
             .header("Authorization", format!("Bearer {SERVICE}"))
-            .header(SERVICE_ACCOUNT_HEADER, ACCT)
+            .header(SERVICE_PROJECT_HEADER, ACCT)
             .body(Body::empty())
             .unwrap();
         assert_eq!(call(app(s.clone()), r).await, (200, format!("{ACCT}|pro|")));
         let r = HttpRequest::get("/p")
             .header("Authorization", format!("Bearer {SERVICE}"))
-            .header(SERVICE_ACCOUNT_HEADER, uuid::Uuid::new_v4().to_string())
+            .header(SERVICE_PROJECT_HEADER, uuid::Uuid::new_v4().to_string())
             .body(Body::empty())
             .unwrap();
         let (status, body) = call(app(s), r).await;
@@ -573,12 +648,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_token_without_or_with_bad_account_header_is_401() {
+    async fn service_token_without_or_with_bad_project_header_is_401() {
         let (_lab, s) = state().await;
         for header in [None, Some("not-a-uuid")] {
             let mut r = HttpRequest::get("/p").header("Authorization", format!("Bearer {SERVICE}"));
             if let Some(h) = header {
-                r = r.header(SERVICE_ACCOUNT_HEADER, h);
+                r = r.header(SERVICE_PROJECT_HEADER, h);
             }
             let (status, body) = call(app(s.clone()), r.body(Body::empty()).unwrap()).await;
             assert_eq!(status, 401);

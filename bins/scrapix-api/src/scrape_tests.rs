@@ -15,7 +15,7 @@ use crate::results::test_support::{
 
 fn ctx() -> Option<AccountContext> {
     Some(AccountContext {
-        account_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
+        project_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
         api_key_id: None,
         tier: "free".into(),
         user_role: None,
@@ -100,14 +100,16 @@ fn charged(outbox: &lab_events::MemoryOutbox) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Pre-v2 `credits` of every `usage.recorded` event (transition release).
-fn credits(outbox: &lab_events::MemoryOutbox) -> Vec<i64> {
-    outbox
-        .events()
+/// The number of `usage.recorded` events; none carries a price (the Lab
+/// prices the units).
+fn usage_count(outbox: &lab_events::MemoryOutbox) -> usize {
+    let events = outbox.events();
+    let usage: Vec<_> = events
         .iter()
         .filter(|e| e.kind == "usage.recorded")
-        .map(|e| e.data["credits"].as_i64().expect("usage carries credits"))
-        .collect()
+        .collect();
+    assert!(usage.iter().all(|e| e.data.get("credits").is_none()));
+    usage.len()
 }
 
 fn status_of(e: ApiError) -> StatusCode {
@@ -150,8 +152,7 @@ async fn ai_options_asking_for_nothing_are_not_ai() {
                                "feature_pages": 1})
         ]
     );
-    // f2ab8d2: scrape_credits([markdown], false, false) = 1.
-    assert_eq!(credits(&outbox), vec![1]);
+    assert_eq!(usage_count(&outbox), 1);
 }
 
 #[tokio::test]
@@ -175,8 +176,7 @@ async fn a_failed_ai_call_is_not_billed() {
                                "feature_pages": 1})
         ]
     );
-    // f2ab8d2: scrape_credits([markdown], false, false) = 1.
-    assert_eq!(credits(&outbox), vec![1]);
+    assert_eq!(usage_count(&outbox), 1);
 }
 
 #[tokio::test]
@@ -201,14 +201,12 @@ async fn a_successful_ai_summary_is_billed() {
                                "feature_pages": 1})
         ]
     );
-    // AI adds no credits: scrape_credits([markdown], true, false) = 1.
-    assert_eq!(credits(&outbox), vec![1]);
+    assert_eq!(usage_count(&outbox), 1);
 }
 
-/// Transition release: the pre-v2 scrape formula counted feature formats
-/// (base formats are free); that count is the page's `feature_pages`.
+/// Feature formats (base formats are free) are the page's `feature_pages`.
 #[tokio::test]
-async fn feature_formats_are_reported_as_feature_pages_with_pre_v2_credits() {
+async fn feature_formats_are_reported_as_feature_pages() {
     let (_site, url) = site().await;
     let bus = ChannelBus::new();
     let (state, outbox) = test_state_with_lab(&bus);
@@ -217,8 +215,7 @@ async fn feature_formats_are_reported_as_feature_pages_with_pre_v2_credits() {
     }));
     perform_scrape(&state, &ctx(), &req).await.unwrap();
     assert_eq!(charged(&outbox)[0]["feature_pages"], 3);
-    // f2ab8d2: scrape_credits(3 feature formats, false, false) = 3.
-    assert_eq!(credits(&outbox), vec![3]);
+    assert_eq!(usage_count(&outbox), 1);
     lab_events::assert_contract_valid(&outbox.events());
 }
 
@@ -254,13 +251,7 @@ async fn scrape_ai_uses_the_team_key_and_requested_model() {
 }
 
 #[tokio::test]
-async fn scrape_ai_credits_are_pages_only() {
-    let formats = [ScrapeFormat::Markdown, ScrapeFormat::Links];
-    assert_eq!(
-        legacy_credits::scrape_credits(&formats, true, true),
-        legacy_credits::scrape_credits(&formats, false, false)
-    );
-
+async fn scrape_ai_is_counted_in_the_units() {
     let (_site, url) = site().await;
     let lumen = lumen_answering(r#"{"prices": [42]}"#).await;
     let (_lab, state, outbox) = hosted_ai_state(Some(lumen_target(&lumen, "fg-1"))).await;
@@ -279,7 +270,7 @@ async fn scrape_ai_credits_are_pages_only() {
                                "feature_pages": 1})
         ]
     );
-    assert_eq!(credits(&outbox), vec![1]);
+    assert_eq!(usage_count(&outbox), 1);
     lab_events::assert_contract_valid(&outbox.events());
 }
 
@@ -344,7 +335,7 @@ async fn scrape_ai_gateway_error_is_a_warning() {
         assert!(warning.contains(&expected), "{code}: {warning}");
         // Not retried; the page is still charged.
         assert_eq!(lumen.received_requests().await.unwrap().len(), 1, "{code}");
-        assert_eq!(credits(&outbox), vec![1], "{code}");
+        assert_eq!(usage_count(&outbox), 1, "{code}");
         assert_eq!(charged(&outbox)[0]["ai_summary"], 0, "{code}");
     }
 }
@@ -451,7 +442,7 @@ async fn map_with_render_js_follows_the_plans_js_rendering_limit() {
     };
     const ACCT: &str = "7f1c2a8e-0000-4000-8000-000000000001";
     let lab = FakeLab::start().await;
-    lab.set_account(ACCT, FakeLab::identity(ACCT, "free", 10));
+    lab.set_project(ACCT, FakeLab::project(ACCT, "free", 10));
     let bus = ChannelBus::new();
     let (mut state, _outbox) = test_state_with_lab(&bus);
     Arc::get_mut(&mut state).unwrap().lab_api =
@@ -460,7 +451,8 @@ async fn map_with_render_js_follows_the_plans_js_rendering_limit() {
         let state = state.clone();
         async move {
             let account = AuthenticatedAccount {
-                account_id: ACCT.into(),
+                project_id: ACCT.into(),
+                account_id: "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0".into(),
                 tier: "free".into(),
                 api_key_id: None,
                 role: None,

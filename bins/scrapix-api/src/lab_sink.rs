@@ -80,7 +80,7 @@ impl LabSink {
             for e in &expired {
                 error!(
                     event_id = %e.id,
-                    account_id = %e.account_id,
+                    project_id = %e.project_id,
                     event_type = %e.kind,
                     operation = e.data.get("operation").and_then(|v| v.as_str()),
                     occurred_at = %e.occurred_at,
@@ -230,7 +230,6 @@ mod tests {
             "7f1c2a8e-0000-4000-8000-000000000001",
             None,
             "map",
-            2,
             json!({}),
             "m".into(),
             None,

@@ -225,7 +225,7 @@ pub fn lab_events_delivered_total() -> &'static CounterVec {
 }
 
 /// `scrapix_lab_requests_total{endpoint,outcome}` — the engine's calls to the
-/// Lab's internal API. endpoint: instances_me | introspect | account | meilisearch;
+/// Lab's internal API. endpoint: instances_me | introspect | project | meilisearch | ai;
 /// outcome: ok | inactive | unavailable | rejected | stale.
 pub fn lab_requests_total() -> &'static CounterVec {
     static METRIC: OnceLock<CounterVec> = OnceLock::new();

@@ -50,8 +50,8 @@ use crate::engine_jobs;
 use crate::job_kind::JobKind;
 use crate::results::{self, find_owned_job, status_str};
 use crate::{
-    billing, extract_account_context, legacy_credits, map_fetch_page, AccountContext, ApiError,
-    AppState, ScrapeFormat,
+    billing, extract_account_context, map_fetch_page, AccountContext, ApiError, AppState,
+    ScrapeFormat,
 };
 
 /// Maximum number of URLs (explicit + resolved from globs) per extraction.
@@ -419,9 +419,9 @@ fn token_count(model: &str) -> impl Fn(&str) -> usize + '_ {
     responses(
         (status = 200, body = CreateExtractResponse),
         (status = 400, body = ApiError),
-        (status = 402, description = "Not enough credits", body = ApiError),
+        (status = 402, description = "The project cannot spend: its team's balance is used up, or it is over its monthly budget", body = ApiError),
         (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError),
-        (status = 503, description = "No AI provider is configured on the server (hosted: no AI for this account)", body = ApiError)
+        (status = 503, description = "No AI provider is configured on the server (hosted: no AI for this project)", body = ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -675,22 +675,16 @@ impl ExtractRunner {
         engine_jobs::fail_job(&self.state, &self.job_id, error);
     }
 
-    fn account_id(&self) -> Option<String> {
+    fn project_id(&self) -> Option<String> {
         self.account_ctx
             .as_ref()
             .as_ref()
-            .map(|c| c.account_id.clone())
+            .map(|c| c.project_id.clone())
     }
 
-    /// Report `units` of `operation` (after the work, like /scrape), with
-    /// their pre-v2 `credits` (transition release).
-    async fn charge(
-        &self,
-        credits: i64,
-        units: serde_json::Value,
-        operation: &str,
-        description: &str,
-    ) {
+    /// Report `units` of `operation` (after the work, like /scrape) for the
+    /// project.
+    async fn charge(&self, units: serde_json::Value, operation: &str, description: &str) {
         let Some(ctx) = self.account_ctx.as_ref().as_ref() else {
             return;
         };
@@ -698,7 +692,6 @@ impl ExtractRunner {
             .record_usage(
                 ctx,
                 operation,
-                credits,
                 units,
                 description.to_string(),
                 Some(&self.job_id),
@@ -711,7 +704,7 @@ impl ExtractRunner {
         let (Some(lab), Some(ctx)) = (&self.state.lab_api, self.account_ctx.as_ref()) else {
             return Ok(());
         };
-        billing::check_credits(lab, &ctx.account_id)
+        billing::check_credits(lab, &ctx.project_id)
             .await
             .map(|_| ())
             .map_err(|e| e.error)
@@ -744,13 +737,8 @@ impl ExtractRunner {
             let room = MAX_EXTRACT_URLS - summary.sources.len();
             match resolve_glob(&self.state, input, room + 1).await {
                 Ok(urls) => {
-                    self.charge(
-                        legacy_credits::MAP_CREDITS,
-                        serde_json::json!({"requests": 1}),
-                        "map",
-                        input,
-                    )
-                    .await;
+                    self.charge(serde_json::json!({"requests": 1}), "map", input)
+                        .await;
                     if urls.is_empty() {
                         summary
                             .warnings
@@ -876,7 +864,7 @@ impl ExtractRunner {
             engine_jobs::page_event(
                 &self.state,
                 &self.job_id,
-                self.account_id(),
+                self.project_id(),
                 &url,
                 outcome.item.status_code,
                 outcome.duration_ms,
@@ -936,7 +924,7 @@ impl ExtractRunner {
         self.can_afford_ai().await.map_err(AiCallError::fatal)?;
         let attribution = AiUsageContext {
             job_id: self.job_id.clone(),
-            account_id: self.account_id(),
+            account_id: self.project_id(),
             feature: "extract".to_string(),
             url: String::new(),
         };
@@ -1659,30 +1647,29 @@ mod tests {
             .unwrap();
         let job = wait_terminal(&state, &created.job_id).await;
         assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error_message);
-        let usage: Vec<(String, i64, Value)> = outbox
+        let usage: Vec<(String, Value)> = outbox
             .events()
             .into_iter()
             .filter(|e| e.kind == "usage.recorded")
             .map(|e| {
+                assert!(e.data.get("credits").is_none(), "the Lab prices units");
                 (
                     e.data["operation"].as_str().unwrap().to_string(),
-                    e.data["credits"].as_i64().expect("usage carries credits"),
                     e.data["units"].clone(),
                 )
             })
             .collect();
-        let of = |op: &str| -> Vec<(i64, Value)> {
+        let of = |op: &str| -> Vec<Value> {
             usage
                 .iter()
-                .filter(|(o, _, _)| o == op)
-                .map(|(_, c, u)| (*c, u.clone()))
+                .filter(|(o, _)| o == op)
+                .map(|(_, u)| u.clone())
                 .collect()
         };
-        assert_eq!(of("map"), vec![(2, serde_json::json!({"requests": 1}))]);
+        assert_eq!(of("map"), vec![serde_json::json!({"requests": 1})]);
         let scrapes = of("scrape");
         assert_eq!(scrapes.len(), 2, "two pages fetched: {usage:?}");
-        for (credits, units) in scrapes {
-            assert_eq!(credits, 1);
+        for units in scrapes {
             assert_eq!(units["feature_pages"], 1);
         }
         assert_eq!(lumen.received_requests().await.unwrap().len(), 1);
@@ -1720,7 +1707,7 @@ mod tests {
         let runner = ExtractRunner {
             state,
             account_ctx: Arc::new(Some(AccountContext {
-                account_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
+                project_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
                 api_key_id: Some("k".into()),
                 tier: "free".into(),
                 user_role: None,
@@ -1739,7 +1726,6 @@ mod tests {
         };
         runner
             .charge(
-                legacy_credits::MAP_CREDITS,
                 serde_json::json!({"requests": 1}),
                 "map",
                 "https://example.com/blog/*",
@@ -1752,7 +1738,6 @@ mod tests {
             events[0].data,
             serde_json::json!({
                 "operation": "map",
-                "credits": 2,
                 "units": {"requests": 1},
                 "provider_cost_micro_usd": 0,
                 "description": "https://example.com/blog/*",

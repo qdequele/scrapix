@@ -9,10 +9,15 @@ pub struct Limits {
     pub js_rendering: bool,
 }
 
-/// The account a request acts as, whatever the credential (API key, OAuth
-/// Bearer, session or service call).
+/// Who a hosted request acts as, whatever the credential (API key, OAuth
+/// Bearer, session or service call). The engine's tenant is the Lab
+/// project: jobs, usage, quotas and the Meilisearch and AI targets are the
+/// project's.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedAccount {
+    /// The Lab project the request acts in: the tenant.
+    pub project_id: String,
+    /// The project's team (Lab account), for information only.
     pub account_id: String,
     pub tier: String,
     pub api_key_id: Option<String>,

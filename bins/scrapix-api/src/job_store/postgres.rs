@@ -63,13 +63,13 @@ fn row_to_job_state(row: &sqlx::postgres::PgRow) -> JobState {
     use sqlx::Row;
     let status_str: String = row.get("status");
     let start_urls: serde_json::Value = row.get("start_urls");
-    let account_id: Option<uuid::Uuid> = row.get("account_id");
+    let project_id: Option<uuid::Uuid> = row.get("project_id");
 
     JobState {
         job_id: row.get("job_id"),
         status: str_to_status(&status_str),
         index_uid: row.get("index_uid"),
-        account_id: account_id.map(|u| u.to_string()),
+        project_id: project_id.map(|u| u.to_string()),
         api_key_id: row.try_get::<Option<uuid::Uuid>, _>("api_key_id").ok().flatten().map(|u| u.to_string()),
         pages_crawled: row.get::<i64, _>("pages_crawled") as u64,
         pages_indexed: row.get::<i64, _>("pages_indexed") as u64,
@@ -128,14 +128,14 @@ impl JobStore for PgJobStore {
     /// Insert a new job row (ON CONFLICT DO NOTHING), returning the error, if
     /// any, after logging it.
     async fn insert_job(&self, job: &JobState) -> Result<(), StoreError> {
-        let account_id: Option<uuid::Uuid> = job.account_id.as_deref().and_then(|s| s.parse().ok());
+        let project_id: Option<uuid::Uuid> = job.project_id.as_deref().and_then(|s| s.parse().ok());
         let api_key_id: Option<uuid::Uuid> = job.api_key_id.as_deref().and_then(|s| s.parse().ok());
 
         let start_urls = serde_json::to_value(&job.start_urls).unwrap_or_default();
 
         let result = sqlx::query(
             "INSERT INTO jobs (
-            job_id, status, index_uid, account_id, api_key_id,
+            job_id, status, index_uid, project_id, api_key_id,
             pages_crawled, pages_indexed, documents_sent, errors, bytes_downloaded,
             started_at, completed_at, crawl_rate, eta_seconds,
             error_message, start_urls, max_pages, config,
@@ -151,7 +151,7 @@ impl JobStore for PgJobStore {
         .bind(&job.job_id)
         .bind(status_to_str(&job.status))
         .bind(&job.index_uid)
-        .bind(account_id)
+        .bind(project_id)
         .bind(api_key_id)
         .bind(job.pages_crawled as i64)
         .bind(job.pages_indexed as i64)
@@ -395,20 +395,20 @@ impl JobStore for PgJobStore {
     }
 
     /// Look up a single job by ID (fallback when not in the in-memory map),
-    /// scoped to an account when `account_id` is given.
-    async fn get_job(&self, job_id: &str, account_id: Option<&str>) -> Option<JobState> {
-        let row = match account_id {
+    /// scoped to a project when `project_id` is given.
+    async fn get_job(&self, job_id: &str, project_id: Option<&str>) -> Option<JobState> {
+        let row = match project_id {
             None => {
                 sqlx::query("SELECT * FROM jobs WHERE job_id = $1")
                     .bind(job_id)
                     .fetch_optional(&self.pool)
                     .await
             }
-            Some(account_id) => {
-                let account_uuid: uuid::Uuid = account_id.parse().ok()?;
-                sqlx::query("SELECT * FROM jobs WHERE job_id = $1 AND account_id = $2")
+            Some(project_id) => {
+                let project_uuid: uuid::Uuid = project_id.parse().ok()?;
+                sqlx::query("SELECT * FROM jobs WHERE job_id = $1 AND project_id = $2")
                     .bind(job_id)
-                    .bind(account_uuid)
+                    .bind(project_uuid)
                     .fetch_optional(&self.pool)
                     .await
             }
@@ -417,15 +417,15 @@ impl JobStore for PgJobStore {
     }
 
     /// Paginated list of jobs, newest first: all jobs, or those of one
-    /// account, optionally of one status.
+    /// project, optionally of one status.
     async fn list_jobs(
         &self,
-        account_id: Option<&str>,
+        project_id: Option<&str>,
         status: Option<&str>,
         limit: i64,
         offset: i64,
     ) -> Vec<JobState> {
-        let account_uuid: Option<uuid::Uuid> = match account_id {
+        let project_uuid: Option<uuid::Uuid> = match project_id {
             None => None,
             Some(a) => match a.parse() {
                 Ok(u) => Some(u),
@@ -433,11 +433,11 @@ impl JobStore for PgJobStore {
             },
         };
         let rows = sqlx::query(
-            "SELECT * FROM jobs WHERE ($1::uuid IS NULL OR account_id = $1)
+            "SELECT * FROM jobs WHERE ($1::uuid IS NULL OR project_id = $1)
              AND ($2::text IS NULL OR status = $2)
              ORDER BY created_at DESC LIMIT $3 OFFSET $4",
         )
-        .bind(account_uuid)
+        .bind(project_uuid)
         .bind(status)
         .bind(limit)
         .bind(offset)
@@ -454,8 +454,8 @@ impl JobStore for PgJobStore {
 
     /// Delete a finished job; its `job_results` rows go with it (ON DELETE
     /// CASCADE).
-    async fn delete_job(&self, job_id: &str, account_id: Option<&str>) -> Result<bool, StoreError> {
-        let account_uuid: Option<uuid::Uuid> = match account_id {
+    async fn delete_job(&self, job_id: &str, project_id: Option<&str>) -> Result<bool, StoreError> {
+        let project_uuid: Option<uuid::Uuid> = match project_id {
             None => None,
             Some(a) => match a.parse() {
                 Ok(u) => Some(u),
@@ -463,23 +463,23 @@ impl JobStore for PgJobStore {
             },
         };
         sqlx::query(
-            "DELETE FROM jobs WHERE job_id = $1 AND ($2::uuid IS NULL OR account_id = $2)
+            "DELETE FROM jobs WHERE job_id = $1 AND ($2::uuid IS NULL OR project_id = $2)
              AND status IN ('completed', 'failed', 'cancelled')",
         )
         .bind(job_id)
-        .bind(account_uuid)
+        .bind(project_uuid)
         .execute(&self.pool)
         .await
         .map(|r| r.rows_affected() > 0)
         .map_err(store_err)
     }
 
-    /// Pending/running jobs of an account (per-tier concurrent job limit).
-    async fn active_job_ids(&self, account_id: &str) -> Result<Vec<String>, StoreError> {
+    /// Pending/running jobs of a project (per-tier concurrent job limit).
+    async fn active_job_ids(&self, project_id: &str) -> Result<Vec<String>, StoreError> {
         sqlx::query_scalar(
-            "SELECT job_id FROM jobs WHERE account_id = $1 AND status IN ('pending', 'running')",
+            "SELECT job_id FROM jobs WHERE project_id = $1 AND status IN ('pending', 'running')",
         )
-        .bind(uuid::Uuid::parse_str(account_id).ok())
+        .bind(uuid::Uuid::parse_str(project_id).ok())
         .fetch_all(&self.pool)
         .await
         .map_err(store_err)

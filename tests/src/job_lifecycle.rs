@@ -24,9 +24,9 @@ fn test_job_state_initial_status_is_pending() {
 }
 
 #[test]
-fn test_job_state_with_account() {
-    let state = JobState::with_account("job-2", "idx", "acct_billing");
-    assert_eq!(state.account_id, Some("acct_billing".to_string()));
+fn test_job_state_with_project() {
+    let state = JobState::with_project("job-2", "idx", "acct_billing");
+    assert_eq!(state.project_id, Some("acct_billing".to_string()));
     assert!(matches!(state.status, JobStatus::Pending));
 }
 
@@ -178,7 +178,7 @@ fn test_job_state_serialization_round_trip() {
     let mut state = JobState::new("job-abc", "idx-1");
     state.start();
     state.pages_crawled = 42;
-    state.account_id = Some("acct_test".to_string());
+    state.project_id = Some("acct_test".to_string());
     state.swap_temp_index = Some("idx-1_tmp_job-abc1".to_string());
 
     let json = serde_json::to_string(&state).unwrap();
@@ -187,7 +187,7 @@ fn test_job_state_serialization_round_trip() {
     assert_eq!(d.job_id, "job-abc");
     assert_eq!(d.index_uid, "idx-1");
     assert_eq!(d.pages_crawled, 42);
-    assert_eq!(d.account_id, Some("acct_test".to_string()));
+    assert_eq!(d.project_id, Some("acct_test".to_string()));
     assert_eq!(d.swap_temp_index, Some("idx-1_tmp_job-abc1".to_string()));
     assert!(matches!(d.status, JobStatus::Running));
 }
@@ -212,4 +212,15 @@ fn test_job_status_all_variants_serialize() {
             "Round-trip failed for {json}"
         );
     }
+}
+
+/// A job state persisted before the tenant became the project still reads.
+#[test]
+fn test_job_state_reads_the_old_account_id_field() {
+    let mut v = serde_json::to_value(JobState::new("job-old", "idx")).unwrap();
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("project_id");
+    obj.insert("account_id".into(), serde_json::json!("acct_old"));
+    let d: JobState = serde_json::from_value(v).unwrap();
+    assert_eq!(d.project_id, Some("acct_old".to_string()));
 }

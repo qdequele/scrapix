@@ -61,8 +61,8 @@ pub(crate) fn scope(
     let requested = requested.filter(|r| !r.trim().is_empty());
     match ctx {
         Some(ctx) => match requested {
-            Some(r) if r != ctx.account_id => Err(ApiError::new("Account not found", "not_found")),
-            _ => Ok(Some(ctx.account_id.clone())),
+            Some(r) if r != ctx.project_id => Err(ApiError::new("Account not found", "not_found")),
+            _ => Ok(Some(ctx.project_id.clone())),
         },
         None => Ok(requested.map(str::to_string)),
     }
@@ -308,7 +308,7 @@ async fn prepare<'a>(
     tag = "analytics",
     responses(
         (status = 200, body = Vec<PipeInfo>),
-        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another account (code `not_found`)", body = crate::ApiError)
+        (status = 404, description = "ClickHouse is not configured (code `analytics_unavailable`), or `account_id` names another tenant (code `not_found`)", body = crate::ApiError)
     ),
     security(("api_key" = []))
 )]
@@ -426,7 +426,7 @@ mod tests {
 
     fn ctx(account: &str) -> Option<crate::AccountContext> {
         Some(crate::AccountContext {
-            account_id: account.into(),
+            project_id: account.into(),
             api_key_id: None,
             tier: "free".into(),
             user_role: None,
@@ -578,7 +578,8 @@ mod tests {
 
     fn tenant(account: &str) -> Option<Extension<AuthenticatedAccount>> {
         Some(Extension(AuthenticatedAccount {
-            account_id: account.into(),
+            project_id: account.into(),
+            account_id: "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0".into(),
             tier: "free".into(),
             api_key_id: None,
             role: None,

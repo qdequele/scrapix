@@ -362,9 +362,10 @@ pub struct JobState {
     /// Index UID being populated
     pub index_uid: String,
 
-    /// Account ID for billing attribution
-    #[serde(default)]
-    pub account_id: Option<String>,
+    /// The tenant that owns the job (hosted: the Lab project; `None` for a
+    /// standalone job).
+    #[serde(default, alias = "account_id")]
+    pub project_id: Option<String>,
 
     /// API key ID used to create this job (for per-key usage tracking)
     #[serde(default)]
@@ -460,7 +461,7 @@ impl JobState {
             job_id: job_id.into(),
             status: JobStatus::Pending,
             index_uid: index_uid.into(),
-            account_id: None,
+            project_id: None,
             api_key_id: None,
             pages_crawled: 0,
             pages_indexed: 0,
@@ -485,13 +486,13 @@ impl JobState {
     }
 
     /// Create a new job with account attribution
-    pub fn with_account(
+    pub fn with_project(
         job_id: impl Into<String>,
         index_uid: impl Into<String>,
-        account_id: impl Into<String>,
+        project_id: impl Into<String>,
     ) -> Self {
         Self {
-            account_id: Some(account_id.into()),
+            project_id: Some(project_id.into()),
             ..Self::new(job_id, index_uid)
         }
     }

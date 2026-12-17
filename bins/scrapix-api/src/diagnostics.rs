@@ -31,8 +31,8 @@ const MAX_RECENT_ERRORS: usize = 1000;
 /// System stats response
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub(crate) struct SystemStatsResponse {
-    /// The engine's own Meilisearch (standalone); omitted for an account,
-    /// whose Meilisearch is resolved per account.
+    /// The engine's own Meilisearch (standalone); omitted for a hosted
+    /// caller, whose Meilisearch is its project's.
     meilisearch: Option<MeilisearchStats>,
     jobs: JobSummary,
     diagnostics: DiagnosticsStats,
@@ -225,14 +225,14 @@ fn visible(scope: Option<&str>, owner: Option<&str>) -> bool {
 /// System stats
 ///
 /// Jobs, recent errors and domain counters since API startup, for the
-/// caller's account (every account with the standalone admin key).
+/// caller's tenant (every tenant with the standalone admin key).
 #[utoipa::path(get, path = "/stats", tag = "health", responses((status = 200, body = SystemStatsResponse), (status = 401, body = crate::ApiError)), security(("api_key" = [])))]
 pub(crate) async fn handle_stats(
     State(state): State<Arc<AppState>>,
     account_ext: Option<Extension<AuthenticatedAccount>>,
 ) -> Json<SystemStatsResponse> {
     let ctx = extract_account_context(&account_ext).await;
-    let scope = ctx.as_ref().map(|c| c.account_id.as_str());
+    let scope = ctx.as_ref().map(|c| c.project_id.as_str());
 
     let mut jobs = JobSummary {
         total: 0,
@@ -242,7 +242,7 @@ pub(crate) async fn handle_stats(
         pending: 0,
     };
     for job in state.crawl.jobs.read().values() {
-        if !visible(scope, job.account_id.as_deref()) {
+        if !visible(scope, job.project_id.as_deref()) {
             continue;
         }
         jobs.total += 1;
@@ -289,7 +289,7 @@ pub(crate) async fn handle_stats(
 
 /// Recent errors
 ///
-/// The last failed pages of the caller's jobs (every account's with the
+/// The last failed pages of the caller's jobs (every tenant's with the
 /// standalone admin key), most recent first.
 #[utoipa::path(get, path = "/errors", tag = "health", params(ErrorsQuery), responses((status = 200, body = ErrorsResponse), (status = 401, body = crate::ApiError)), security(("api_key" = [])))]
 pub(crate) async fn handle_errors(
@@ -298,7 +298,7 @@ pub(crate) async fn handle_errors(
     Query(params): Query<ErrorsQuery>,
 ) -> Json<ErrorsResponse> {
     let ctx = extract_account_context(&account_ext).await;
-    let scope = ctx.as_ref().map(|c| c.account_id.as_str());
+    let scope = ctx.as_ref().map(|c| c.project_id.as_str());
 
     let filtered: Vec<ErrorRecord> = state
         .diagnostics
@@ -334,7 +334,7 @@ pub(crate) async fn handle_errors(
 
 /// Domain stats
 ///
-/// Per-domain request counters of the caller's jobs (every account's with
+/// Per-domain request counters of the caller's jobs (every tenant's with
 /// the standalone admin key), busiest first.
 #[utoipa::path(get, path = "/domains", tag = "health", params(DomainsQuery), responses((status = 200, body = DomainsResponse), (status = 401, body = crate::ApiError)), security(("api_key" = [])))]
 pub(crate) async fn handle_domains(
@@ -343,7 +343,7 @@ pub(crate) async fn handle_domains(
     Query(params): Query<DomainsQuery>,
 ) -> Json<DomainsResponse> {
     let ctx = extract_account_context(&account_ext).await;
-    let scope = ctx.as_ref().map(|c| c.account_id.as_str());
+    let scope = ctx.as_ref().map(|c| c.project_id.as_str());
 
     let mut sorted: Vec<(String, DomainCounter)> = state
         .diagnostics
@@ -385,7 +385,8 @@ mod tests {
 
     fn tenant(account_id: &str) -> Option<Extension<AuthenticatedAccount>> {
         Some(Extension(AuthenticatedAccount {
-            account_id: account_id.to_string(),
+            project_id: account_id.to_string(),
+            account_id: "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0".into(),
             tier: "free".to_string(),
             api_key_id: None,
             role: None,
@@ -399,7 +400,7 @@ mod tests {
         let bus = ChannelBus::new();
         let state = crate::results::test_support::test_state(&bus);
         for (job_id, account, domain) in [("job-a", A, "a.test"), ("job-b", B, "b.test")] {
-            let mut job = JobState::with_account(job_id, "idx", account);
+            let mut job = JobState::with_project(job_id, "idx", account);
             job.start();
             state.insert_job(job);
             state.process_event(

@@ -66,9 +66,30 @@ of the two).
 
 ## Hosted
 
-The hosted Meilisearch Lab platform uses per-account API keys and sessions
-instead of a single admin key, plus OAuth 2.1 for MCP and third-party
-clients — see **API keys** and **OAuth** in the Platform docs.
+The hosted Meilisearch Lab platform uses API keys and sessions instead of a
+single admin key, plus OAuth 2.1 for MCP and third-party clients — see
+**API keys** and **OAuth** in the Platform docs.
+
+### Projects
+
+A hosted request acts in one Lab **project**: its jobs, results, usage,
+diagnostics, analytics and Meilisearch are the project's. An API key or an
+OAuth token acts in its own project. A console session names the project
+with the `X-Project-Id` header (a project id, and optionally the team with
+`X-Account-Id`); a session without one is refused:
+
+```json
+HTTP/1.1 400 Bad Request
+
+{
+  "error": "No project: send X-Project-Id with a project of the selected team",
+  "code": "project_required"
+}
+```
+
+A hosted crawl indexes into its project's Meilisearch: leave
+`meilisearch.url` out (or name that instance); any other URL is
+`400 validation_error`.
 
 ### Team roles
 

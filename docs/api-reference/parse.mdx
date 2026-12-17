@@ -97,7 +97,7 @@ With `parsers.ocr` set, the response also carries an `ocr` object
 |--------|--------|------|
 | 400 | `validation_error` | Missing `file`, empty file, invalid `options` JSON |
 | 400 | `ocr_required` | An image was uploaded without `parsers.ocr` |
-| 402 | `insufficient_credits` | The account's credit balance is exhausted |
+| 402 | `insufficient_credits` | The project cannot spend: its team's balance is used up, or it is over its monthly budget |
 | 413 | `file_too_large` | File larger than `DOCUMENT_MAX_SIZE_MB` |
 | 415 | `unsupported_document` | Unrecognized format |
 | 422 | `parse_error` | The file is corrupt, encrypted or otherwise unreadable |

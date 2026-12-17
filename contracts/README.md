@@ -27,22 +27,18 @@ vendored `openapi.json`, the Lab's drift check fails until it re-vendors it.
 ## Vendored from the Lab
 
 - `vendor/lab/lab-internal.openapi.json` — the Lab's internal API
-  (`/internal/*`: credential introspection, accounts, Meilisearch targets)
-  that the engine calls with its `LAB_INSTANCE_ID` / `LAB_INSTANCE_SECRET`.
-  Owned by `meilisearch/lab` (`contracts/lab-internal.openapi.json`); never
-  edit the vendored copy by hand. The engine also calls
-  `GET /internal/accounts/{id}/ai` (the team's Lumen target for hosted AI);
-  the vendored copy gains it with `check-drift.sh --fix` once the Lab merges
-  that endpoint.
+  (`/internal/*`: credential introspection, projects, a project's
+  Meilisearch and AI gateway target) that the engine calls with its
+  `LAB_INSTANCE_ID` / `LAB_INSTANCE_SECRET`. Owned by `meilisearch/lab`
+  (`contracts/lab-internal.openapi.json`); never edit the vendored copy by
+  hand.
 - `vendor/lab/lab-events.schema.json`: the events contract (spec: Lab
   platform contract v2 §4) every engine reports against at
   `POST {LAB_URL}/internal/events`: `usage.recorded` carries raw `units`
   (including `feature_pages`, the per-feature surcharge) and
   `provider_cost_micro_usd` (always 0 from Scrapix: the engine knows token
-  counts, not provider prices). For the transition release Scrapix also
-  sends the deprecated `credits` (its pre-v2 price,
-  `bins/scrapix-api/src/legacy_credits.rs`), which the Lab debits as
-  authoritative for product `scrapix`; both go next release. Owned by
+  counts, not provider prices). Events name the `project_id` they belong
+  to; the Lab prices the units (there is no `credits` field). Owned by
   `meilisearch/lab` (`contracts/lab-events.schema.json`).
 
 Both are byte copies of the Lab's contracts on its `main`, once

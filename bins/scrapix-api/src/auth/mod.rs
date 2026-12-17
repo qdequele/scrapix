@@ -34,7 +34,7 @@ pub enum AuthMode {
 pub struct AuthState {
     pub(crate) lab: std::sync::Arc<crate::lab_client::LabClient>,
     /// The Lab's `LAB_SERVICE_TOKEN`. A Bearer equal to it plus an
-    /// `X-Scrapix-Account-Id` header acts as that account.
+    /// `X-Scrapix-Project-Id` header acts for that project.
     pub service_token: Option<AdminKey>,
 }
 

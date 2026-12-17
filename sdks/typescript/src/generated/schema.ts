@@ -654,7 +654,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Proxy search to the account's default Meilisearch engine. */
+        /** Proxy search to the project's Meilisearch. */
         post: operations["search_url"];
         delete?: never;
         options?: never;
@@ -1482,7 +1482,7 @@ export interface paths {
          *     with `GET /job/{id}/results`, cancel with `DELETE /job/{id}`. A URL that
          *     fails is reported as a result with `success: false` and an `error`; it
          *     does not fail the batch. Usage is reported like `/scrape`, per URL
-         *     scraped. Refused when the account's balance is gone; once a URL finds it
+         *     scraped. Refused when the project's balance is gone; once a URL finds it
          *     gone, the remaining URLs are skipped with `insufficient_credits`.
          */
         post: operations["batch_scrape"];
@@ -1860,7 +1860,7 @@ export interface components {
              * @description Maximum number of pages to crawl
              */
             max_pages?: number | null;
-            /** @description Meilisearch settings (optional — resolved from account's default engine when empty) */
+            /** @description Meilisearch settings. Hosted: optional, and the crawl indexes into its project's Meilisearch; a `url` naming another instance is refused (400 `validation_error`). */
             meilisearch?: components["schemas"]["MeilisearchConfig"];
             proxy?: null | components["schemas"]["ProxyConfig"];
             /** @description Rate limiting settings */
@@ -2370,7 +2370,7 @@ export interface components {
             /** @description Primary key field name */
             primary_key?: string | null;
             settings?: null | components["schemas"]["MeilisearchSettings"];
-            /** @description Meilisearch URL */
+            /** @description Meilisearch URL. Hosted: leave it out, or name the project's own Meilisearch; any other URL is refused. */
             url: string;
         };
         /** @description Meilisearch index settings */

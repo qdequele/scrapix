@@ -11,6 +11,12 @@
 
 use utoipa::OpenApi;
 
+/// How a hosted request names its tenant, the Lab project.
+const PROJECT_AUTH_NOTE: &str = "Standalone: the operator key. Hosted: a Lab API key or OAuth \
+token acts in its own project. A console session (Authorization: Bearer <session JWT> or the \
+scrapix_session cookie) names the project with the X-Project-Id header (and may name the team \
+with X-Account-Id); a session without X-Project-Id is 400 project_required.";
+
 /// Scrapix API — OpenAPI specification
 #[derive(OpenApi)]
 #[openapi(
@@ -34,7 +40,7 @@ use utoipa::OpenApi;
         (name = "extract", description = "Structured extraction over one or many pages"),
         (name = "crawl", description = "Distributed crawl jobs"),
         (name = "jobs", description = "Job management"),
-        (name = "analytics", description = "Tinybird-style analytics pipes over ClickHouse, scoped per account")
+        (name = "analytics", description = "Tinybird-style analytics pipes over ClickHouse, scoped per tenant (hosted: the Lab project)")
     ),
     paths(
         // Health & diagnostics
@@ -169,7 +175,10 @@ impl utoipa::Modify for SecurityAddon {
                 "api_key",
                 utoipa::openapi::security::SecurityScheme::ApiKey(
                     utoipa::openapi::security::ApiKey::Header(
-                        utoipa::openapi::security::ApiKeyValue::new("x-api-key"),
+                        utoipa::openapi::security::ApiKeyValue::with_description(
+                            "x-api-key",
+                            PROJECT_AUTH_NOTE,
+                        ),
                     ),
                 ),
             );

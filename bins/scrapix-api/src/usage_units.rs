@@ -1,9 +1,7 @@
 //! Raw unit counters reported on usage events.
 //!
-//! Permanent: these are units the Lab stores (and a future `pricing.yml`
-//! prices), independent of the transition-release `credits` field. The
-//! pre-v2 credit formula (`legacy_credits`) reuses them; deleting that
-//! module leaves these intact.
+//! These are the units the Lab stores and prices (`pricing.yml`): the engine
+//! reports raw units only, never a price.
 
 use crate::ScrapeFormat;
 use scrapix_core::FeaturesConfig;

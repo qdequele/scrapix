@@ -47,7 +47,7 @@ All responses return JSON. Successful responses return the data directly. Errors
 | `bad_request` | 400 | Malformed request |
 | `validation_error` | 400 | Invalid field values (e.g. a start URL that is not an absolute http(s) URL, an invalid `index_uid`) |
 | `unauthorized` | 401 | Missing or invalid credentials |
-| `insufficient_credits` | 402 | Not enough credits |
+| `insufficient_credits` | 402 | The project cannot spend: no balance left, or over its monthly budget (the code keeps its name) |
 | `forbidden` | 403 | The caller's role cannot do this (viewers) |
 | `spend_limit_exceeded` | 403 | The account's spend limit is reached |
 | `analytics_unavailable` | 404 | `/analytics/v0/*` on a server without ClickHouse |

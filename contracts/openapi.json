@@ -2337,7 +2337,7 @@
         "tags": [
           "search"
         ],
-        "summary": "Proxy search to the account's default Meilisearch engine.",
+        "summary": "Proxy search to the project's Meilisearch.",
         "operationId": "search_url",
         "requestBody": {
           "content": {
@@ -3494,7 +3494,7 @@
           "scrape"
         ],
         "summary": "Scrape many URLs as one job",
-        "description": "Starts a job that runs the `/scrape` pipeline for every URL (bounded\nconcurrency) and returns its `job_id` immediately. Track it with\n`GET /job/{id}/status`, `/job/{id}/events` or webhooks, read the pages\nwith `GET /job/{id}/results`, cancel with `DELETE /job/{id}`. A URL that\nfails is reported as a result with `success: false` and an `error`; it\ndoes not fail the batch. Usage is reported like `/scrape`, per URL\nscraped. Refused when the account's balance is gone; once a URL finds it\ngone, the remaining URLs are skipped with `insufficient_credits`.",
+        "description": "Starts a job that runs the `/scrape` pipeline for every URL (bounded\nconcurrency) and returns its `job_id` immediately. Track it with\n`GET /job/{id}/status`, `/job/{id}/events` or webhooks, read the pages\nwith `GET /job/{id}/results`, cancel with `DELETE /job/{id}`. A URL that\nfails is reported as a result with `success: false` and an `error`; it\ndoes not fail the batch. Usage is reported like `/scrape`, per URL\nscraped. Refused when the project's balance is gone; once a URL finds it\ngone, the remaining URLs are skipped with `insufficient_credits`.",
         "operationId": "batch_scrape",
         "requestBody": {
           "content": {
@@ -4609,7 +4609,7 @@
           },
           "meilisearch": {
             "$ref": "#/components/schemas/MeilisearchConfig",
-            "description": "Meilisearch settings (optional \u2014 resolved from account's default engine when empty)"
+            "description": "Meilisearch settings. Hosted: optional, and the crawl indexes into its project's Meilisearch; a `url` naming another instance is refused (400 `validation_error`)."
           },
           "proxy": {
             "oneOf": [
@@ -6276,7 +6276,7 @@
           },
           "url": {
             "type": "string",
-            "description": "Meilisearch URL"
+            "description": "Meilisearch URL. Hosted: leave it out, or name the project's own Meilisearch; any other URL is refused."
           }
         }
       },
@@ -8640,7 +8640,8 @@
       "api_key": {
         "type": "apiKey",
         "in": "header",
-        "name": "x-api-key"
+        "name": "x-api-key",
+        "description": "Standalone: the operator key. Hosted: a Lab API key or OAuth token acts in its own project. A console session (Authorization: Bearer <session JWT> or the scrapix_session cookie) names the project with the X-Project-Id header (and may name the team with X-Account-Id); a session without X-Project-Id is 400 project_required."
       }
     }
   },

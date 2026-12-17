@@ -8,6 +8,42 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ## [Unreleased]
 
+### Changed
+
+- **Hosted: the tenant is the Lab project, not the team** (needs the Lab's
+  projects release). Jobs, results, usage, diagnostics, analytics pipes,
+  the concurrent-job limit, the OCR daily budget, the Meilisearch target and
+  the AI key are per project. A console session names its project with the
+  `X-Project-Id` header; a session without one gets `400 project_required`.
+  API keys and OAuth tokens act in their own project. A hosted crawl indexes
+  into its project's one Meilisearch: a `meilisearch.url` naming another
+  instance is `400 validation_error`. A project that cannot spend gets
+  `402 insufficient_credits`. The engine calls
+  `GET /internal/projects/{id}` (and its `/meilisearch` and `/ai`) instead
+  of the account lookups, takes `X-Scrapix-Project-Id` on the Lab's service
+  calls, and its lab events name `project_id`. The job store's
+  `jobs.account_id` and `lab_events.account_id` columns become `project_id`
+  (migration `0004`, which drops undelivered pre-project events).
+  **Upgrade note: drain the Lab events outbox before upgrading** (stop
+  taking hosted work and wait for `scrapix_lab_events_pending` to reach 0):
+  events still queued when `0004` runs are deleted, never sent. ClickHouse
+  keeps its `account_id` columns, which now hold the project id. Standalone
+  is unchanged.
+- **A refusal says whether the balance or the project's monthly budget
+  stops it**, from the optional `reason` of the Lab's project answer: the
+  `402` message is "Over budget: this project is over its monthly budget"
+  or "Insufficient balance: the team's balance is used up". The code stays
+  `insufficient_credits` (public contract); messages and docs say
+  "balance" instead of "credits".
+- **The metric `scrapix_lab_requests_total`'s `endpoint="account"` is now
+  `endpoint="project"`.** Dashboards filtering on `account` go empty.
+
+### Removed
+
+- **Usage events no longer carry `credits`** (the pre-v2 price of the
+  contract v2 transition release) and `legacy_credits.rs` is gone: the Lab
+  prices the raw units.
+
 ### Security
 
 - **Hosted crawls only write to the team's own Meilisearch instances.** A

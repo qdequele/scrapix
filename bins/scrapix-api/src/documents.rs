@@ -38,9 +38,9 @@ use crate::ai_access::{resolve_ai, ResolvedAi, NO_AI_MESSAGE};
 use crate::auth::AuthenticatedAccount;
 use crate::lab_events::LabEvent;
 use crate::{
-    billing, extract_account_context, extract_domain, legacy_credits, require_ai_provider,
-    run_ai_enrichment, usage_units, AccountContext, AiOptions, AiRun, ApiError, AppState,
-    ScrapeFormat, ScrapeMetadata, ScrapeResponse,
+    billing, extract_account_context, extract_domain, require_ai_provider, run_ai_enrichment,
+    usage_units, AccountContext, AiOptions, AiRun, ApiError, AppState, ScrapeFormat,
+    ScrapeMetadata, ScrapeResponse,
 };
 
 /// Default size cap for documents fetched by `/scrape` and uploaded to
@@ -190,14 +190,6 @@ pub(crate) struct DocumentJob<'a> {
     pub js_rendered: bool,
 }
 
-impl DocumentJob<'_> {
-    /// Pre-v2 credits of the document itself (before OCR), with the
-    /// delivered AI work: the `/scrape` formula over the requested formats.
-    fn credits(&self, ai_summary: bool, ai_extraction: bool) -> i64 {
-        legacy_credits::scrape_credits(&self.formats, ai_summary, ai_extraction)
-    }
-}
-
 /// Units of the document event. A document fetched by `/scrape` is a
 /// scraped page (the Lab prices `scrape` on `pages_http`/`pages_browser`),
 /// with the same keys as `record_scrape_usage` plus `documents`; an
@@ -232,23 +224,20 @@ fn document_units(
 }
 
 /// Usage events for one parsed document: the document itself (`units`, see
-/// `document_units`; `credits`, its pre-v2 price), plus its freshly
-/// recognized OCR pages (when any) as a second event in the same write,
-/// counted but not charged (`credits` 0).
+/// `document_units`), plus its freshly recognized OCR pages (when any) as a
+/// second event in the same write (the Lab prices `ocr` by `documents`).
 async fn record_document_usage(
     state: &AppState,
     ctx: &AccountContext,
     operation: &str,
     label: &str,
-    credits: i64,
     units: serde_json::Value,
     ocr_billable: u32,
 ) {
     let mut events = vec![LabEvent::usage(
-        &ctx.account_id,
+        &ctx.project_id,
         ctx.api_key_id.as_deref(),
         operation,
-        credits,
         units,
         label.to_string(),
         None,
@@ -256,10 +245,9 @@ async fn record_document_usage(
     if ocr_billable > 0 {
         // The Lab prices `ocr` by `documents`: one per recognized page.
         events.push(LabEvent::usage(
-            &ctx.account_id,
+            &ctx.project_id,
             ctx.api_key_id.as_deref(),
             "ocr",
-            legacy_credits::ocr_credits(u64::from(ocr_billable)),
             serde_json::json!({ "documents": ocr_billable, "pages_ocr": ocr_billable }),
             format!("{label} ({ocr_billable} OCR pages)"),
             None,
@@ -351,7 +339,7 @@ pub(crate) async fn document_response(
             Some(engine) => {
                 // Balance pre-check again before recognizing anything.
                 if let (Some(lab), Some(ctx)) = (&state.lab_api, account_ctx) {
-                    billing::check_credits(lab, &ctx.account_id).await?;
+                    billing::check_credits(lab, &ctx.project_id).await?;
                 }
                 let has_pages = !engine
                     .plan(&parsed, ocr_mode, job.parsers.ocr_max_pages)
@@ -370,10 +358,10 @@ pub(crate) async fn document_response(
                         let request = OcrRequest {
                             mode: ocr_mode,
                             max_pages: job.parsers.ocr_max_pages,
-                            account_id: account_ctx.as_ref().map(|c| c.account_id.clone()),
+                            account_id: account_ctx.as_ref().map(|c| c.project_id.clone()),
                             usage_context: Some(AiUsageContext {
                                 job_id: String::new(),
-                                account_id: account_ctx.as_ref().map(|c| c.account_id.clone()),
+                                account_id: account_ctx.as_ref().map(|c| c.project_id.clone()),
                                 feature: "ocr".to_string(),
                                 url: job.label.clone(),
                             }),
@@ -474,7 +462,7 @@ pub(crate) async fn document_response(
     } = match job.ai {
         Some((options, ref ai)) => {
             let usage = AiUsageContext {
-                account_id: account_ctx.as_ref().map(|c| c.account_id.clone()),
+                account_id: account_ctx.as_ref().map(|c| c.project_id.clone()),
                 url: job.label.clone(),
                 ..Default::default()
             };
@@ -510,7 +498,7 @@ pub(crate) async fn document_response(
         let event = ClickHouseRequestEvent {
             account_id: account_ctx
                 .as_ref()
-                .map(|c| c.account_id.clone())
+                .map(|c| c.project_id.clone())
                 .unwrap_or_default(),
             api_key_id: account_ctx
                 .as_ref()
@@ -552,16 +540,7 @@ pub(crate) async fn document_response(
             ai_summary,
             ai_extraction,
         );
-        record_document_usage(
-            state,
-            ctx,
-            job.operation,
-            &job.label,
-            job.credits(ai_summary, ai_extraction),
-            units,
-            ocr_billable,
-        )
-        .await;
+        record_document_usage(state, ctx, job.operation, &job.label, units, ocr_billable).await;
     }
 
     info!(
@@ -734,7 +713,7 @@ pub(crate) async fn parse_upload(
 
     let ai = require_ai_provider(&state, account_ctx.as_ref(), options.ai.as_ref()).await?;
     if let (Some(lab), Some(ctx)) = (&state.lab_api, &account_ctx) {
-        billing::check_credits(lab, &ctx.account_id).await?;
+        billing::check_credits(lab, &ctx.project_id).await?;
     }
 
     let label = format!("upload://{}", filename.as_deref().unwrap_or("document"));
@@ -1127,7 +1106,8 @@ mod tests {
         let lumen = lumen_answering("A short summary.").await;
         let (_lab, state, outbox) = hosted_ai_state(Some(lumen_target(&lumen, "fg-1"))).await;
         let account = AuthenticatedAccount {
-            account_id: HOSTED_ACCOUNT.into(),
+            project_id: HOSTED_ACCOUNT.into(),
+            account_id: "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0".into(),
             tier: "pro".into(),
             api_key_id: Some("k".into()),
             role: None,
@@ -1159,7 +1139,7 @@ mod tests {
         // The document is charged; the summary only counted.
         let events = outbox.events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data["credits"], 1);
+        assert!(events[0].data.get("credits").is_none());
         assert_eq!(events[0].data["units"]["ai_summary"], 1);
     }
 
@@ -1216,7 +1196,7 @@ mod tests {
 
     fn usage_ctx() -> AccountContext {
         AccountContext {
-            account_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
+            project_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
             api_key_id: Some("k".into()),
             tier: "free".into(),
             user_role: None,
@@ -1233,7 +1213,6 @@ mod tests {
             &usage_ctx(),
             "parse",
             "upload://a.pdf",
-            4,
             document_units("parse", &[], false, false, false),
             0,
         )
@@ -1246,7 +1225,6 @@ mod tests {
             events[0].data,
             serde_json::json!({
                 "operation": "parse",
-                "credits": 4,
                 "units": {"documents": 1, "ai_summary": 0, "ai_extraction": 0, "feature_pages": 0},
                 "provider_cost_micro_usd": 0,
                 "description": "upload://a.pdf",
@@ -1263,7 +1241,6 @@ mod tests {
             &usage_ctx(),
             "scrape",
             "https://e.com/s.pdf",
-            3,
             document_units("scrape", &[], false, false, false),
             2,
         )
@@ -1271,13 +1248,12 @@ mod tests {
         let events = outbox.events();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].data["operation"], "scrape");
-        assert_eq!(events[0].data["credits"], 3);
+        assert!(events[0].data.get("credits").is_none());
         assert_eq!(events[0].data["units"]["pages_http"], 1);
         assert_eq!(
             events[1].data,
             serde_json::json!({
                 "operation": "ocr",
-                "credits": 0, // OCR pages are counted, not charged
                 "units": {"documents": 2, "pages_ocr": 2},
                 "provider_cost_micro_usd": 0,
                 "description": "https://e.com/s.pdf (2 OCR pages)",
@@ -1316,14 +1292,11 @@ mod tests {
             serde_json::json!({"documents": 1, "ai_summary": 0, "ai_extraction": 0,
                                "feature_pages": 0})
         );
-        // f2ab8d2: scrape_credits([], false, false) = 1.
-        assert_eq!(events[0].data["credits"], 1);
     }
 
-    /// Transition release: a document's requested feature formats are its
-    /// `feature_pages`, and its `credits` are the pre-v2 scrape formula's.
+    /// A document's requested feature formats are its `feature_pages`.
     #[tokio::test]
-    async fn document_feature_formats_are_feature_pages_with_pre_v2_credits() {
+    async fn document_feature_formats_are_feature_pages() {
         let bus = ChannelBus::new();
         let (state, outbox) = crate::results::test_support::test_state_with_lab(&bus);
         let job = DocumentJob {
@@ -1350,8 +1323,6 @@ mod tests {
         let events = outbox.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data["units"]["feature_pages"], 2);
-        // f2ab8d2: scrape_credits([markdown, links, content], false, false) = 2.
-        assert_eq!(events[0].data["credits"], 2);
         crate::lab_events::assert_contract_valid(&events);
     }
 
@@ -1401,7 +1372,6 @@ mod tests {
             events[0].data,
             serde_json::json!({
                 "operation": "scrape",
-                "credits": 1, // f2ab8d2: scrape_credits([], false, false)
                 "units": {"pages_http": 1, "pages_browser": 0, "documents": 1,
                           "ai_summary": 0, "ai_extraction": 0, "feature_pages": 0},
                 "provider_cost_micro_usd": 0,
@@ -1513,9 +1483,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ocr_is_not_charged() {
+    async fn ocr_pages_are_reported_as_units() {
         use crate::results::test_support::{lumen_answering, lumen_target};
-        assert_eq!(legacy_credits::ocr_credits(3), 0);
         let lumen = lumen_answering("# SCANNED INVOICE").await;
         let env = lumen_answering("from the env key").await;
         let (_lab, body, outbox) =
@@ -1524,9 +1493,8 @@ mod tests {
         let events = outbox.events();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].data["operation"], "scrape");
-        assert_eq!(events[0].data["credits"], 1);
         assert_eq!(events[1].data["operation"], "ocr");
-        assert_eq!(events[1].data["credits"], 0);
+        assert!(events.iter().all(|e| e.data.get("credits").is_none()));
         assert_eq!(
             events[1].data["units"],
             serde_json::json!({"documents": 1, "pages_ocr": 1})

@@ -70,7 +70,7 @@ pub const WARN_AI_NO_PROVIDER: &str =
 /// `JobWarning` (hosted) when a job asks for AI enrichment and its account's
 /// team has no AI gateway (the Lab serves no key for it).
 pub const WARN_AI_NO_TEAM_AI: &str =
-    "AI enrichment requested but AI is not available for this account";
+    "AI enrichment requested but AI is not available for this project";
 /// `JobWarning` (hosted) when the Lab could not say which AI gateway to use
 /// for a page (it was indexed without AI enrichment).
 pub const WARN_AI_UNAVAILABLE: &str =
@@ -422,10 +422,10 @@ enum NoAi {
     /// engine, so this worker is misconfigured (SCRAPIX_MODE). Never the
     /// env provider for a tenant.
     HostedPage,
-    /// Hosted: the page has no account, so no team (never another team's
-    /// key, never the env provider).
+    /// Hosted: the page has no project, so no tenant (never another
+    /// project's key, never the env provider).
     NoAccount,
-    /// Hosted: the account's team has no AI gateway.
+    /// Hosted: the page's project has no AI gateway.
     NoTeamAi,
     /// Hosted: the Lab could not answer (and nothing is cached), or its
     /// answer is unusable.
@@ -439,8 +439,8 @@ impl NoAi {
             NoAi::HostedPage => {
                 "the page belongs to a hosted account but this worker runs standalone"
             }
-            NoAi::NoAccount => "the page has no account",
-            NoAi::NoTeamAi => "AI is not available for this account",
+            NoAi::NoAccount => "the page has no project",
+            NoAi::NoTeamAi => "AI is not available for this project",
             NoAi::Unavailable => "AI configuration unavailable",
         }
     }
@@ -2148,10 +2148,10 @@ impl ContentWorker {
                 key_id: None,
             });
         };
-        let Some(account_id) = page_account(msg) else {
+        let Some(project_id) = page_account(msg) else {
             return Err(NoAi::NoAccount);
         };
-        let target = match hosted.lab.ai(account_id, rejected_key_id).await {
+        let target = match hosted.lab.ai(project_id, rejected_key_id).await {
             Ok(Some(target)) => target,
             Ok(None) => return Err(NoAi::NoTeamAi),
             Err(e) => {
@@ -2187,7 +2187,7 @@ impl ContentWorker {
             NoAi::NoAccount => warn!(
                 job_id = %msg.job_id,
                 url = %msg.url,
-                "AI enrichment skipped: the page has no account (hosted AI needs the team's key)"
+                "AI enrichment skipped: the page has no project (hosted AI needs the project's key)"
             ),
             NoAi::NoTeamAi => self.warn_job_once(&msg.job_id, WARN_AI_NO_TEAM_AI).await,
             NoAi::Unavailable => {
@@ -2253,7 +2253,7 @@ impl ContentWorker {
 
     /// Hosted: vision OCR runs on the page account's team gateway (its client
     /// and the Lab's vision model), never the worker's env client. Without
-    /// team AI (no account, none for the team, Lab unreachable) an engine
+    /// team AI (no project, none for the project, Lab unreachable) an engine
     /// whose own backend is an AI provider skips OCR with the returned
     /// warning, and a local engine (Tesseract) runs as configured.
     /// Standalone: a page carrying an account comes from a hosted engine
@@ -2463,8 +2463,9 @@ fn indexed_url(msg: &RawPageMessage) -> &str {
     }
 }
 
-/// The page's account, if it carries one (hosted engines stamp it; a
-/// standalone engine never does).
+/// The page's tenant, if it carries one: hosted engines stamp the Lab
+/// project id (in the message's `account_id`); a standalone engine never
+/// does.
 fn page_account(msg: &RawPageMessage) -> Option<&str> {
     msg.account_id.as_deref().filter(|a| !a.is_empty())
 }
@@ -4134,7 +4135,7 @@ mod tests {
         assert_eq!(ai_enriched(&events), vec![false], "{events:?}");
         let logs = logs.text();
         assert!(
-            logs.contains("WARN") && logs.contains("no account"),
+            logs.contains("WARN") && logs.contains("no project"),
             "{logs}"
         );
     }

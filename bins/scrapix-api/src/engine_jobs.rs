@@ -39,7 +39,7 @@ pub(crate) const INTERRUPTED_MESSAGE: &str =
 /// An owned copy of the caller's account context, for a background runner.
 pub(crate) fn clone_account_ctx(ctx: &Option<AccountContext>) -> Option<AccountContext> {
     ctx.as_ref().map(|c| AccountContext {
-        account_id: c.account_id.clone(),
+        project_id: c.project_id.clone(),
         api_key_id: c.api_key_id.clone(),
         tier: c.tier.clone(),
         user_role: c.user_role.clone(),
@@ -140,8 +140,8 @@ pub(crate) async fn preflight(
     let (Some(lab), Some(ctx)) = (&state.lab_api, account_ctx) else {
         return Ok(());
     };
-    billing::check_credits(lab, &ctx.account_id).await?;
-    let active_count = state.active_job_count(&ctx.account_id).await;
+    billing::check_credits(lab, &ctx.project_id).await?;
+    let active_count = state.active_job_count(&ctx.project_id).await;
     enforce_limits(ctx, active_count, check)
 }
 
@@ -162,7 +162,7 @@ pub(crate) async fn start_job(
     }
     let mut job = match account_ctx {
         Some(ctx) => {
-            let mut j = JobState::with_account(&job_id, "", &ctx.account_id);
+            let mut j = JobState::with_project(&job_id, "", &ctx.project_id);
             j.api_key_id = ctx.api_key_id.clone();
             j
         }
@@ -187,7 +187,7 @@ pub(crate) async fn start_job(
     let event = CrawlEvent::JobStarted {
         job_id: job_id.clone(),
         index_uid: String::new(),
-        account_id: job.account_id.clone(),
+        account_id: job.project_id.clone(),
         start_urls: job.start_urls.clone(),
         timestamp: chrono::Utc::now().timestamp_millis(),
     };
@@ -269,7 +269,7 @@ pub(crate) fn complete_job(
     failed: u64,
     started: std::time::Instant,
 ) {
-    let account_id = state.get_job(job_id).and_then(|j| j.account_id);
+    let account_id = state.get_job(job_id).and_then(|j| j.project_id);
     let event = CrawlEvent::JobCompleted {
         job_id: job_id.to_string(),
         account_id,
@@ -288,7 +288,7 @@ pub(crate) fn complete_job(
 
 /// Fail the job (unless it was cancelled meanwhile).
 pub(crate) fn fail_job(state: &AppState, job_id: &str, error: &str) {
-    let account_id = state.get_job(job_id).and_then(|j| j.account_id);
+    let account_id = state.get_job(job_id).and_then(|j| j.project_id);
     let event = CrawlEvent::JobFailed {
         job_id: job_id.to_string(),
         account_id,
@@ -328,7 +328,7 @@ mod limit_tests {
 
     fn ctx(limits: Option<Limits>) -> AccountContext {
         AccountContext {
-            account_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
+            project_id: "7f1c2a8e-0000-4000-8000-000000000001".into(),
             api_key_id: None,
             tier: "free".into(),
             user_role: None,
