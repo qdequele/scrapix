@@ -631,6 +631,12 @@ impl LabClient {
         self.inner.refresh_balance(project_id).await
     }
 
+    /// What the Lab says now, never a stale snapshot: an error whenever it
+    /// does not answer. `None` for an unknown or inactive project.
+    pub async fn current_balance(&self, project_id: &str) -> Result<Option<Available>, LabError> {
+        self.inner.current_balance(project_id).await
+    }
+
     /// `GET /internal/projects/{id}/meilisearch`: the project's one
     /// Meilisearch; `None` when it has none the engine can call (404).
     pub async fn meilisearch(&self, project_id: &str) -> Result<Option<MeiliTarget>, LabError> {
@@ -1117,6 +1123,25 @@ impl Inner {
         }
     }
 
+    async fn current_balance(
+        self: &Arc<Self>,
+        project_id: &str,
+    ) -> Result<Option<Available>, LabError> {
+        let asked = Instant::now();
+        if self.fetch_project(project_id).await?.0.is_none() {
+            return Ok(None);
+        }
+        match self.balances.lock().unwrap().get(project_id) {
+            Some(b) if b.fetched >= asked => Ok(Some(Available {
+                can_spend: b.can_spend,
+                balance_micro_usd: b.balance_micro_usd,
+                reason: b.reason,
+                cached: false,
+            })),
+            _ => Err(LabError::Unavailable("no balance in the answer".into())),
+        }
+    }
+
     async fn meilisearch(
         self: &Arc<Self>,
         project_id: &str,
@@ -1540,6 +1565,8 @@ mod tests {
 
     const ACCT: &str = "11111111-1111-1111-1111-111111111111";
 
+    /// Short cache times, but long call timeouts: a loaded machine can stop a
+    /// test for hundreds of milliseconds. A test about a timeout sets its own.
     fn fast() -> Timing {
         Timing {
             default_ttl: Duration::from_millis(200),
@@ -1547,8 +1574,8 @@ mod tests {
             negative_ttl: Duration::from_millis(100),
             stale_grace: Duration::from_millis(400),
             meili_ttl: Duration::from_millis(200),
-            connect_timeout: Duration::from_millis(200),
-            request_timeout: Duration::from_millis(300),
+            connect_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(30),
             capacity: 3,
             negative_capacity: 3,
             stale_retry: Duration::from_millis(100),
@@ -1818,12 +1845,34 @@ mod tests {
         ));
     }
 
+    /// A loaded machine can stop a test for longer than a Lab call takes:
+    /// the call must not time out ([`fast`]). The Lab runs on this thread
+    /// too, so it stops as well.
+    #[tokio::test]
+    async fn a_stalled_test_does_not_time_out_its_lab_call() {
+        let (lab, c) = setup().await;
+        lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
+        slow(&lab, 50);
+        let call = tokio::spawn(async move {
+            c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
+                .await
+        });
+        while lab.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(call.await.unwrap().unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn slow_lab_counts_as_unavailable() {
-        let (lab, c) = setup().await;
-        lab.state
-            .slow_ms
-            .store(1_000, std::sync::atomic::Ordering::SeqCst);
+        let lab = FakeLab::start().await;
+        let timing = Timing {
+            request_timeout: Duration::from_millis(300),
+            ..fast()
+        };
+        let c = LabClient::with_timing(&lab.url, INSTANCE_ID, SECRET, timing);
+        slow(&lab, 10_000);
         let started = std::time::Instant::now();
         assert!(matches!(
             c.introspect(CredentialKind::ApiKey, "sk_live_a", None, None)
@@ -1831,7 +1880,7 @@ mod tests {
             Err(LabError::Unavailable(_))
         ));
         assert!(
-            started.elapsed() < Duration::from_millis(900),
+            started.elapsed() < Duration::from_secs(8),
             "gave up at request_timeout"
         );
     }
@@ -2077,6 +2126,26 @@ mod tests {
         assert_eq!(lab.calls(), calls, "snapshot taken from the introspection");
     }
 
+    /// `refresh_balance` serves the last snapshot while the Lab is down;
+    /// `current_balance` never does.
+    #[tokio::test]
+    async fn current_balance_is_never_stale() {
+        let (lab, c) = setup().await;
+        assert_eq!(c.current_balance(ACCT).await.unwrap(), None, "404");
+        lab.set_project(ACCT, FakeLab::project(ACCT, "free", 0));
+        let a = c.current_balance(ACCT).await.unwrap().unwrap();
+        assert!(!a.can_spend);
+        lab.set_project(ACCT, FakeLab::project(ACCT, "free", 9));
+        let a = c.current_balance(ACCT).await.unwrap().unwrap();
+        assert_eq!((a.can_spend, a.balance_micro_usd), (true, 9));
+        lab.set_down(true);
+        assert!(c.refresh_balance(ACCT).await.unwrap().is_some());
+        assert!(matches!(
+            c.current_balance(ACCT).await,
+            Err(LabError::Unavailable(_))
+        ));
+    }
+
     /// `GET /internal/projects/{id}`: a 404 and an inactive (deleted)
     /// project are both no tenant; `can_spend` false is a tenant that may
     /// not start billable work.
@@ -2242,7 +2311,6 @@ mod tests {
             SECRET,
             Timing {
                 max_in_flight: 1,
-                request_timeout: Duration::from_secs(2),
                 ..fast()
             },
         ));
@@ -2481,7 +2549,7 @@ mod tests {
     /// disconnected): the others still get the answer, from the same call.
     #[tokio::test]
     async fn a_dropped_first_caller_does_not_hang_the_others() {
-        let (lab, c) = setup().await; // request_timeout 300 ms
+        let (lab, c) = setup().await;
         let c = Arc::new(c);
         lab.set_credential("api_key", "sk_live_a", FakeLab::identity(ACCT, "pro", 50));
         slow(&lab, 150);
@@ -2604,7 +2672,6 @@ mod tests {
         let timing = Timing {
             default_ttl: Duration::from_secs(2),
             stale_grace,
-            request_timeout: Duration::from_secs(1),
             ..fast()
         };
         let c = Arc::new(LabClient::with_timing(
@@ -2749,7 +2816,6 @@ mod tests {
         let lab = FakeLab::start().await;
         let timing = Timing {
             default_ttl: Duration::from_secs(2),
-            request_timeout: Duration::from_secs(1),
             capacity: 10,
             max_in_flight: 8, // 2 refresh slots
             ..fast()

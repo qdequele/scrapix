@@ -5,30 +5,11 @@
 
 use std::sync::OnceLock;
 
+use ego_tree::iter::Edge;
 use scraper::{ElementRef, Html, Selector};
 
 // Pre-compiled selectors used in readability extraction (compiled once on first use)
-static LI_SELECTOR: OnceLock<Selector> = OnceLock::new();
-static P_SELECTOR: OnceLock<Selector> = OnceLock::new();
-static A_SELECTOR: OnceLock<Selector> = OnceLock::new();
-static DIV_SECTION_ARTICLE_SELECTOR: OnceLock<Selector> = OnceLock::new();
 static BODY_SELECTOR: OnceLock<Selector> = OnceLock::new();
-
-fn li_selector() -> &'static Selector {
-    LI_SELECTOR.get_or_init(|| Selector::parse("li").unwrap())
-}
-
-fn p_selector() -> &'static Selector {
-    P_SELECTOR.get_or_init(|| Selector::parse("p").unwrap())
-}
-
-fn a_selector() -> &'static Selector {
-    A_SELECTOR.get_or_init(|| Selector::parse("a").unwrap())
-}
-
-fn div_section_article_selector() -> &'static Selector {
-    DIV_SECTION_ARTICLE_SELECTOR.get_or_init(|| Selector::parse("div, section, article").unwrap())
-}
 
 fn body_selector() -> &'static Selector {
     BODY_SELECTOR.get_or_init(|| Selector::parse("body").unwrap())
@@ -165,16 +146,7 @@ fn find_main_content(document: &Html, config: &ReadabilityConfig) -> Option<Stri
     }
 
     // Score-based approach: find the element with highest content score
-    let mut best_element = None;
-    let mut best_score = 0.0;
-
-    for element in document.select(div_section_article_selector()) {
-        let score = score_element(&element, config);
-        if score > best_score {
-            best_score = score;
-            best_element = Some(element);
-        }
-    }
+    let (best_element, best_score) = best_scored(document, config);
 
     if best_score > 50.0 {
         if let Some(element) = best_element {
@@ -185,9 +157,77 @@ fn find_main_content(document: &Html, config: &ReadabilityConfig) -> Option<Stri
     short_semantic
 }
 
+/// What is inside an element that counts for its score.
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    /// What the paragraphs are worth.
+    paragraphs: f64,
+    links: usize,
+    /// Bytes of text, scripts and styles left out.
+    text: usize,
+}
+
+/// The `<div>`, `<section>` or `<article>` most likely to be the content
+/// (the one created first, of equals) and its score. One pass, each element
+/// adding up its children: reading the subtree of each costs the page times
+/// its nesting.
+fn best_scored<'a>(
+    document: &'a Html,
+    config: &ReadabilityConfig,
+) -> (Option<ElementRef<'a>>, f64) {
+    let (mut best, mut best_score) = (None::<ElementRef<'a>>, 0.0);
+    // What each open node has so far.
+    let mut open: Vec<Totals> = Vec::new();
+    for edge in document.tree.root().traverse() {
+        let node = match edge {
+            Edge::Open(_) => {
+                open.push(Totals::default());
+                continue;
+            }
+            Edge::Close(node) => node,
+        };
+        let Some(mut totals) = open.pop() else {
+            break;
+        };
+        if let Some(text) = node.value().as_text() {
+            totals.text = text.len();
+        } else if let Some(element) = ElementRef::wrap(node) {
+            match element.value().name() {
+                "div" | "section" | "article" => {
+                    let score = score_element(&element, &totals, config);
+                    let first = best.is_some_and(|best| element.id() < best.id());
+                    if score > best_score || (score == best_score && first) {
+                        (best, best_score) = (Some(element), score);
+                    }
+                }
+                "p" => {
+                    let words = element.text().collect::<String>();
+                    totals.paragraphs += match words.split_whitespace().count() {
+                        101.. => 13.0,
+                        51.. => 8.0,
+                        _ => 3.0,
+                    };
+                }
+                "a" => totals.links += 1,
+                "script" | "style" | "noscript" => totals.text = 0,
+                _ => {}
+            }
+        } else {
+            // The content of a `<template>` is not shown.
+            totals.text = 0;
+        }
+        if let Some(parent) = open.last_mut() {
+            parent.paragraphs += totals.paragraphs;
+            parent.links += totals.links;
+            parent.text += totals.text;
+        }
+    }
+    (best, best_score)
+}
+
 /// Score an element based on content likelihood
-fn score_element(element: &ElementRef, config: &ReadabilityConfig) -> f64 {
-    let mut score = 0.0;
+fn score_element(element: &ElementRef, inside: &Totals, config: &ReadabilityConfig) -> f64 {
+    let mut score = inside.paragraphs;
 
     // Get class and id attributes
     let class = element.value().attr("class").unwrap_or("");
@@ -208,27 +248,9 @@ fn score_element(element: &ElementRef, config: &ReadabilityConfig) -> f64 {
         }
     }
 
-    // Count paragraphs
-    let paragraphs: Vec<_> = element.select(p_selector()).collect();
-    score += paragraphs.len() as f64 * 3.0;
-
-    // Count words in paragraphs
-    for p in paragraphs {
-        let text = p.text().collect::<String>();
-        let word_count = text.split_whitespace().count();
-        if word_count > 100 {
-            score += 10.0;
-        } else if word_count > 50 {
-            score += 5.0;
-        }
-    }
-
     // Penalty for too many links
-    let links = element.select(a_selector()).count();
-    let skip_tags: &[&str] = &["script", "style", "noscript"];
-    let text_len = filtered_text(element, skip_tags).len();
-    if text_len > 0 {
-        let link_density = links as f64 / (text_len as f64 / 100.0);
+    if inside.text > 0 {
+        let link_density = inside.links as f64 / (inside.text as f64 / 100.0);
         if link_density > 0.5 {
             score -= link_density * 10.0;
         }
@@ -497,7 +519,7 @@ fn extract_text_inner(
             }
         }
         "ul" | "ol" => {
-            for li in element.select(li_selector()) {
+            for li in list_items(element) {
                 if is_hidden(&li) {
                     continue;
                 }
@@ -522,6 +544,27 @@ fn extract_text_inner(
             }
         }
     }
+}
+
+/// Items in items read on their own: each is also in the text of the items
+/// around it, so a list in a list, over and over, would be read that often.
+const MAX_ITEM_NESTING: usize = 8;
+
+/// The items of a list and of the lists in it, in document order.
+fn list_items<'a>(list: &ElementRef<'a>) -> Vec<ElementRef<'a>> {
+    let mut items = Vec::new();
+    let mut stack: Vec<_> = list.children().rev().map(|child| (child, 0)).collect();
+    while let Some((node, mut around)) = stack.pop() {
+        if let Some(item) = ElementRef::wrap(node).filter(|el| el.value().name() == "li") {
+            if around == MAX_ITEM_NESTING {
+                continue;
+            }
+            items.push(item);
+            around += 1;
+        }
+        stack.extend(node.children().rev().map(|child| (child, around)));
+    }
+    items
 }
 
 /// Recursively collect raw text from an element, skipping unwanted tags and negative classes.
@@ -947,5 +990,84 @@ mod tests {
             "RSC payload should not appear in content: {}",
             content
         );
+    }
+
+    fn prose(word: &str) -> String {
+        format!("{word} opens a paragraph that is long enough to stand on its own. ").repeat(5)
+    }
+
+    /// The words of `among` that `html`'s content has.
+    fn found(html: &str, among: &[&'static str]) -> Vec<&'static str> {
+        let content = extract_content(html);
+        let words = among.iter().filter(|word| content.contains(*word));
+        words.copied().collect()
+    }
+
+    /// Which of several articles is the page is not guessed: the first one
+    /// is, and `<main>` when that one has too little text.
+    #[test]
+    fn the_first_article_is_the_content() {
+        let article = |word| format!("<article><p>{}</p></article>", prose(word));
+        let words = ["Alpha", "Bravo", "Charlie"];
+        let html = format!("<main>{}{}</main>", article("Alpha"), article("Bravo"));
+        assert_eq!(found(&html, &words), ["Alpha"]);
+
+        let card = "<article><h3><a href=/c>Charlie</a></h3><p>A short summary of it.</p>\
+                    <a href=/c>Read more</a></article>";
+        for wrapper in ["class=content-with-sidebar", "hidden id=S:0"] {
+            let html = format!(
+                "<div {wrapper}>{}</div><section>{card}{card}</section>",
+                article("Alpha")
+            );
+            assert_eq!(found(&html, &words), ["Alpha"], "{wrapper}");
+        }
+
+        let html = format!("<main><p>{}</p>{card}</main>", prose("Alpha"));
+        assert_eq!(found(&html, &words), ["Alpha", "Charlie"]);
+    }
+
+    /// No semantic container: the block with the best score is the content,
+    /// however deep, and the first one of equals.
+    #[test]
+    fn the_best_scored_block_is_the_content() {
+        let words = "word ".repeat(120);
+        let block = |name: &str| format!("<div id={name} class=story><p>{name} {words}</p></div>");
+        let html = format!(
+            "<body><p>Outside</p><div><div>{}{}</div></div>",
+            block("alpha") + &block("bravo") + &block("charlie"),
+            block("delta"),
+        );
+        // All four are worth more together than one with a good name.
+        assert_eq!(
+            found(&html, &["alpha", "delta", "Outside"]),
+            ["alpha", "delta"]
+        );
+        let html = format!("<body>{}{}", block("alpha"), block("bravo"));
+        let document = crate::dom::parse_html_document(&html);
+        let (best, score) = best_scored(&document, &ReadabilityConfig::default());
+        assert_eq!(best.and_then(|b| b.value().attr("id")), Some("alpha"));
+        assert_eq!(score, 38.0);
+
+        // The text of a template is not shown: it does not make up for links.
+        let links = "<a href=/>x</a>".repeat(10);
+        let html = format!("<div class=story>{links}<template>{words}</template></div>");
+        let document = crate::dom::parse_html_document(&html);
+        assert_eq!(best_scored(&document, &ReadabilityConfig::default()).1, 0.0);
+    }
+
+    #[test]
+    fn nested_lists_are_read_a_bounded_number_of_times() {
+        let list = |depth: usize| {
+            let open: String = (0..depth).map(|i| format!("<ul><li>i{i}. ")).collect();
+            format!("<body>{open}last")
+        };
+        // An item is read with the ones around it, and on its own.
+        assert_eq!(
+            extract_content(&list(3)),
+            "i0. i1. i2. last\n\ni1. i2. last\n\ni2. last"
+        );
+        let content = extract_content(&list(100));
+        assert_eq!(content.matches("last").count(), MAX_ITEM_NESTING);
+        assert!(content.contains("i99. last"));
     }
 }

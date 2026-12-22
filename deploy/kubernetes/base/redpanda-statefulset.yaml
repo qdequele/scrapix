@@ -119,6 +119,7 @@ spec:
               rpk topic create scrapix.urls.frontier --brokers redpanda:9092 -p 12 -r 1 || true
               rpk topic create scrapix.urls.processing --brokers redpanda:9092 -p 12 -r 1 || true
               rpk topic create scrapix.pages.raw --brokers redpanda:9092 -p 6 -r 1 || true
+              rpk topic create scrapix.pages.waiting --brokers redpanda:9092 -p 6 -r 1 || true
               rpk topic create scrapix.documents --brokers redpanda:9092 -p 6 -r 1 || true
               rpk topic create scrapix.events --brokers redpanda:9092 -p 3 -r 1 || true
               rpk topic create scrapix.dlq.urls --brokers redpanda:9092 -p 3 -r 1 || true

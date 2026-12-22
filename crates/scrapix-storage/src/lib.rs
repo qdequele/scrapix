@@ -35,6 +35,7 @@
 //! }
 //! ```
 
+pub mod accepted_pages;
 pub mod clickhouse;
 pub mod meilisearch;
 pub mod object_storage;
@@ -42,13 +43,15 @@ pub mod redis;
 pub mod rocks;
 
 // Re-exports
+pub use accepted_pages::{AcceptedPage, AcceptedPages};
 pub use clickhouse::{
     AiUsageBatcher, AiUsageEvent, AiUsageStats, ClickHouseConfig, ClickHouseError,
     ClickHouseStorage, DailyStats, DomainStats, HourlyStats, JobEvent, JobEventBatcher,
     JobEventSummaryRow, JobStats, RequestEvent, RequestEventBatcher,
 };
 pub use meilisearch::{
-    DocAck, MeilisearchConfig, MeilisearchStorage, MeilisearchStorageBuilder, RejectFn,
+    DocAck, JsonDocument, MeilisearchConfig, MeilisearchStorage, MeilisearchStorageBuilder,
+    RejectFn,
 };
 pub use object_storage::{
     ObjectInfo, ObjectMetadata, ObjectStorageError, S3Config, S3ConfigBuilder, S3Storage,

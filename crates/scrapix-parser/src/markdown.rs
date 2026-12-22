@@ -2,7 +2,7 @@
 
 mod convert;
 
-use convert::parse_html;
+use convert::{parse_html, restore_angle_brackets};
 use regex::Regex;
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -62,8 +62,9 @@ pub fn html_to_markdown_with_config(html: &str, config: &MarkdownConfig) -> Stri
     // Use html2md for the basic conversion
     let markdown = parse_html(&cleaned_html);
 
-    // Strip any remaining HTML tags that html2md didn't convert
-    let stripped = strip_remaining_html(&markdown);
+    // Strip any remaining HTML tags that html2md didn't convert, then put
+    // back the page's own `<` and `>` (generics, HTML samples)
+    let stripped = restore_angle_brackets(strip_remaining_html(&markdown));
 
     // Post-process the markdown
     clean_markdown(&stripped)

@@ -502,3 +502,113 @@ async fn browser_path_mobile_cookies_and_stealth() {
         "{html}"
     );
 }
+
+/// A page the browser gets an error status for is a failed scrape with that
+/// status (so it is not billed), whatever it loads and even with an empty
+/// body.
+#[tokio::test]
+async fn browser_path_reports_the_page_status() {
+    let Some(state) = browser_state().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    serve(&server, "/frame", PAGE).await;
+    let base = server.uri().replace("127.0.0.1", "localhost");
+    for (status, body) in [
+        (404, "<html><body>Not here</body></html>"),
+        (
+            403,
+            "<html><body>No<iframe src=\"/frame\"></iframe></body></html>",
+        ),
+        (503, ""),
+    ] {
+        Mock::given(path(format!("/{status}")))
+            .respond_with(ResponseTemplate::new(status).set_body_raw(body, "text/html"))
+            .mount(&server)
+            .await;
+        let resp = perform_scrape(
+            &state,
+            &None,
+            &request(serde_json::json!({
+                "url": format!("{base}/{status}"),
+                "render_js": true,
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(!resp.success, "{status}");
+        assert_eq!(resp.status_code, status);
+        assert!(resp.markdown.is_none(), "{status}");
+    }
+}
+
+async fn browser_map(state: &Arc<AppState>, url: &str) -> MapResponse {
+    let request: MapRequest = serde_json::from_value(serde_json::json!({
+        "url": url,
+        "render_js": true,
+        "depth": 1,
+    }))
+    .unwrap();
+    map_url(State(state.clone()), None, Json(request))
+        .await
+        .unwrap()
+        .0
+}
+
+/// `/map` with `render_js`: a mapped page reaches no non-public address,
+/// and nothing of one map (cookies here) is visible to the next.
+#[tokio::test]
+async fn browser_map_is_guarded_and_isolated() {
+    let Some(state) = browser_state().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let internal = server.uri();
+    let base = internal.replace("127.0.0.1", "localhost");
+    // Addressed by raw loopback IP: never a public target.
+    Mock::given(path("/internal"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("top-secret", "text/html"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "sid=secret; Path=/; Max-Age=3600")
+                .set_body_raw(
+                    format!(
+                        r#"<html><head><title>Home</title></head><body><a href="/leaves">x</a>
+                        <img src="{internal}/internal"></body></html>"#
+                    ),
+                    "text/html",
+                ),
+        )
+        .mount(&server)
+        .await;
+    serve(
+        &server,
+        "/leaves",
+        &format!(
+            r#"<html><head><title>Leaves</title></head><body>
+            <form id="f" method="post" action="{internal}/internal"></form>
+            <script>document.getElementById('f').submit()</script></body></html>"#
+        ),
+    )
+    .await;
+
+    for _ in 0..2 {
+        let map = browser_map(&state, &format!("{base}/")).await;
+        let home = map.links.iter().find(|l| l.url == format!("{base}/"));
+        assert_eq!(home.unwrap().title.as_deref(), Some("Home"));
+        assert!(map.links.iter().any(|l| l.url == format!("{base}/leaves")));
+    }
+    // The pages' own requests (a render's favicon carries its own cookies).
+    // Within one map as well, a render keeps nothing for the next.
+    let mut requests = server.received_requests().await.unwrap();
+    requests.retain(|r| matches!(r.url.path(), "/" | "/leaves"));
+    assert!(requests.iter().filter(|r| r.url.path() == "/").count() >= 2);
+    for request in &requests {
+        assert!(request.headers.get("cookie").is_none(), "{request:?}");
+    }
+    // Dropping the server verifies `.expect(0)`.
+}

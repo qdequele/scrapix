@@ -3,6 +3,9 @@
 //! Splits HTML content into semantic blocks based on heading hierarchy (H1-H6).
 //! Useful for creating multiple searchable documents from a single page.
 
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -194,6 +197,57 @@ pub struct ExtractedBlocks {
     pub truncated: bool,
 }
 
+/// Longest heading kept, in characters: headings are copied to every block
+/// below them. The text of a longer one is also in the content of its block.
+const MAX_HEADING_CHARS: usize = 1_000;
+
+/// Bytes of parent headings copied to a page's blocks. The blocks over it
+/// only have their own heading: a page of a few megabytes could otherwise
+/// take gigabytes.
+const MAX_HIERARCHY_BYTES: usize = 32 * 1024 * 1024;
+
+/// The blocks of a page being collected, within the limits of the
+/// configuration.
+#[derive(Default)]
+struct Collected {
+    blocks: Vec<ContentBlock>,
+    hierarchy_bytes: usize,
+}
+
+impl Collected {
+    /// Add `block`, unless it is too short or there are enough.
+    fn add(&mut self, mut block: ContentBlock, config: &BlockConfig) {
+        let full = config.max_blocks > 0 && self.blocks.len() >= config.max_blocks;
+        if full || !block.has_content(config.min_content_length) {
+            return;
+        }
+        let own = block.heading_level.map_or(0, usize::from);
+        let ContentBlock {
+            h1,
+            h2,
+            h3,
+            h4,
+            h5,
+            h6,
+            ..
+        } = &mut block;
+        let mut levels = [h1, h2, h3, h4, h5, h6];
+        let bytes = levels.iter().filter_map(|h| h.as_ref());
+        let bytes: usize = bytes.map(String::len).sum();
+        if self.hierarchy_bytes + bytes > MAX_HIERARCHY_BYTES {
+            for (i, heading) in levels.iter_mut().enumerate() {
+                if i + 1 != own {
+                    **heading = None;
+                }
+            }
+        } else {
+            self.hierarchy_bytes += bytes;
+        }
+        block.index = self.blocks.len() as u32;
+        self.blocks.push(block);
+    }
+}
+
 /// Block splitter for HTML documents
 pub struct BlockSplitter {
     config: BlockConfig,
@@ -283,30 +337,12 @@ impl BlockSplitter {
         };
 
         // Extract blocks
-        let blocks = match content_root {
-            Some(root) => self.extract_blocks_from_element(&root, initial_h1),
-            None => self.extract_blocks_from_document(document, initial_h1),
-        };
-
-        // Filter and limit blocks
-        let filtered: Vec<ContentBlock> = blocks
-            .into_iter()
-            .filter(|b| b.has_content(self.config.min_content_length))
-            .enumerate()
-            .map(|(i, mut b)| {
-                b.index = i as u32;
-                b
-            })
-            .take(if self.config.max_blocks > 0 {
-                self.config.max_blocks
-            } else {
-                usize::MAX
-            })
-            .collect();
-
-        result.truncated = self.config.max_blocks > 0 && filtered.len() >= self.config.max_blocks;
-        result.count = filtered.len();
-        result.blocks = filtered;
+        let root = content_root.or_else(|| document.select(body_selector()).next());
+        if let Some(root) = root {
+            result.blocks = self.extract_blocks_from_element(&root, initial_h1);
+        }
+        result.count = result.blocks.len();
+        result.truncated = self.config.max_blocks > 0 && result.count >= self.config.max_blocks;
 
         debug!(
             block_count = result.count,
@@ -340,30 +376,22 @@ impl BlockSplitter {
         document: &Html,
         content_root: Option<&ElementRef>,
     ) -> Option<String> {
-        use std::sync::OnceLock;
-        static H1_SELECTOR: OnceLock<Selector> = OnceLock::new();
-        let selector =
-            H1_SELECTOR.get_or_init(|| Selector::parse("h1").expect("valid h1 selector"));
-
-        for h1 in document.select(selector) {
-            let text = clean_heading(&h1.text().collect::<String>());
-            if text.is_empty() {
+        // The H1s inside the content root are found during traversal.
+        let mut skipped = HashSet::new();
+        if let Some(root) = content_root {
+            skipped.insert(root.id());
+            skipped.extend(root.select(h1_selector()).map(|h1| h1.id()));
+        }
+        for h1 in document.select(h1_selector()) {
+            if skipped.contains(&h1.id()) {
                 continue;
             }
-            // Skip H1 that is already inside the content root (it will be found during traversal)
-            if let Some(root) = content_root {
-                let h1_id = h1.id();
-                let is_inside_root = root.id() == h1_id
-                    || root.descendants().any(|d| {
-                        ElementRef::wrap(d)
-                            .map(|e| e.id() == h1_id)
-                            .unwrap_or(false)
-                    });
-                if is_inside_root {
-                    continue;
-                }
+            let (text, _) = heading_text(&h1);
+            if !text.is_empty() {
+                return Some(text);
             }
-            return Some(text);
+            // Those inside it are empty too.
+            skipped.extend(h1.select(h1_selector()).map(|h1| h1.id()));
         }
         None
     }
@@ -374,7 +402,7 @@ impl BlockSplitter {
         element: &ElementRef,
         initial_h1: Option<String>,
     ) -> Vec<ContentBlock> {
-        let mut blocks = Vec::new();
+        let mut found = Collected::default();
         let mut current_block = ContentBlock::new(0);
         let mut heading_hierarchy = HeadingHierarchy::new();
 
@@ -386,41 +414,21 @@ impl BlockSplitter {
 
         self.traverse_element(
             element,
-            &mut blocks,
+            &mut found,
             &mut current_block,
             &mut heading_hierarchy,
         );
 
         // Don't forget the last block
-        if current_block.has_content(0) {
-            blocks.push(current_block);
-        }
-
-        blocks
-    }
-
-    /// Extract blocks from the full document
-    fn extract_blocks_from_document(
-        &self,
-        document: &Html,
-        initial_h1: Option<String>,
-    ) -> Vec<ContentBlock> {
-        use std::sync::OnceLock;
-        static BODY_SELECTOR: OnceLock<Selector> = OnceLock::new();
-        let body_selector =
-            BODY_SELECTOR.get_or_init(|| Selector::parse("body").expect("valid body selector"));
-        if let Some(body) = document.select(body_selector).next() {
-            self.extract_blocks_from_element(&body, initial_h1)
-        } else {
-            Vec::new()
-        }
+        found.add(current_block, &self.config);
+        found.blocks
     }
 
     /// Traverse an element and extract blocks
     fn traverse_element(
         &self,
         element: &ElementRef,
-        blocks: &mut Vec<ContentBlock>,
+        found: &mut Collected,
         current_block: &mut ContentBlock,
         hierarchy: &mut HeadingHierarchy,
     ) {
@@ -432,7 +440,7 @@ impl BlockSplitter {
                     // Check if this is any heading (H1-H6)
                     if let Some(level) = self.get_heading_level(tag_name) {
                         let child_ref = ElementRef::wrap(child).unwrap();
-                        let heading_text = clean_heading(&child_ref.text().collect::<String>());
+                        let (heading_text, cut) = heading_text(&child_ref);
 
                         // Always track headings in hierarchy for context
                         if self.config.include_hierarchy {
@@ -446,19 +454,15 @@ impl BlockSplitter {
 
                         // Only split on headings within configured range
                         if level >= self.config.min_level && level <= self.config.max_level {
-                            // Save current block if it has content
-                            if current_block.has_content(0) {
-                                blocks.push(current_block.clone());
-                            }
-
                             let anchor = if self.config.extract_anchors {
                                 el.attr("id").map(|s| s.to_string())
                             } else {
                                 None
                             };
 
-                            // Start new block
-                            *current_block = ContentBlock::new(blocks.len() as u32);
+                            // Save the current block, and start a new one
+                            let ended = std::mem::replace(current_block, ContentBlock::new(0));
+                            found.add(ended, &self.config);
                             current_block.heading = Some(heading_text.clone());
                             current_block.heading_level = Some(level);
                             current_block.anchor = anchor;
@@ -473,7 +477,10 @@ impl BlockSplitter {
                                 current_block.h6 = hierarchy.h6.clone();
                             }
 
-                            continue;
+                            // The text of a heading that was cut is content.
+                            if !cut {
+                                continue;
+                            }
                         }
                     }
 
@@ -484,7 +491,7 @@ impl BlockSplitter {
 
                     // Recursively process children
                     if let Some(child_ref) = ElementRef::wrap(child) {
-                        self.traverse_element(&child_ref, blocks, current_block, hierarchy);
+                        self.traverse_element(&child_ref, found, current_block, hierarchy);
                     }
                 }
                 Node::Text(text) => {
@@ -535,6 +542,16 @@ impl BlockSplitter {
                 | "textarea"
         )
     }
+}
+
+fn body_selector() -> &'static Selector {
+    static BODY_SELECTOR: OnceLock<Selector> = OnceLock::new();
+    BODY_SELECTOR.get_or_init(|| Selector::parse("body").expect("valid body selector"))
+}
+
+fn h1_selector() -> &'static Selector {
+    static H1_SELECTOR: OnceLock<Selector> = OnceLock::new();
+    H1_SELECTOR.get_or_init(|| Selector::parse("h1").expect("valid h1 selector"))
 }
 
 /// Helper to track heading hierarchy
@@ -601,13 +618,40 @@ impl HeadingHierarchy {
 
 /// Heading text without invisible characters (zero-width space/joiners,
 /// word joiner, BOM; docs sites put them in anchor links), with whitespace
-/// runs collapsed.
-fn clean_heading(text: &str) -> String {
-    let visible: String = text
-        .chars()
-        .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
-        .collect();
-    visible.split_whitespace().collect::<Vec<_>>().join(" ")
+/// runs collapsed, and whether it was cut to [`MAX_HEADING_CHARS`].
+fn heading_text(heading: &ElementRef) -> (String, bool) {
+    let mut text = String::new();
+    let mut length = 0;
+    let mut space = false;
+    // A node counts as a character.
+    let read = heading.descendants().flat_map(|node| {
+        let text = node.value().as_text().map_or("", |text| text);
+        std::iter::once('\u{200B}').chain(text.chars())
+    });
+    for (read, c) in read.enumerate() {
+        // Headings in one another all start with the same blanks and nodes.
+        if read > 100 * MAX_HEADING_CHARS {
+            return (text, true);
+        }
+        if matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}') {
+            continue;
+        }
+        if c.is_whitespace() {
+            space = length > 0;
+            continue;
+        }
+        if length + usize::from(space) >= MAX_HEADING_CHARS {
+            return (text, true);
+        }
+        if space {
+            text.push(' ');
+            length += 1;
+            space = false;
+        }
+        text.push(c);
+        length += 1;
+    }
+    (text, false)
 }
 
 #[cfg(test)]
@@ -628,6 +672,126 @@ mod tests {
         assert!(blocks.blocks[0].content.contains("The end of a long page"));
     }
 
+    fn prose(word: &str) -> String {
+        format!("{word} opens a paragraph that is long enough to stand on its own. ").repeat(5)
+    }
+
+    fn contents(html: &str) -> Vec<String> {
+        let blocks = BlockSplitter::with_defaults().split(html).unwrap().blocks;
+        blocks.into_iter().map(|block| block.content).collect()
+    }
+
+    /// Which of several articles is the page is not guessed: the first one
+    /// is, however short.
+    #[test]
+    fn the_first_article_gives_the_blocks() {
+        let article = |word| format!("<article><h2>{word}</h2><p>{}</p></article>", prose(word));
+        let card = "<article><h3><a href=/z>Zulu story</a></h3><p>A short summary of another page \
+                    on this site.</p><a href=/z>Read more</a></article>";
+        for wrapper in ["class=content-with-sidebar", "hidden id=S:0"] {
+            let html = format!("<div {wrapper}>{}</div>{card}{card}", article("Alpha"));
+            let contents = contents(&html);
+            assert_eq!(contents.len(), 1, "{wrapper}");
+            assert!(contents[0].contains("Alpha"));
+        }
+        let html = format!("<main>{card}{}</main>", article("Alpha"));
+        let contents = contents(&html);
+        assert_eq!(contents.len(), 1);
+        assert!(contents[0].contains("short summary"));
+    }
+
+    /// Thousands of H1s in the article: the search for the one outside read
+    /// the whole article for each of them.
+    #[test]
+    fn the_outer_h1_is_found_in_one_pass() {
+        let html = format!(
+            "<main><article>{}{}</article></main>",
+            "<div>".repeat(200),
+            "<h1>x</h1>".repeat(50_000),
+        );
+        let document = scrapix_parser::parse_html_document(&html);
+        let start = std::time::Instant::now();
+        BlockSplitter::with_defaults()
+            .split_from_dom(&document)
+            .unwrap();
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn the_outer_h1_is_the_first_with_text_outside_the_article() {
+        let article = format!(
+            "<article><h1>In</h1><h2>Part</h2><p>{}</p></article>",
+            prose("Alpha")
+        );
+        let first_h1 = |html: &str| {
+            let document = scrapix_parser::parse_html_document(html);
+            let splitter = BlockSplitter::with_defaults();
+            let root = splitter.find_content_root(&document);
+            splitter.find_document_h1(&document, root.as_ref())
+        };
+        let html = format!("<main>{article}<h1> </h1><div><h1>Page</h1></div><h1>Last</h1></main>");
+        assert_eq!(first_h1(&html).as_deref(), Some("Page"));
+        assert_eq!(first_h1(&article), None);
+
+        // Copied to every block, so bounded.
+        let html = format!(
+            "<h1>{}</h1><article><p>{}",
+            "é".repeat(5_000),
+            prose("Alpha")
+        );
+        let blocks = BlockSplitter::with_defaults().split(&html).unwrap().blocks;
+        assert_eq!(blocks[0].h1.as_ref().unwrap().chars().count(), 1_000);
+    }
+
+    /// Headings are copied to every block below them, so a small page could
+    /// take gigabytes.
+    #[test]
+    fn the_headings_copied_to_blocks_are_bounded() {
+        let size = |blocks: &[ContentBlock]| -> usize {
+            let headings = |b: &ContentBlock| {
+                let levels = [&b.h1, &b.h2, &b.h3, &b.h4, &b.h5, &b.h6, &b.heading];
+                levels.into_iter().flatten().map(String::len).sum::<usize>()
+            };
+            blocks.iter().map(headings).sum()
+        };
+        let long = "é".repeat(5_000);
+        let text = "Some text that is long enough to make a block of its own.";
+        let parents: String = (1..6).map(|i| format!("<h{i}>{long}</h{i}>")).collect();
+        let html = format!(
+            "<main>{parents}{}</main>",
+            format!("<h6>Own</h6><p>{text}</p>").repeat(5_000)
+        );
+        let blocks = BlockSplitter::with_defaults().split(&html).unwrap().blocks;
+        // The headings that were cut have their text in blocks of their own.
+        assert_eq!(blocks.len(), 5_005);
+        assert!(size(&blocks) < 40 * 1024 * 1024, "{}", size(&blocks));
+        let own = |b: &ContentBlock| (b.h6.as_deref() == Some("Own"), b.content == text);
+        assert!(blocks[5..].iter().all(|b| own(b) == (true, true)));
+        assert_eq!(blocks[5].h2.as_ref().unwrap().chars().count(), 1_000);
+        assert_eq!(blocks[5_004].h2, None);
+
+        // Blocks that are not kept are not held either.
+        let config = BlockConfig {
+            max_blocks: 10,
+            ..Default::default()
+        };
+        let found = BlockSplitter::new(config).split(&html).unwrap();
+        assert_eq!((found.count, found.truncated), (10, true));
+    }
+
+    #[test]
+    fn the_text_of_a_heading_that_is_cut_is_not_lost() {
+        let html = format!(
+            "<main><h2 id=a>{}<b>Alpha</b></h2><p>Bravo</p></main>",
+            "word ".repeat(1_000)
+        );
+        let blocks = BlockSplitter::with_defaults().split(&html).unwrap().blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].h2.as_ref().unwrap().chars().count(), 999);
+        assert_eq!(blocks[0].anchor.as_deref(), Some("a"));
+        assert!(blocks[0].content.ends_with("Alpha Bravo"));
+    }
+
     #[test]
     fn headings_drop_invisible_characters() {
         let html = "<html><body><main><h1>Guide</h1><p>Intro paragraph long enough.</p>\
@@ -646,12 +810,13 @@ mod tests {
             .expect("the h2 block");
         assert_eq!(block.heading.as_deref(), Some("How it works"));
         assert_eq!(block.h2.as_deref(), Some("How it works"));
-        assert_eq!(clean_heading("\u{200C}\u{200D} a  b\n"), "a b");
-        assert_eq!(
-            clean_heading("Set\u{200B}up"),
-            "Setup",
-            "no space inside a word"
-        );
+        let clean = |text: &str| {
+            let html = Html::parse_fragment(&format!("<h2>{text}</h2>"));
+            heading_text(&html.root_element())
+        };
+        assert_eq!(clean("\u{200C}\u{200D} a  b\n"), ("a b".into(), false));
+        // No space inside a word.
+        assert_eq!(clean("Set\u{200B}up"), ("Setup".into(), false));
     }
 
     use super::*;

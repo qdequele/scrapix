@@ -110,10 +110,23 @@
 //! entry per *page* — these two have at most one entry per distinct
 //! sitemap-discovery-triggering `(job, domain)` pair, i.e. one per domain the
 //! job crawls, which is small relative to the page count for any real job.
+//!
+//! ## What a Replace cleanup may delete
+//!
+//! `gone_urls`, `unreached_urls` and `refused_urls` say which pages gave no
+//! document and why, for [`JobAccounting::stale_pages`]. They are persisted,
+//! so a restarted caller still knows them, and bounded ([`UrlList`]). A list
+//! that is incomplete (it overflowed, or the snapshot was written before the
+//! lists existed, which the counters show) makes the cleanup keep every
+//! document it is not sure about. So do a page that failed for a reason that
+//! may pass and a sitemap that was not read whole: the pages they lead to are
+//! missing from this run only.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
+
+use scrapix_core::StalePages;
 
 use crate::topics::CrawlEvent;
 
@@ -143,6 +156,58 @@ pub struct EventPosition {
     pub offset: i64,
 }
 
+/// Most URLs, and bytes of URLs, kept in one [`UrlList`].
+const MAX_LISTED_URLS: usize = 1_000;
+const MAX_LISTED_BYTES: usize = 128 * 1024;
+
+/// Above one refused page in this many, a crawl does not tell which pages
+/// no longer exist (see [`JobAccounting::stale_pages`]).
+const REFUSED_PAGES_TOLERATED_IN: u64 = 10;
+
+/// A bounded set of URLs that knows whether some were left out.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UrlList {
+    urls: BTreeSet<String>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl UrlList {
+    fn insert(&mut self, url: &str) {
+        if self.urls.contains(url) {
+            return;
+        }
+        if self.urls.len() >= MAX_LISTED_URLS || self.bytes + url.len() > MAX_LISTED_BYTES {
+            self.overflowed = true;
+            return;
+        }
+        self.bytes += url.len();
+        self.urls.insert(url.to_string());
+    }
+}
+
+/// Whether a failed page no longer exists, as opposed to one that could not
+/// be read this time. A bot protection's refusal says nothing about the
+/// page, whatever its status.
+fn is_gone(status: Option<u16>, error: &str) -> bool {
+    matches!(status, Some(404 | 410)) && !error.contains("bot protection")
+}
+
+/// Whether a failed page would fail the same way at every crawl (a login
+/// page, a file too large), as opposed to a failure that may pass: an
+/// overloaded server, a timeout, a bot protection. Unknown means may pass.
+fn is_refused_for_good(status: Option<u16>, error: &str) -> bool {
+    if error.contains("bot protection") {
+        return false;
+    }
+    match status {
+        Some(408 | 425 | 429) => false,
+        Some(status) => (400..500).contains(&status),
+        None => error.contains("too large") || error.starts_with("Refused: "),
+    }
+}
+
 /// Exact, pure work-accounting state for a single crawl job.
 ///
 /// `#[serde(default)]` so a persisted snapshot (the `jobs.accounting` jsonb
@@ -166,11 +231,31 @@ pub struct JobAccounting {
     /// (`PageSkipped.not_modified`): unchanged and already indexed.
     pub pages_not_modified: u64,
     pub pages_failed: u64,
+    /// Of `pages_failed`, the pages that no longer exist (404, 410).
+    pub pages_gone: u64,
+    /// Of `pages_failed`, the pages that could not be read this time.
+    pub pages_unreached: u64,
+    /// Of `pages_unreached`, the pages that would fail at every crawl. The
+    /// others may only be out of reach for now.
+    pub pages_refused: u64,
+    /// A sitemap could not be read whole (`SitemapPublished.incomplete`).
+    pub sitemap_incomplete: bool,
+    /// Another crawl of the same start URLs into the same index ran at the
+    /// same time (set by the caller, not by `apply`): what this run did not
+    /// index may be the other's.
+    pub overlapped: bool,
+    pub gone_urls: UrlList,
+    pub unreached_urls: UrlList,
     pub pages_browser: u64,
     pub bytes_downloaded: u64,
     /// Content outcomes per crawled page (deduped by `url_message_id`).
     pub content_outcomes: u64,
     pub documents_indexed: u64,
+    /// Pages the content worker had nothing to index for.
+    pub documents_skipped: u64,
+    /// Pages that were read but whose document was refused.
+    pub documents_failed: u64,
+    pub refused_urls: UrlList,
     pub pages_ai: u64,
     /// OCR'd pages across indexed documents (`DocumentIndexed.ocr_pages`),
     /// billed at the OCR page rate.
@@ -247,10 +332,26 @@ impl JobAccounting {
                     }
                 }
             }
-            CrawlEvent::PageFailed { url_message_id, .. } => {
+            CrawlEvent::PageFailed {
+                url_message_id,
+                url,
+                status,
+                error,
+                ..
+            } => {
                 if Self::first_time(&mut self.seen_crawl, url_message_id) {
                     self.crawl_outcomes += 1;
                     self.pages_failed += 1;
+                    if is_gone(*status, error) {
+                        self.pages_gone += 1;
+                        self.gone_urls.insert(url);
+                    } else {
+                        self.pages_unreached += 1;
+                        if is_refused_for_good(*status, error) {
+                            self.pages_refused += 1;
+                        }
+                        self.unreached_urls.insert(url);
+                    }
                 }
             }
             CrawlEvent::PageSkipped {
@@ -297,18 +398,27 @@ impl JobAccounting {
             CrawlEvent::DocumentSkipped { url_message_id, .. } => {
                 if Self::first_time(&mut self.seen_content, url_message_id) {
                     self.content_outcomes += 1;
+                    self.documents_skipped += 1;
                 }
             }
-            CrawlEvent::DocumentFailed { url_message_id, .. } => {
+            CrawlEvent::DocumentFailed {
+                url_message_id,
+                url,
+                ..
+            } => {
                 if Self::first_time(&mut self.seen_content, url_message_id) {
                     self.content_outcomes += 1;
+                    self.documents_failed += 1;
+                    self.refused_urls.insert(url);
                 }
             }
             CrawlEvent::SitemapPublished {
                 count,
                 url_message_id,
+                incomplete,
                 ..
             } => {
+                self.sitemap_incomplete |= *incomplete;
                 // `first_time` both dedupes the `links_published` add (a
                 // redelivered SitemapPublished must not double-count its
                 // links) and records the id in `settled_sitemaps` as a side
@@ -367,6 +477,40 @@ impl JobAccounting {
     /// fails with "No page could be crawled".
     pub fn has_pages(&self) -> bool {
         self.pages_crawled_ok > 0 || self.pages_not_modified > 0
+    }
+
+    /// Which documents of earlier runs a Replace cleanup may delete, as far
+    /// as this run tells (see [`StalePages`]).
+    ///
+    /// The pages the run did not find are only taken as gone when it read
+    /// every page that could be read, and every sitemap: a page out of reach
+    /// for now may be the only one that links to them. Pages refused at every
+    /// crawl are tolerated, up to one in [`REFUSED_PAGES_TOLERATED_IN`].
+    pub fn stale_pages(&self) -> StalePages {
+        let mut stale = StalePages::default();
+        for url in &self.gone_urls.urls {
+            stale.add_gone(url);
+        }
+        for url in &self.unreached_urls.urls {
+            stale.keep_unreached(url);
+        }
+        for url in &self.refused_urls.urls {
+            stale.keep_refused(url);
+        }
+        let complete = self.pages_failed == self.pages_gone + self.pages_unreached
+            && self.content_outcomes
+                == self.documents_indexed + self.documents_skipped + self.documents_failed
+            && !self.unreached_urls.overflowed
+            && !self.refused_urls.overflowed;
+        let pages = self.pages_crawled_ok + self.pages_not_modified + self.pages_failed;
+        if !complete
+            || self.sitemap_incomplete
+            || self.pages_unreached > self.pages_refused
+            || self.pages_refused * REFUSED_PAGES_TOLERATED_IN > pages
+        {
+            stale.keep_unfound();
+        }
+        stale
     }
 
     /// All work derived from the job is accounted for.
@@ -477,6 +621,212 @@ mod tests {
         event
     }
 
+    fn page_failed(id: &str, url: &str, status: Option<u16>, error: &str) -> CrawlEvent {
+        CrawlEvent::PageFailed {
+            job_id: "j".into(),
+            account_id: None,
+            url: url.into(),
+            error: error.into(),
+            retry_count: 0,
+            timestamp: 0,
+            status,
+            url_message_id: id.into(),
+        }
+    }
+
+    fn document_failed(id: &str, url: &str) -> CrawlEvent {
+        CrawlEvent::DocumentFailed {
+            job_id: "j".into(),
+            url: url.into(),
+            url_message_id: id.into(),
+            error: "refused".into(),
+            timestamp: 0,
+        }
+    }
+
+    /// `n` pages crawled and indexed.
+    fn after_pages(n: u64) -> JobAccounting {
+        let mut a = JobAccounting::default();
+        for i in 0..n {
+            a.apply(&crawled(&format!("ok{i}"), 0));
+            a.apply(&indexed(&format!("ok{i}")));
+        }
+        a
+    }
+
+    #[test]
+    fn a_run_that_reached_every_page_finds_every_other_document_stale() {
+        let mut a = after_pages(3);
+        a.apply(&page_failed(
+            "f1",
+            "https://e.test/old",
+            Some(404),
+            "HTTP 404",
+        ));
+        a.apply(&page_failed(
+            "f2",
+            "https://e.test/older",
+            Some(410),
+            "HTTP 410",
+        ));
+        assert!(a.stale_pages().is_everything());
+    }
+
+    #[test]
+    fn a_page_that_failed_for_now_keeps_every_page_not_found() {
+        for (status, error) in [
+            (Some(408), "HTTP 408"),
+            (Some(429), "HTTP 429"),
+            (Some(500), "HTTP 500"),
+            (Some(503), "HTTP 503"),
+            (Some(520), "HTTP 520"),
+            (Some(403), "HTTP 403: blocked by DataDome bot protection."),
+            (Some(404), "HTTP 404: blocked by Akamai bot protection."),
+            (None, "Timeout"),
+        ] {
+            let mut a = after_pages(1_000);
+            a.apply(&page_failed("f1", "https://e.test/list", status, error));
+            a.apply(&page_failed(
+                "f2",
+                "https://e.test/old",
+                Some(404),
+                "HTTP 404",
+            ));
+            let stale = a.stale_pages();
+            assert!(!stale.is_stale("https://e.test/list"), "{error}");
+            // Only the page out of reach may have linked to it.
+            assert!(!stale.is_stale("https://e.test/products/1"), "{error}");
+            assert!(stale.is_stale("https://e.test/old"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_page_refused_at_every_crawl_keeps_its_own_documents_only() {
+        for (status, error) in [
+            (Some(401), "HTTP 401"),
+            (Some(403), "HTTP 403"),
+            (
+                None,
+                "Crawl error: Response body too large: exceeded 9 bytes",
+            ),
+            (None, "page too large to publish: 9 bytes once encoded"),
+            (None, "Refused: private address"),
+        ] {
+            let mut a = after_pages(20);
+            a.apply(&page_failed("f1", "https://e.test/admin", status, error));
+            a.apply(&crawled("c1", 0));
+            a.apply(&document_failed("c1", "https://e.test/refused"));
+            let stale = a.stale_pages();
+            assert!(!stale.is_stale("https://e.test/admin"), "{error}");
+            assert!(!stale.is_stale("https://e.test/refused"));
+            assert!(stale.is_stale("https://e.test/unfound"), "{error}");
+        }
+    }
+
+    #[test]
+    fn too_many_refused_pages_keep_the_pages_not_found() {
+        let refused = |id: &str, url: &str| page_failed(id, url, Some(403), "HTTP 403");
+        let mut a = after_pages(9);
+        a.apply(&refused("f1", "https://e.test/a"));
+        assert!(
+            a.stale_pages().is_stale("https://e.test/unfound"),
+            "1 in 10"
+        );
+        a.apply(&refused("f2", "https://e.test/b"));
+        a.apply(&page_failed(
+            "f3",
+            "https://e.test/old",
+            Some(404),
+            "HTTP 404",
+        ));
+        let stale = a.stale_pages();
+        assert!(!stale.is_stale("https://e.test/unfound"), "2 in 12");
+        assert!(stale.is_stale("https://e.test/old"));
+    }
+
+    /// The pages of a sitemap that was not read whole are only missing from
+    /// this run. An event without the field (an older worker) says nothing.
+    #[test]
+    fn an_incomplete_sitemap_keeps_the_pages_not_found() {
+        let event = |json: &str| serde_json::from_str::<CrawlEvent>(json).unwrap();
+        let mut a = after_pages(20);
+        a.apply(&page_failed(
+            "f1",
+            "https://e.test/old",
+            Some(404),
+            "HTTP 404",
+        ));
+        a.apply(&event(
+            r#"{"type":"sitemap_published","job_id":"j","count":0,"url_message_id":"m1"}"#,
+        ));
+        assert!(a.stale_pages().is_stale("https://e.test/unfound"));
+        a.apply(&event(
+            r#"{"type":"sitemap_published","job_id":"j","count":0,"url_message_id":"m2","incomplete":true}"#,
+        ));
+        // A complete one afterwards does not make up for it.
+        a.apply(&sitemap_published("m3", 0));
+        let restored: JobAccounting =
+            serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
+        for a in [a, restored] {
+            assert!(!a.stale_pages().is_stale("https://e.test/unfound"));
+            assert!(a.stale_pages().is_stale("https://e.test/old"));
+        }
+    }
+
+    /// The lists survive a restart, stay bounded, and an incomplete one
+    /// keeps the documents it cannot name.
+    #[test]
+    fn the_failed_pages_are_persisted_and_bounded() {
+        let mut a = after_pages(20_000);
+        a.apply(&page_failed(
+            "f",
+            "https://e.test/private",
+            Some(403),
+            "HTTP 403",
+        ));
+        let restored: JobAccounting =
+            serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
+        assert_eq!(restored.stale_pages(), a.stale_pages());
+        assert!(!restored.stale_pages().is_stale("https://e.test/private"));
+        assert!(!restored.stale_pages().keeps_unfound());
+
+        for i in 0..1_500 {
+            a.apply(&page_failed(
+                &format!("f{i}"),
+                &format!("https://e.test/private/{i}"),
+                Some(403),
+                "HTTP 403",
+            ));
+        }
+        assert_eq!(a.unreached_urls.urls.len(), MAX_LISTED_URLS);
+        assert!(a.stale_pages().is_nothing());
+
+        let mut long = UrlList::default();
+        for i in 0..200 {
+            long.insert(&format!("https://e.test/{i}/{}", "x".repeat(1_000)));
+        }
+        assert!(long.overflowed && long.bytes <= MAX_LISTED_BYTES);
+    }
+
+    /// A snapshot written before the lists existed has failures it cannot
+    /// name.
+    #[test]
+    fn a_snapshot_without_the_failed_pages_keeps_everything() {
+        for old in [
+            serde_json::json!({"pages_crawled_ok": 50, "pages_failed": 1,
+                               "content_outcomes": 50, "documents_indexed": 50}),
+            serde_json::json!({"pages_crawled_ok": 50, "content_outcomes": 50,
+                               "documents_indexed": 49}),
+            // Written before the refused pages were told apart.
+            serde_json::json!({"pages_crawled_ok": 50, "pages_failed": 1,
+                               "pages_unreached": 1, "content_outcomes": 50,
+                               "documents_indexed": 50}),
+        ] {
+            let a: JobAccounting = serde_json::from_value(old).unwrap();
+            assert!(a.stale_pages().is_nothing());
+        }
+    }
+
     /// A page's AI usage is added once, even when its event is redelivered.
     #[test]
     fn ai_usage_sums_per_page_and_dedupes_redeliveries() {
@@ -546,6 +896,7 @@ mod tests {
             count,
             url_message_id: id.into(),
             timestamp: 0,
+            incomplete: false,
         }
     }
 

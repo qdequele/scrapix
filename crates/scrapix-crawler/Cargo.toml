@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 scrapix-core = { path = "../scrapix-core" }
+# Parsing pages with their nesting bounded
+scrapix-parser = { path = "../scrapix-parser" }
 
 tokio = { workspace = true }
 async-trait = { workspace = true }

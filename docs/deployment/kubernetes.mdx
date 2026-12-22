@@ -117,7 +117,7 @@ Optimized for Scaleway with KEDA autoscaling, Ingress, cert-manager, and node po
 | Service | Trigger | Threshold | Min | Max |
 |---------|---------|-----------|-----|-----|
 | Crawler | Kafka lag on `scrapix.urls.processing` | 100 messages | 0 | 20 |
-| Content | Kafka lag on `scrapix.pages.raw` | 100 messages | 0 | 10 |
+| Content | Kafka lag on `scrapix.pages.raw`, and on `scrapix.pages.waiting` | 100 messages, 1000 messages | 0 | 10 |
 | Frontier | Kafka lag on `scrapix.urls.frontier` | 500 messages | 0 | 3 |
 
 ```bash

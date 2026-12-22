@@ -47,6 +47,7 @@ pub mod auth;
 pub(crate) mod batch;
 pub mod billing;
 pub mod completion;
+pub(crate) mod crawl_spend;
 pub(crate) mod diagnostics;
 pub mod documents;
 pub(crate) mod engine_jobs;
@@ -112,8 +113,7 @@ use scrapix_ai::{
 };
 use scrapix_core::browser::{Action, RequestCookie};
 use scrapix_core::{
-    ConcurrencyConfig, CrawlConfig, CrawlUrl, CrawlerType, FeaturesConfig, JobSpec, JobState,
-    JobStatus,
+    ConcurrencyConfig, CrawlConfig, CrawlUrl, CrawlerType, JobSpec, JobState, JobStatus,
 };
 use scrapix_crawler::{
     is_non_page_url, CdpRenderer, CdpRendererBuilder, HttpFetcher, HttpFetcherBuilder, PageOptions,
@@ -133,6 +133,7 @@ use scrapix_queue::{
 };
 
 use completion::{finalize_decision, Finalize};
+use crawl_spend::PageCharge;
 use scrapix_storage::clickhouse::{
     AiUsageBatcher, AiUsageEvent as ClickHouseAiUsageEvent, ClickHouseStorage,
     JobEvent as ClickHouseJobEvent, JobEventBatcher, PageEvent as ClickHousePageEvent,
@@ -310,6 +311,12 @@ struct CrawlState {
     /// job creation (or startup recovery) until the job is terminal; it is
     /// freed then (and whenever the job itself is evicted).
     accounting: RwLock<HashMap<String, JobAccounting>>,
+    /// The usage each running crawl already reported (hosted only),
+    /// persisted with its accounting and freed with it.
+    usage: parking_lot::Mutex<HashMap<String, crawl_spend::UsageLedger>>,
+    /// Final accounting snapshots of terminal jobs whose usage is still to
+    /// be recorded: persisted by the flush that records it, before it does.
+    terminal_accounting: parking_lot::Mutex<HashMap<String, serde_json::Value>>,
     /// Start of the current uninterrupted balanced streak per Running job
     /// (completion grace period).
     balanced_since: RwLock<HashMap<String, std::time::Instant>>,
@@ -344,6 +351,72 @@ struct CrawlState {
     /// Wakes the flush loop as soon as a terminal write gated on Lab events
     /// becomes owed, instead of waiting for its next tick.
     terminal_flush_wake: tokio::sync::Notify,
+    /// Replace jobs whose cleanup is running: never the same job twice, never
+    /// two on one index, and a bound on how many run at once.
+    finalizing: parking_lot::Mutex<HashMap<String, RunningCleanup>>,
+    /// The tasks of `finalizing`, so that shutdown can stop them.
+    finalize_tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
+}
+
+/// What a running Replace cleanup holds.
+struct RunningCleanup {
+    project: Option<String>,
+    index: TargetIndex,
+}
+
+/// The index a crawl writes to. `url` is `None` when it is not known.
+#[derive(Debug, Clone)]
+struct TargetIndex {
+    url: Option<String>,
+    index_uid: String,
+}
+
+impl TargetIndex {
+    fn of(job: &JobState) -> Self {
+        let url = job.swap_meilisearch_url.as_deref().or_else(|| {
+            let config = job.config.as_ref()?;
+            config.get("meilisearch")?.get("url")?.as_str()
+        });
+        Self {
+            url: url.map(|url| {
+                // One spelling per address: host case, default port.
+                let url = url::Url::parse(url).map_or_else(|_| url.to_string(), String::from);
+                url.trim_end_matches('/').to_string()
+            }),
+            index_uid: job.index_uid.clone(),
+        }
+    }
+
+    /// An unknown address may be any.
+    fn may_be(&self, other: &Self) -> bool {
+        self.index_uid == other.index_uid
+            && (self.url.is_none() || other.url.is_none() || self.url == other.url)
+    }
+}
+
+/// How often a Replace cleanup that waits for its Meilisearch looks whether it
+/// must stop (it also does each time an answer arrives).
+const CLEANUP_STOP_CHECK_EVERY: Duration = Duration::from_millis(100);
+/// Replace cleanups running at once, for all projects together. They mostly
+/// wait for a Meilisearch, so the bound only has to be out of reach of one
+/// team's projects.
+const MAX_REPLACE_CLEANUPS: usize = 64;
+/// Replace cleanups running at once for one project.
+const MAX_REPLACE_CLEANUPS_PER_PROJECT: usize = 2;
+/// Time a job's whole Replace cleanup may take.
+const REPLACE_CLEANUP_DEADLINE: Duration = Duration::from_secs(15 * 60);
+
+/// A job's entry in `CrawlState::finalizing`, removed on drop (a panic or an
+/// aborted task included).
+struct FinalizingJob {
+    state: Arc<AppState>,
+    job_id: String,
+}
+
+impl Drop for FinalizingJob {
+    fn drop(&mut self) {
+        self.state.crawl.finalizing.lock().remove(&self.job_id);
+    }
 }
 
 /// Diagnostics: errors, domain stats, service health
@@ -545,6 +618,8 @@ impl AppState {
                 job_last_activity: RwLock::new(HashMap::new()),
                 dirty_jobs: RwLock::new(HashSet::new()),
                 accounting: RwLock::new(HashMap::new()),
+                usage: parking_lot::Mutex::new(HashMap::new()),
+                terminal_accounting: parking_lot::Mutex::new(HashMap::new()),
                 balanced_since: RwLock::new(HashMap::new()),
                 pending_acks: parking_lot::Mutex::new(Vec::new()),
                 terminal_pending: RwLock::new(HashMap::new()),
@@ -554,6 +629,8 @@ impl AppState {
                 control_republished: parking_lot::Mutex::new(HashMap::new()),
                 pending_lab_events: parking_lot::Mutex::new(HashMap::new()),
                 terminal_flush_wake: tokio::sync::Notify::new(),
+                finalizing: parking_lot::Mutex::new(HashMap::new()),
+                finalize_tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
             },
             diagnostics: DiagnosticsState {
                 recent_errors: RwLock::new(VecDeque::with_capacity(1000)),
@@ -643,24 +720,131 @@ impl AppState {
         job
     }
 
-    /// Serialized accounting of the given jobs (those that still have one),
-    /// for the job-store flush.
-    fn accounting_snapshots(&self, job_ids: &[String]) -> Vec<(String, serde_json::Value)> {
-        let accs = self.crawl.accounting.read();
-        job_ids
-            .iter()
-            .filter_map(|id| {
-                let v = serde_json::to_value(accs.get(id)?).ok()?;
-                Some((id.clone(), v))
+    /// Recover the work accounting of running/paused jobs (R5) and the usage
+    /// they already reported. The per-page seen-sets are not persisted, so
+    /// redelivered events after a restart are not deduplicated against
+    /// pre-restart ones. Returns how many jobs have an accounting.
+    async fn recover_accounting(&self, store: &dyn job_store::JobStore) -> usize {
+        let persisted: HashMap<String, serde_json::Value> = store
+            .load_active_job_accounting()
+            .await
+            .into_iter()
+            .collect();
+        let restored = {
+            let jobs = self.crawl.jobs.read();
+            let mut accs = self.crawl.accounting.write();
+            for job in jobs.values() {
+                if !matches!(job.status, JobStatus::Running | JobStatus::Paused) {
+                    continue;
+                }
+                accs.insert(
+                    job.job_id.clone(),
+                    restore_accounting(job, persisted.get(&job.job_id)),
+                );
+            }
+            accs.len()
+        };
+        // Normally persisted already, unless the API stopped before.
+        let active: Vec<String> = self.crawl.accounting.read().keys().cloned().collect();
+        for job_id in &active {
+            self.mark_overlapping_runs(job_id);
+        }
+        for (job_id, accounting) in &persisted {
+            self.restore_usage(job_id, accounting);
+        }
+        restored
+    }
+
+    /// The unfinished crawls of the same start URLs into the same index as
+    /// `job_id`.
+    fn overlapping_runs(&self, job_id: &str) -> Vec<JobState> {
+        let scope = |j: &JobState| scrapix_core::CrawlScope::from_start_urls(&j.start_urls);
+        let crawls = |j: &JobState| {
+            !is_terminal(&j.status)
+                && job_kind::JobKind::of(j).is_pipeline()
+                && !j.start_urls.is_empty()
+        };
+        let jobs = self.crawl.jobs.read();
+        let Some(job) = jobs.get(job_id).filter(|j| crawls(j)) else {
+            return Vec::new();
+        };
+        let (index, own_scope) = (TargetIndex::of(job), scope(job));
+        jobs.values()
+            .filter(|j| {
+                j.job_id != job_id
+                    && crawls(j)
+                    && index.may_be(&TargetIndex::of(j))
+                    && scope(j).id() == own_scope.id()
             })
+            .cloned()
             .collect()
+    }
+
+    /// Mark `job_id` and the runs it overlaps: what one of them did not index
+    /// may be the other's, so none may delete documents. Called once the job
+    /// has its accounting, start URLs and target, before any of its pages can
+    /// be indexed: of two jobs created at once, the last one here sees the
+    /// other. A cleanup of a job that is over does not count: it stops by
+    /// itself ([`Self::cleanup_stop`]).
+    fn mark_overlapping_runs(&self, job_id: &str) {
+        let others: Vec<String> = self
+            .overlapping_runs(job_id)
+            .into_iter()
+            .map(|j| j.job_id)
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        info!(job_id = %job_id, others = ?others, "Crawls of the same start URLs into one index overlap");
+        let mut accs = self.crawl.accounting.write();
+        let mut dirty = self.crawl.dirty_jobs.write();
+        for id in others.iter().map(String::as_str).chain([job_id]) {
+            if let Some(acc) = accs.get_mut(id) {
+                acc.overlapped = true;
+                dirty.insert(id.to_string());
+            }
+        }
+    }
+
+    /// Whether another run overlapped `job_id` (see
+    /// [`Self::mark_overlapping_runs`]).
+    fn is_overlapped(&self, job_id: &str) -> bool {
+        let accs = self.crawl.accounting.read();
+        accs.get(job_id).is_some_and(|acc| acc.overlapped)
+    }
+
+    /// The warning of an overlapped Replace run. The overlap may come after a
+    /// deletion was sent, so it does not say that the documents were kept. It
+    /// names the paused runs of its project: they hold the cleanup back until
+    /// someone ends them.
+    fn overlap_warning(&self, job_id: &str) -> String {
+        let project = self.get_job(job_id).and_then(|j| j.project_id);
+        let mut paused: Vec<String> = self
+            .overlapping_runs(job_id)
+            .into_iter()
+            .filter(|j| j.status == JobStatus::Paused && j.project_id == project)
+            .map(|j| format!("job {} is paused", j.job_id))
+            .collect();
+        paused.sort();
+        let mut warning = "Replace: documents of earlier runs may remain, because another crawl \
+                           of the same start URLs into this index ran at the same time"
+            .to_string();
+        if !paused.is_empty() {
+            warning.push_str(&format!(
+                " ({}: resume or cancel it, or the next runs will not delete them)",
+                paused.join(", ")
+            ));
+        }
+        warning
     }
 
     /// Drop the per-job tracking state (accounting incl. its seen-sets,
     /// balanced streak, last activity) of a job that is terminal or evicted.
     fn forget_job_tracking(&self, job_id: &str) {
         self.crawl.paused_since.lock().remove(job_id);
+        // The accounting first: a snapshot never lacks the ledger it needs.
         self.crawl.accounting.write().remove(job_id);
+        self.crawl.usage.lock().remove(job_id);
         self.crawl.balanced_since.write().remove(job_id);
         self.crawl.job_last_activity.write().remove(job_id);
     }
@@ -727,6 +911,9 @@ impl AppState {
     /// A job just became terminal (completed/failed): write it through to
     /// the job store immediately and free its per-job tracking state.
     fn on_terminal(&self, job_id: &str, updated: Option<JobState>) {
+        // An uncharged job still owes the reports it made while it ran.
+        let project = updated.as_ref().and_then(|j| j.project_id.as_ref());
+        self.settle_usage(job_id, project, None);
         self.forget_job_tracking(job_id);
         match updated {
             Some(snapshot) => self.write_terminal(snapshot),
@@ -953,10 +1140,9 @@ impl AppState {
     /// (which alone schedules the email), and tell the pipeline to release
     /// the job's state.
     ///
-    /// The decision is re-validated against the job's current state first:
-    /// decisions are computed for all jobs up front and finalized one after
-    /// the other, so an earlier slow Replace cleanup can make a later
-    /// decision stale before its own destructive cleanup.
+    /// The decision is re-validated against the job's current state first,
+    /// and for as long as the Replace cleanup runs: the job may be cancelled,
+    /// paused, overlapped or have new work by then.
     ///
     /// `now` is the re-validation time (the loop passes `Instant::now()`).
     async fn finalize_job(&self, job_id: &str, decision: Finalize, now: std::time::Instant) {
@@ -1024,9 +1210,22 @@ impl AppState {
                     acc.pages_failed
                 ))
             }
-            Finalize::Complete => match replace_cleanup(&job, acc.documents_indexed).await {
-                Ok(cleanup) => {
+            Finalize::Complete => match within_deadline(
+                REPLACE_CLEANUP_DEADLINE,
+                replace_cleanup(&job, &acc, || self.cleanup_stop(job_id, &acc)),
+            )
+            .await
+            {
+                Ok(None) => {
+                    debug!(job_id = %job_id, "Job changed during its Replace cleanup, not completing it");
+                    self.crawl.balanced_since.write().remove(job_id);
+                    return;
+                }
+                Ok(Some(cleanup)) => {
                     context.documents_failed = cleanup.documents_failed;
+                    if let Some(warning) = cleanup.warning {
+                        self.warn_job(job_id, warning);
+                    }
                     CrawlEvent::JobCompleted {
                         job_id: job_id.to_string(),
                         account_id: job.project_id.clone(),
@@ -1047,14 +1246,9 @@ impl AppState {
 
         // R-20: a stalled job still pays for the pages it crawled (the old
         // idle detector completed, and so billed, such jobs). A Replace
-        // cleanup failure stays unbilled, as before. Charged by
-        // process_event, before the terminal write.
-        context.failed_charge = (decision == Finalize::FailStalled).then(|| PageCharge {
-            pages_http: acc.pages_crawled_ok.saturating_sub(acc.pages_browser),
-            pages_browser: acc.pages_browser,
-            pages_ai: acc.pages_ai,
-            pages_ocr: acc.pages_ocr,
-        });
+        // cleanup failure is not charged beyond what the job reported while
+        // it ran. Charged by process_event, before the terminal write.
+        context.failed_charge = (decision == Finalize::FailStalled).then(|| PageCharge::from(&acc));
 
         info!(job_id = %job_id, ?decision, "Finalizing job from work accounting");
         // The terminal transition is atomic in process_event: if the job was
@@ -1073,23 +1267,75 @@ impl AppState {
         self.publish_control(job_id, JobAction::Finish);
     }
 
+    /// Why the Replace cleanup of `job_id`, decided on `acc`, must stop now.
+    fn cleanup_stop(&self, job_id: &str, acc: &JobAccounting) -> Option<CleanupStop> {
+        if !self.still_complete(job_id, acc) {
+            Some(CleanupStop::Changed)
+        } else if self.is_overlapped(job_id) {
+            Some(CleanupStop::Overlapped(self.overlap_warning(job_id)))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `job_id` is still running with the outcomes of `acc`.
+    fn still_complete(&self, job_id: &str, acc: &JobAccounting) -> bool {
+        let running = self
+            .crawl
+            .jobs
+            .read()
+            .get(job_id)
+            .is_some_and(|j| matches!(j.status, JobStatus::Running));
+        running
+            && self.crawl.accounting.read().get(job_id).is_some_and(|now| {
+                now.is_balanced()
+                    && now.crawl_outcomes == acc.crawl_outcomes
+                    && now.content_outcomes == acc.content_outcomes
+            })
+    }
+
+    /// Add a warning to a job that is about to complete, whatever the number
+    /// it already has.
+    fn warn_job(&self, job_id: &str, message: String) {
+        self.update_job(job_id, |j| {
+            if !is_terminal(&j.status) && !j.warnings.contains(&message) {
+                j.warnings.push(message.clone());
+            }
+        });
+        self.broadcast_event(
+            job_id,
+            CrawlEvent::JobWarning {
+                job_id: job_id.to_string(),
+                message,
+                timestamp: chrono::Utc::now().timestamp_millis(),
+            },
+        );
+    }
+
     /// One pass of the completion loop. It serves every job of every
     /// tenant, so a panic in one step is contained: the job being finalized
     /// is failed (it would panic again on each pass) and the loop goes on.
-    async fn completion_pass(&self) {
+    ///
+    /// Completing a Replace job waits for its Meilisearch: that runs in a
+    /// task of its own, so the pass never waits for one.
+    async fn completion_pass(self: &Arc<Self>) {
+        {
+            let mut tasks = self.crawl.finalize_tasks.lock();
+            while tasks.try_join_next().is_some() {}
+        }
         let decisions = survive_panic("completion decisions", async {
             self.completion_decisions(std::time::Instant::now())
         })
         .await
         .unwrap_or_default();
         for (job_id, decision) in decisions {
-            let finalized = survive_panic(
-                &job_id,
-                self.finalize_job(&job_id, decision, std::time::Instant::now()),
-            )
-            .await;
-            if finalized.is_none() {
-                survive_panic(&job_id, async { self.fail_after_panic(&job_id) }).await;
+            if self.crawl.finalizing.lock().contains_key(&job_id) {
+                continue;
+            }
+            if decision == Finalize::Complete && self.waits_for_cleanup(&job_id) {
+                self.spawn_finalization(job_id, decision);
+            } else {
+                self.finalize_contained(&job_id, decision).await;
             }
         }
         survive_panic("job self-healing", async {
@@ -1098,8 +1344,78 @@ impl AppState {
         .await;
     }
 
-    /// End a job whose finalization panicked. Nothing is charged, as for any
-    /// other failure on the engine's side.
+    /// `finalize_job`, failing the job if it panics.
+    async fn finalize_contained(&self, job_id: &str, decision: Finalize) {
+        let finalized = survive_panic(
+            job_id,
+            self.finalize_job(job_id, decision, std::time::Instant::now()),
+        )
+        .await;
+        if finalized.is_none() {
+            survive_panic(job_id, async { self.fail_after_panic(job_id) }).await;
+        }
+    }
+
+    /// Whether completing `job_id` waits for its Meilisearch. An overlapped
+    /// run deletes nothing, so it needs neither a wait nor a cleanup slot.
+    fn waits_for_cleanup(&self, job_id: &str) -> bool {
+        if self.is_overlapped(job_id) {
+            return false;
+        }
+        self.crawl
+            .jobs
+            .read()
+            .get(job_id)
+            .is_some_and(|j| j.swap_meilisearch_url.is_some())
+    }
+
+    /// Finalize a job in its own task. Past the bounds nothing happens: the
+    /// job stays balanced and a later pass takes it.
+    fn spawn_finalization(self: &Arc<Self>, job_id: String, decision: Finalize) {
+        let Some(entry) = self.start_finalizing(&job_id) else {
+            debug!(job_id = %job_id, "Waiting for a Replace cleanup slot");
+            return;
+        };
+        self.crawl.finalize_tasks.lock().spawn(async move {
+            entry
+                .state
+                .finalize_contained(&entry.job_id, decision)
+                .await;
+        });
+    }
+
+    fn start_finalizing(self: &Arc<Self>, job_id: &str) -> Option<FinalizingJob> {
+        let job = self.get_job(job_id)?;
+        let index = TargetIndex::of(&job);
+        let project = job.project_id;
+        let mut finalizing = self.crawl.finalizing.lock();
+        let of_project = finalizing.values().filter(|c| c.project == project).count();
+        if finalizing.contains_key(job_id)
+            || finalizing.values().any(|c| c.index.may_be(&index))
+            || finalizing.len() >= MAX_REPLACE_CLEANUPS
+            // Standalone jobs have no project: they are all the operator's.
+            || (project.is_some() && of_project >= MAX_REPLACE_CLEANUPS_PER_PROJECT)
+        {
+            return None;
+        }
+        finalizing.insert(job_id.to_string(), RunningCleanup { project, index });
+        Some(FinalizingJob {
+            state: self.clone(),
+            job_id: job_id.to_string(),
+        })
+    }
+
+    /// Stop the finalizations in progress (shutdown). Their only waits are
+    /// in the Replace cleanup, before the job's terminal event, so a stopped
+    /// job is still running in the store and is finalized after the restart;
+    /// repeating the cleanup is harmless.
+    async fn stop_finalizations(&self) {
+        let mut tasks = std::mem::take(&mut *self.crawl.finalize_tasks.lock());
+        tasks.shutdown().await;
+    }
+
+    /// End a job whose finalization panicked. Nothing more is charged, as for
+    /// any other failure on the engine's side.
     fn fail_after_panic(&self, job_id: &str) {
         let Some(job) = self.get_job(job_id) else {
             return;
@@ -1317,10 +1633,12 @@ impl AppState {
         self.bill_job(
             job_id,
             snapshot.project_id.as_ref(),
-            pages_http,
-            pages_browser,
-            pages_ai,
-            pages_ocr,
+            PageCharge {
+                pages_http,
+                pages_browser,
+                pages_ai,
+                pages_ocr,
+            },
         );
         // The job's one lifecycle event (the Lab emails the account), owed
         // before the terminal write like completed/failed. The status was
@@ -1421,29 +1739,20 @@ impl AppState {
         Ok(j.clone())
     }
 
-    /// Report the crawled pages of a finished job: owes its crawl usage event
-    /// (deterministic id, one per job) to the job's terminal write, so it
-    /// must be called before `write_terminal`. The event carries raw units,
-    /// which the Lab prices (AI-enriched and OCR'd pages are counted; the
-    /// project's AI gateway meters their tokens). The single billing path
-    /// for terminal jobs.
+    /// Charge a finished job for its crawled pages, less those it already
+    /// reported while running: owes the usage event to the job's terminal
+    /// write (`settle_usage`), so it must be called before `write_terminal`.
+    /// The event carries raw units, which the Lab prices (AI-enriched and
+    /// OCR'd pages are counted; the project's AI gateway meters their
+    /// tokens). The single billing path for terminal jobs.
     /// D4/R4: units count what was actually delivered, not the job's static
     /// config — `pages_http`/`pages_browser` split the crawled-ok page count
     /// by whether each page was actually rendered with a browser
     /// (`PageCrawled.js_rendered`), `pages_ai` counts only pages that were
     /// actually AI-enriched (`DocumentIndexed.ai_enriched`), and `pages_ocr`
     /// counts OCR'd document pages (`DocumentIndexed.ocr_pages`).
-    fn bill_job(
-        &self,
-        job_id: &str,
-        account_id: Option<&String>,
-        pages_http: u64,
-        pages_browser: u64,
-        pages_ai: u64,
-        pages_ocr: u64,
-    ) {
-        let total_pages = pages_http + pages_browser;
-        if total_pages == 0 || !self.is_pipeline_job(job_id) {
+    fn bill_job(&self, job_id: &str, account_id: Option<&String>, charge: PageCharge) {
+        if charge.pages() == 0 || !self.is_pipeline_job(job_id) {
             return;
         }
         self.diagnostics
@@ -1451,44 +1760,8 @@ impl AppState {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.diagnostics
             .pages_billed
-            .fetch_add(total_pages, std::sync::atomic::Ordering::Relaxed);
-
-        let (Some(_), Some(acct_id)) = (self.lab.as_ref(), account_id) else {
-            return;
-        };
-        let description = if pages_ocr > 0 {
-            format!(
-                "Job {} ({} http + {} browser pages, {} AI-enriched, {} OCR pages)",
-                job_id, pages_http, pages_browser, pages_ai, pages_ocr
-            )
-        } else {
-            format!(
-                "Job {} ({} http + {} browser pages, {} AI-enriched)",
-                job_id, pages_http, pages_browser, pages_ai
-            )
-        };
-        // The job's enabled features (persisted config): they set the
-        // per-page feature surcharge, reported as `feature_pages`.
-        let features = {
-            let jobs = self.crawl.jobs.read();
-            jobs.get(job_id)
-                .and_then(|j| j.config.as_ref())
-                .and_then(|cfg| {
-                    cfg.get("features")
-                        .and_then(|v| serde_json::from_value::<FeaturesConfig>(v.clone()).ok())
-                })
-                .unwrap_or_default()
-        };
-        let feature_pages = total_pages.saturating_mul(usage_units::page_feature_count(&features));
-        let units = serde_json::json!({
-            "pages_http": pages_http,
-            "pages_browser": pages_browser,
-            "pages_ai": pages_ai,
-            "pages_ocr": pages_ocr,
-            "feature_pages": feature_pages,
-        });
-        let event = lab_events::LabEvent::crawl_final_usage(job_id, acct_id, units, description);
-        self.owe_lab_event(job_id, event);
+            .fetch_add(charge.pages(), std::sync::atomic::Ordering::Relaxed);
+        self.settle_usage(job_id, account_id, Some(charge));
     }
 
     /// Atomically apply the state change of a terminal event: check and set
@@ -1613,7 +1886,7 @@ impl AppState {
                 .filter(|j| !is_terminal(&j.status))
                 .collect()
         };
-        let accounting = if self.accounting_persisted() {
+        let mut accounting = if self.accounting_persisted() {
             self.accounting_snapshots(&dirty_ids)
         } else {
             Vec::new()
@@ -1625,6 +1898,16 @@ impl AppState {
             .drain()
             .map(|(_, j)| j)
             .collect();
+        // The final accounting of those jobs replaces an earlier snapshot.
+        {
+            let mut finals = self.crawl.terminal_accounting.lock();
+            for job in &terminal {
+                if let Some(value) = finals.remove(&job.job_id) {
+                    accounting.retain(|(id, _)| *id != job.job_id);
+                    accounting.push((job.job_id.clone(), value));
+                }
+            }
+        }
         FlushBatch {
             acks,
             dirty_ids,
@@ -1658,6 +1941,7 @@ impl AppState {
             acks,
             dirty_ids,
             terminal,
+            accounting: snapshots,
             ..
         } = batch;
         let mut owed = self.crawl.terminal_pending.write();
@@ -1697,6 +1981,14 @@ impl AppState {
                 }
             }
             AccountingFlush::Retry => {
+                {
+                    let mut finals = self.crawl.terminal_accounting.lock();
+                    for (id, value) in snapshots {
+                        if terminal.iter().any(|j| j.job_id == id) {
+                            finals.entry(id).or_insert(value);
+                        }
+                    }
+                }
                 for j in terminal {
                     owed.entry(j.job_id.clone()).or_insert(j);
                 }
@@ -1750,7 +2042,11 @@ impl AppState {
 
     /// Flush dirty job counters, accounting and owed terminal writes to the
     /// job store, then release the acks of the events they cover.
+    ///
+    /// The usage reports of running crawls are made here and recorded only
+    /// once the accounting that holds them is durable.
     async fn flush_to_db(&self, store: &dyn job_store::JobStore) {
+        self.report_running_usage(std::time::Instant::now());
         let batch = self.begin_flush();
         if !batch.snapshots.is_empty() {
             if let Err(e) = store.flush_job_counters(&batch.snapshots).await {
@@ -1763,6 +2059,14 @@ impl AppState {
         };
         let mut failed_terminal = HashSet::new();
         if accounting == AccountingFlush::Ok {
+            // Terminal jobs record theirs below, with their other events.
+            let running: Vec<_> = batch
+                .accounting
+                .iter()
+                .filter(|(id, _)| !batch.terminal.iter().any(|j| j.job_id == *id))
+                .cloned()
+                .collect();
+            self.record_running_usage(&running).await;
             for job in &batch.terminal {
                 // The job's Lab events (charge, lifecycle email) must be in
                 // the outbox before its terminal status is persisted. A
@@ -2150,10 +2454,12 @@ impl AppState {
                 self.bill_job(
                     job_id,
                     account_id.as_ref(),
-                    pages_http,
-                    pages_browser,
-                    pages_ai,
-                    pages_ocr,
+                    PageCharge {
+                        pages_http,
+                        pages_browser,
+                        pages_ai,
+                        pages_ocr,
+                    },
                 );
                 // Only now, with the charge and the email owed: persist.
                 self.on_terminal(job_id, terminal_snapshot);
@@ -2167,17 +2473,10 @@ impl AppState {
                     .map(|j| (j.pages_crawled, j.project_id.clone(), j.index_uid.clone()))
                     .unwrap_or((0, None, String::new()));
 
-                // A stalled job's charge (`finalize_job`), only when this
+                // The charge of a stalled or stopped job, only when this
                 // event is the one that made the job terminal.
                 if let (Some(c), Some(_)) = (failed_charge, terminal_snapshot.as_ref()) {
-                    self.bill_job(
-                        job_id,
-                        account_id.as_ref(),
-                        c.pages_http,
-                        c.pages_browser,
-                        c.pages_ai,
-                        c.pages_ocr,
-                    );
+                    self.bill_job(job_id, account_id.as_ref(), c);
                 }
 
                 // Queue the job failure event (the Lab emails the account).
@@ -2322,21 +2621,12 @@ fn job_cancelled_payload(
 /// event itself (other callers pass the default).
 #[derive(Debug, Clone, Default)]
 struct TerminalContext {
-    /// A stalled job's charge (`JobFailed` only).
+    /// The charge of a stalled or stopped job (`JobFailed` only).
     failed_charge: Option<PageCharge>,
     /// Why the job failed (`JobFailed` only), for the `job.failed` reason.
     failure: Option<lab_events::JobFailure>,
     /// Documents Meilisearch refused (`JobCompleted` of a Replace crawl).
     documents_failed: Option<u64>,
-}
-
-/// The pages a terminal job is charged for (see `AppState::bill_job`).
-#[derive(Debug, Clone, Copy)]
-struct PageCharge {
-    pages_http: u64,
-    pages_browser: u64,
-    pages_ai: u64,
-    pages_ocr: u64,
 }
 
 /// Result of the atomic terminal check-and-set.
@@ -2514,16 +2804,40 @@ fn crawl_event_to_ai_usage(
     })
 }
 
-/// Replace-strategy post-crawl cleanup, run only on true completion (R5):
-/// delete stale documents from previous crawls and return the pages
-/// indexed, checked against this job's documents in Meilisearch. Non-Replace jobs return `documents_indexed`
-/// unchanged. `Err` carries the job failure message.
+/// Why a Replace cleanup stops before its end.
+#[derive(Debug)]
+enum CleanupStop {
+    /// The job is over, paused or has new work: it does not complete now.
+    Changed,
+    /// Another run of the crawl overlapped it (the job's warning): it
+    /// completes and deletes nothing more.
+    Overlapped(String),
+}
+
 /// What a successful Replace cleanup verified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CleanupOutcome {
     documents_indexed: u64,
     /// Documents Meilisearch refused (failed tasks), when they could be read.
     documents_failed: Option<u64>,
+    /// Why documents of earlier runs were or may be left, for the job's
+    /// warnings.
+    warning: Option<String>,
+}
+
+/// Run a Replace cleanup for at most `deadline`.
+async fn within_deadline<T>(
+    deadline: Duration,
+    cleanup: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(deadline, cleanup)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "Stale document cleanup failed: not finished after {}s",
+                deadline.as_secs()
+            ))
+        })
 }
 
 /// Run `step`, turning a panic into `None` and an error log (the panic
@@ -2539,77 +2853,102 @@ async fn survive_panic<T>(what: &str, step: impl std::future::Future<Output = T>
     }
 }
 
-async fn replace_cleanup(job: &JobState, documents_indexed: u64) -> Result<CleanupOutcome, String> {
-    let Some(ref replace_url) = job.swap_meilisearch_url else {
-        return Ok(CleanupOutcome {
-            documents_indexed,
-            documents_failed: None,
-        });
+/// Replace-strategy post-crawl cleanup, run only on true completion (R5):
+/// [`verify_and_delete`], unless `stop` says otherwise. `None` when the job
+/// must not complete. Non-Replace jobs return the accounted count unchanged.
+/// `Err` carries the job failure message.
+///
+/// `stop` is asked first, before anything waits, then each time the cleanup
+/// goes on, so no request to Meilisearch follows a reason to stop. (What was
+/// already sent runs before any document of a new crawl, since Meilisearch
+/// handles its tasks in order.)
+async fn replace_cleanup(
+    job: &JobState,
+    acc: &JobAccounting,
+    stop: impl Fn() -> Option<CleanupStop>,
+) -> Result<Option<CleanupOutcome>, String> {
+    let accounted = CleanupOutcome {
+        documents_indexed: acc.documents_indexed,
+        documents_failed: None,
+        warning: None,
     };
+    let Some(ref replace_url) = job.swap_meilisearch_url else {
+        return Ok(Some(accounted));
+    };
+    let mut check = tokio::time::interval(CLEANUP_STOP_CHECK_EVERY);
+    let stopped = std::future::poll_fn(|cx| {
+        // Wakes the task for the next check.
+        while check.poll_tick(cx).is_ready() {}
+        stop().map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+    });
+    tokio::select! {
+        biased; // `stop` before each step of the cleanup
+        reason = stopped => match reason {
+            CleanupStop::Changed => Ok(None),
+            CleanupStop::Overlapped(warning) => {
+                warn!(job_id = %job.job_id, index = %job.index_uid, warning = %warning, "Stopping the cleanup of earlier runs");
+                Ok(Some(CleanupOutcome { warning: Some(warning), ..accounted }))
+            }
+        },
+        outcome = verify_and_delete(job, acc, replace_url) => outcome.map(Some),
+    }
+}
+
+/// Delete the stale documents of previous crawls and return the pages
+/// indexed, checked against this job's documents in Meilisearch.
+///
+/// The new documents are checked before the old ones are deleted, and a
+/// document is only deleted when this run is sure of it: see
+/// [`JobAccounting::stale_pages`].
+async fn verify_and_delete(
+    job: &JobState,
+    acc: &JobAccounting,
+    replace_url: &str,
+) -> Result<CleanupOutcome, String> {
+    use scrapix_storage::meilisearch::MeilisearchStorage;
+
+    let documents_indexed = acc.documents_indexed;
     let ms_key = job.swap_meilisearch_api_key.as_deref();
     let job_id = &job.job_id;
     let index_uid = &job.index_uid;
-
-    info!(
-        job_id = %job_id,
-        index = %index_uid,
-        meilisearch_url = %replace_url,
-        has_api_key = ms_key.is_some_and(|k| !k.is_empty()),
-        "Deleting stale documents before completing Replace job"
-    );
-
-    // Only this crawl's documents: other crawls may share the index.
-    let scope = scrapix_core::CrawlScope::from_start_urls(&job.start_urls);
-    if let Err(e) = scrapix_storage::meilisearch::MeilisearchStorage::delete_stale_documents(
-        replace_url,
-        ms_key,
-        index_uid,
-        job_id,
-        &scope,
-    )
-    .await
-    {
+    let failure = |e: scrapix_core::ScrapixError| {
         error!(
             job_id = %job_id,
             error = %e,
             index = %index_uid,
             "Stale document cleanup failed, marking job as failed"
         );
-        return Err(format!("Stale document cleanup failed: {}", e));
-    }
+        format!("Stale document cleanup failed: {}", e)
+    };
+
     info!(
         job_id = %job_id,
         index = %index_uid,
-        "Stale document cleanup completed successfully"
+        meilisearch_url = %replace_url,
+        has_api_key = ms_key.is_some_and(|k| !k.is_empty()),
+        "Checking the new documents before completing Replace job"
     );
+    MeilisearchStorage::prepare_stale_cleanup(replace_url, ms_key, index_uid)
+        .await
+        .map_err(failure)?;
 
     // The accounted count is pages Meilisearch accepted (enqueued); a
     // task can still fail afterwards. Lower it to the documents this job
     // actually has in the index, never to the whole index (other crawls
     // can share it). With block_split a page has several documents, so the
     // job's document count only caps the page count.
-    let job_documents = scrapix_storage::meilisearch::MeilisearchStorage::count_job_documents(
-        replace_url,
-        ms_key,
-        index_uid,
-        job_id,
-    )
-    .await;
+    let job_documents =
+        MeilisearchStorage::count_job_documents(replace_url, ms_key, index_uid, job_id).await;
 
     // Failed document tasks since the job started: fire-and-forget
-    // submissions Meilisearch rejected. Read after the cleanup, which
-    // waited for the index's tasks to settle, so the count is final.
+    // submissions Meilisearch rejected. Read once the index's tasks have
+    // settled, so the count is final.
     let since = job
         .started_at
         .map(|t| offset_datetime_from_millis(t.timestamp_millis()))
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
-    let failed = scrapix_storage::meilisearch::MeilisearchStorage::failed_document_tasks(
-        replace_url,
-        ms_key,
-        index_uid,
-        since,
-    )
-    .await;
+    let failed =
+        MeilisearchStorage::failed_document_tasks(replace_url, ms_key, index_uid, since).await;
     if let Some(f) = failed.filter(|f| f.tasks > 0) {
         warn!(
             job_id = %job_id,
@@ -2619,9 +2958,95 @@ async fn replace_cleanup(job: &JobState, documents_indexed: u64) -> Result<Clean
             "Meilisearch had failed indexing tasks — index may be incomplete"
         );
     }
+
+    let mut stale = acc.stale_pages();
+    let unverified = unverified_documents(documents_indexed, job_documents, failed);
+    if unverified.is_some() {
+        stale.keep_unfound();
+    }
+    let warning = kept_documents_warning(acc, &stale, unverified);
+
+    if !stale.is_nothing() {
+        // Only this crawl's documents: other crawls may share the index.
+        let scope = scrapix_core::CrawlScope::from_start_urls(&job.start_urls);
+        MeilisearchStorage::delete_stale_documents(
+            replace_url,
+            ms_key,
+            index_uid,
+            job_id,
+            &scope,
+            &stale,
+        )
+        .await
+        .map_err(failure)?;
+    }
+    if let Some(ref warning) = warning {
+        warn!(job_id = %job_id, index = %index_uid, warning = %warning, "Keeping documents of earlier runs");
+    }
+    info!(
+        job_id = %job_id,
+        index = %index_uid,
+        "Stale document cleanup completed successfully"
+    );
     Ok(CleanupOutcome {
         documents_indexed: verified_pages_indexed(documents_indexed, job_documents),
         documents_failed: failed.map(|f| f.documents),
+        warning,
+    })
+}
+
+/// Why this run's documents cannot be taken as being in the index, or
+/// `None` when they are there.
+///
+/// Fewer documents than pages is normal to a point (several addresses can
+/// lead to one page), so only less than half of them counts as missing.
+fn unverified_documents(
+    pages_indexed: u64,
+    job_documents: Option<u64>,
+    failed: Option<scrapix_storage::meilisearch::FailedTasks>,
+) -> Option<String> {
+    match (job_documents, failed) {
+        (_, Some(f)) if f.tasks > 0 => Some(format!(
+            "{} indexing task(s) failed in Meilisearch since the crawl started",
+            f.tasks
+        )),
+        (None, _) => Some("the new documents could not be counted in Meilisearch".to_string()),
+        (_, None) => Some("the indexing tasks could not be read from Meilisearch".to_string()),
+        (Some(n), _) if n == 0 || n.saturating_mul(2) < pages_indexed => Some(format!(
+            "only {n} documents of this crawl are in the index, for {pages_indexed} pages indexed"
+        )),
+        _ => None,
+    }
+}
+
+/// The job warning saying which documents of earlier runs the Replace
+/// cleanup kept, and why (`None` when it kept none).
+fn kept_documents_warning(
+    acc: &JobAccounting,
+    stale: &scrapix_core::StalePages,
+    unverified: Option<String>,
+) -> Option<String> {
+    if stale.is_everything() {
+        return None;
+    }
+    let (unreached, refused) = (acc.pages_unreached, acc.documents_failed);
+    let mut unread =
+        format!("{unreached} page(s) could not be fetched and {refused} could not be indexed");
+    if acc.sitemap_incomplete {
+        unread.push_str(", and a sitemap could not be read whole");
+    }
+    Some(if let Some(why) = unverified {
+        format!(
+            "Replace: the documents of earlier runs were kept, except those of pages that \
+             answered 404 or 410, because {why}"
+        )
+    } else if stale.keeps_unfound() {
+        format!(
+            "Replace: the documents of earlier runs were kept, except those of pages that \
+             answered 404 or 410, because part of the site could not be checked: {unread}"
+        )
+    } else {
+        format!("Replace: {unread}; their documents of earlier runs were kept")
     })
 }
 
@@ -3697,6 +4122,29 @@ fn preprocess_html<'a>(
     preprocess_document(html, document, include_selectors, exclude_selectors).0
 }
 
+/// Most CSS selectors in each of `include_selectors` and
+/// `exclude_selectors`.
+const MAX_SCRAPE_SELECTORS: usize = 100;
+
+/// Refuse a `/scrape` request with too many selectors.
+pub(crate) fn validate_selector_count(request: &ScrapeRequest) -> Result<(), ApiError> {
+    for (field, selectors) in [
+        ("include_selectors", &request.include_selectors),
+        ("exclude_selectors", &request.exclude_selectors),
+    ] {
+        if selectors.len() > MAX_SCRAPE_SELECTORS {
+            return Err(ApiError::new(
+                format!(
+                    "Too many {field}: {} (max {MAX_SCRAPE_SELECTORS})",
+                    selectors.len()
+                ),
+                "validation_error",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Apply the include/exclude CSS selectors to `html`, of which `document`
 /// is the parse. Returns the resulting HTML (`html` itself when nothing
 /// changed) and, when it is at hand, the parse of that result.
@@ -3722,16 +4170,28 @@ fn preprocess_document<'a>(
     let (working, mut document) = if include_selectors.is_empty() {
         (Cow::Borrowed(html), document)
     } else {
-        let mut parts = Vec::new();
+        let mut matched = HashSet::new();
         for sel_str in include_selectors {
             match Selector::parse(sel_str) {
                 Ok(selector) => {
-                    for element in document.select(&selector) {
-                        parts.push(element.html());
-                    }
+                    matched.extend(document.select(&selector).map(|element| element.id()));
                 }
                 Err(e) => {
                     warn!(selector = %sel_str, error = ?e, "Invalid include CSS selector, skipping");
+                }
+            }
+        }
+        // In document order, each part of the page once: an element inside
+        // another matched one comes with it. A parent is visited before its
+        // children.
+        let mut parts = Vec::new();
+        let mut included = HashSet::new();
+        for node in document.tree.root().descendants() {
+            let in_parent = node.parent().is_some_and(|p| included.contains(&p.id()));
+            if in_parent || matched.contains(&node.id()) {
+                included.insert(node.id());
+                if !in_parent {
+                    parts.extend(ElementRef::wrap(node).map(|element| element.html()));
                 }
             }
         }
@@ -4258,6 +4718,7 @@ pub(crate) async fn perform_scrape(
         ));
     }
 
+    validate_selector_count(request)?;
     scrapix_core::browser::validate_actions(&request.actions)
         .map_err(|e| ApiError::new(e, "validation_error"))?;
     scrapix_core::browser::validate_cookies(&request.cookies, &parsed_url)
@@ -4308,10 +4769,6 @@ pub(crate) async fn perform_scrape(
             guard_requests: true,
             mobile: request.mobile,
             cookies: request.cookies.clone(),
-            // A fresh browser context per request: cookies (supplied or set
-            // by the site) and storage never reach another request on the
-            // shared browser.
-            isolate: true,
             extra_headers: forwardable_headers(&request.headers),
             // `timeout_ms` bounds loading the page; actions keep their own
             // budget on top of it.
@@ -5510,6 +5967,7 @@ pub(crate) async fn do_create_crawl(
         j.swap_meilisearch_url = replace_url;
         j.swap_meilisearch_api_key = replace_key;
     });
+    state.mark_overlapping_runs(&job_id);
 
     // Persist before any event for this job can be flushed (an update that
     // lands before its insert changes 0 rows and is lost).
@@ -5738,7 +6196,7 @@ fn extract_page_links(
     use std::sync::OnceLock;
     static LINK_SELECTOR: OnceLock<scraper::Selector> = OnceLock::new();
 
-    let document = scraper::Html::parse_document(html);
+    let document = scrapix_parser::parse_html_document(html);
     let link_selector =
         LINK_SELECTOR.get_or_init(|| scraper::Selector::parse("a[href]").expect("valid selector"));
 
@@ -5964,6 +6422,8 @@ async fn map_fetch(
         let options = PageOptions {
             timeout: Some(MAP_RENDER_TIMEOUT),
             timeout_after_slot: true,
+            // A mapped page is untrusted, same as a scraped one.
+            guard_requests: true,
             ..Default::default()
         };
         renderer
@@ -7976,25 +8436,7 @@ pub async fn run_with_bus(
             );
         }
 
-        // Recover the work accounting of running/paused jobs (R5). The
-        // per-page seen-sets are not persisted, so redelivered events after a
-        // restart are not deduplicated against pre-restart ones.
-        let persisted = store.load_active_job_accounting().await;
-        let persisted: HashMap<String, serde_json::Value> = persisted.into_iter().collect();
-        let restored = {
-            let jobs = state.crawl.jobs.read();
-            let mut accs = state.crawl.accounting.write();
-            for job in jobs.values() {
-                if !matches!(job.status, JobStatus::Running | JobStatus::Paused) {
-                    continue;
-                }
-                accs.insert(
-                    job.job_id.clone(),
-                    restore_accounting(job, persisted.get(&job.job_id)),
-                );
-            }
-            accs.len()
-        };
+        let restored = state.recover_accounting(store.as_ref()).await;
         if restored > 0 {
             info!(
                 count = restored,
@@ -8160,6 +8602,7 @@ pub async fn run_with_bus(
                 }
                 _ = completion_shutdown_rx.changed() => {
                     info!("Job completion loop shutting down");
+                    completion_state.stop_finalizations().await;
                     break;
                 }
             }
@@ -8170,6 +8613,11 @@ pub async fn run_with_bus(
         stall_timeout_secs = state.config.job_stall_timeout.as_secs(),
         "Job completion loop started (exact work accounting)"
     );
+
+    let spend_handle = state
+        .lab_api
+        .is_some()
+        .then(|| crawl_spend::spawn_spend_checks(state.clone(), shutdown_rx.clone()));
 
     // Lab event delivery: hosted only (drains the lab outbox to the Lab).
     // The Lab is loopback/private, so not the SSRF-safe client; it never
@@ -8295,6 +8743,12 @@ pub async fn run_with_bus(
     if let Err(e) = completion_handle.await {
         warn!("Completion loop task failed during shutdown: {}", e);
     }
+    if let Some(Err(e)) = match spend_handle {
+        Some(handle) => Some(handle.await),
+        None => None,
+    } {
+        warn!("Spend check task failed during shutdown: {}", e);
+    }
     // Controls requested before shutdown (a cancel, a finalize's Finish)
     // still reach the pipeline, within a bounded wait.
     if !state.drain_controls(Duration::from_secs(5)).await {
@@ -8403,6 +8857,60 @@ mod tests {
         let result = preprocess_html(html, &[".nonexistent".to_string()], &[]);
         // When include selector matches nothing, return original HTML
         assert!(result.contains("Hello"));
+    }
+
+    /// Nested matches come out once, in document order, whatever the order
+    /// and the number of the selectors.
+    #[test]
+    fn preprocess_html_includes_each_element_once() {
+        let html = format!(
+            "{}{}{}",
+            "<div>".repeat(200),
+            "x".repeat(10_000),
+            "</div>".repeat(200)
+        );
+        for include in [vec!["div".to_string()], vec!["div".to_string(); 50]] {
+            let result = preprocess_html(&html, &include, &[]);
+            assert!(
+                result.len() <= html.len() + "<html><body></body></html>".len(),
+                "{} bytes from {}",
+                result.len(),
+                html.len()
+            );
+            assert_eq!(result.matches(&"x".repeat(10_000)).count(), 1);
+        }
+
+        let html =
+            "<html><body><h1>A</h1><section><p>B</p><p>C</p></section><p>D</p></body></html>";
+        assert_eq!(
+            preprocess_html(
+                html,
+                &["p".to_string(), "section".to_string(), "h1".to_string()],
+                &[]
+            ),
+            "<html><body><h1>A</h1><section><p>B</p><p>C</p></section><p>D</p></body></html>"
+        );
+    }
+
+    #[test]
+    fn too_many_selectors_are_refused() {
+        for field in ["include_selectors", "exclude_selectors"] {
+            let request = |n: usize| -> ScrapeRequest {
+                serde_json::from_value(
+                    serde_json::json!({"url": "https://a.test/", field: vec!["p"; n]}),
+                )
+                .unwrap()
+            };
+            assert!(validate_selector_count(&request(MAX_SCRAPE_SELECTORS)).is_ok());
+            let err = validate_selector_count(&request(MAX_SCRAPE_SELECTORS + 1)).unwrap_err();
+            assert_eq!(err.code, "validation_error");
+            let batch = serde_json::json!({
+                "urls": ["https://a.test/"], field: vec!["p"; MAX_SCRAPE_SELECTORS + 1]});
+            assert_eq!(
+                batch::parse_batch_body(batch).unwrap_err().code,
+                "validation_error"
+            );
+        }
     }
 
     // ========================================================================
@@ -10642,10 +11150,758 @@ mod lifecycle_tests {
         assert_eq!(emails(&state), 1);
     }
 
+    /// Wait for the finalizations started by `completion_pass`.
+    async fn finalizations_done(state: &AppState) {
+        let mut tasks = std::mem::take(&mut *state.crawl.finalize_tasks.lock());
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap();
+        }
+        assert!(state.crawl.finalizing.lock().is_empty());
+    }
+
+    /// A Meilisearch holding `new_documents` documents of the job, and the
+    /// old `(uid, url)` ones, which answers its task list after `delay`.
+    async fn replace_meilisearch(
+        new_documents: u64,
+        failed_tasks: u64,
+        old: &[(&str, &str)],
+        delay: Duration,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let ms = MockServer::start().await;
+        let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+        let accepted = || {
+            ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "taskUid": 1, "indexUid": "idx", "status": "enqueued",
+                "type": "documentDeletion", "enqueuedAt": "2026-01-01T00:00:00Z"}))
+        };
+        Mock::given(method("GET"))
+            .and(path("/tasks"))
+            .respond_with(move |req: &Request| {
+                let failed = req.url.query().unwrap_or_default().contains("failed");
+                let total = if failed { failed_tasks } else { 0 };
+                ResponseTemplate::new(200)
+                    .set_delay(delay)
+                    .set_body_json(serde_json::json!({
+                        "results": [], "total": total, "limit": 20, "from": null, "next": null}))
+            })
+            .mount(&ms)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/tasks/\d+$"))
+            .respond_with(ok(serde_json::json!({
+                "uid": 1, "indexUid": "idx", "status": "succeeded",
+                "type": "documentDeletion", "details": null, "canceledBy": null, "error": null,
+                "duration": "PT0.001S", "enqueuedAt": "2026-01-01T00:00:00Z",
+                "startedAt": "2026-01-01T00:00:00Z", "finishedAt": "2026-01-01T00:00:00Z"})))
+            .mount(&ms)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/indexes/idx/settings/filterable-attributes"))
+            .respond_with(ok(serde_json::json!(["_crawl_job_id", "_crawl_scope"])))
+            .mount(&ms)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/indexes/idx"))
+            .respond_with(ok(serde_json::json!({
+                "uid": "idx", "primaryKey": "uid",
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"})))
+            .mount(&ms)
+            .await;
+        let old: Vec<_> = old
+            .iter()
+            .map(|(uid, url)| serde_json::json!({"uid": uid, "url": url}))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/indexes/idx/documents/fetch"))
+            .respond_with(move |req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).to_string();
+                let (results, total) = if body.contains("_crawl_job_id = ") {
+                    (Vec::new(), new_documents)
+                } else if body.contains("_crawl_scope = ") {
+                    (old.clone(), old.len() as u64)
+                } else {
+                    (Vec::new(), 0)
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": results, "limit": 1000, "offset": 0, "total": total}))
+            })
+            .mount(&ms)
+            .await;
+        for route in ["delete", "delete-batch"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/indexes/idx/documents/{route}")))
+                .respond_with(accepted())
+                .mount(&ms)
+                .await;
+        }
+        ms
+    }
+
+    /// The deletions `ms` received: `(route, body)`.
+    async fn deletions(ms: &wiremock::MockServer) -> Vec<(String, serde_json::Value)> {
+        ms.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| {
+                let route = r.url.path().strip_prefix("/indexes/idx/documents/")?;
+                route
+                    .starts_with("delete")
+                    .then(|| (route.to_string(), serde_json::from_slice(&r.body).unwrap()))
+            })
+            .collect()
+    }
+
+    /// A running, balanced Replace job of `https://a.test`: `pages` pages
+    /// indexed, and `failures` pages that failed with a status.
+    fn replace_job(
+        state: &AppState,
+        job_id: &str,
+        ms: &str,
+        pages: u64,
+        failures: &[(&str, Option<u16>)],
+    ) {
+        let total = pages + failures.len() as u64;
+        running_job(state, job_id, total);
+        state.update_job(job_id, |j| {
+            j.start_urls = vec!["https://a.test".into()];
+            j.swap_meilisearch_url = Some(ms.to_string());
+        });
+        state.process_event(job_id, &progress(job_id, total, total, 0));
+        for i in 0..pages {
+            state.process_event(job_id, &crawled(job_id, &format!("ok{i}")));
+            state.process_event(job_id, &indexed(job_id, &format!("ok{i}")));
+        }
+        for (i, (page, code)) in failures.iter().enumerate() {
+            let mut event = failed(job_id, &format!("f{i}"));
+            if let CrawlEvent::PageFailed {
+                url, status, error, ..
+            } = &mut event
+            {
+                *url = page.to_string();
+                *status = *code;
+                *error = "failed".into();
+            }
+            state.process_event(job_id, &event);
+        }
+    }
+
+    /// Start the balanced streaks in the past, so the grace is over.
+    fn end_grace(state: &AppState) {
+        let past = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        state.completion_decisions(past);
+    }
+
+    const OLD_DOCUMENTS: [(&str, &str); 4] = [
+        ("busy", "https://a.test/busy"),
+        ("below-busy", "https://a.test/busy/child"),
+        ("gone", "https://a.test/gone"),
+        ("unfound", "https://a.test/unfound"),
+    ];
+
+    async fn complete(state: &AppState, job_id: &str) -> JobState {
+        state
+            .finalize_job(job_id, Finalize::Complete, Instant::now())
+            .await;
+        state.get_job(job_id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_slow_replace_cleanup_does_not_hold_the_other_jobs() {
+        let bus = ChannelBus::new();
+        let state = Arc::new(test_state(&bus));
+        let mut servers = Vec::new();
+        for id in ["r1", "r2", "r3", "other", "update"] {
+            let slow = replace_meilisearch(1, 0, &[], Duration::from_secs(60)).await;
+            replace_job(&state, id, &slow.uri(), 1, &[]);
+            servers.push(slow);
+        }
+        for id in ["r1", "r2", "r3"] {
+            with_account(&state, id);
+        }
+        state.update_job("update", |j| j.swap_meilisearch_url = None);
+        end_grace(&state);
+
+        let pass = Duration::from_secs(5);
+        tokio::time::timeout(pass, state.completion_pass())
+            .await
+            .expect("a pass does not wait for a cleanup");
+        assert_eq!(
+            state.get_job("update").unwrap().status,
+            JobStatus::Completed
+        );
+        assert_eq!(state.get_job("r1").unwrap().status, JobStatus::Running);
+
+        // Two of the project's three, and another project's.
+        let running = || state.crawl.finalizing.lock().len();
+        assert_eq!(running(), 3);
+        assert!(state.crawl.finalizing.lock().contains_key("other"));
+        // Never the same job twice.
+        tokio::time::timeout(pass, state.completion_pass())
+            .await
+            .unwrap();
+        assert_eq!(running(), 3);
+        assert_eq!(state.crawl.finalize_tasks.lock().len(), 3);
+
+        // Shutdown stops them; the jobs are finalized after the restart.
+        tokio::time::timeout(pass, state.stop_finalizations())
+            .await
+            .expect("shutdown does not wait for a cleanup");
+        assert_eq!(running(), 0);
+        for id in ["r1", "r2", "r3", "other"] {
+            assert_eq!(state.get_job(id).unwrap().status, JobStatus::Running);
+        }
+        for slow in &servers {
+            assert!(deletions(slow).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replace_cleanup_has_a_deadline() {
+        let result = within_deadline(
+            Duration::from_millis(20),
+            std::future::pending::<Result<(), _>>(),
+        )
+        .await;
+        assert!(result.unwrap_err().contains("not finished"));
+    }
+
+    #[tokio::test]
+    async fn a_complete_replace_run_deletes_every_stale_document() {
+        let bus = ChannelBus::new();
+        let state = Arc::new(test_state(&bus));
+        let ms = replace_meilisearch(3, 0, &OLD_DOCUMENTS, Duration::ZERO).await;
+        replace_job(
+            &state,
+            "j1",
+            &ms.uri(),
+            3,
+            &[("https://a.test/gone", Some(404))],
+        );
+        end_grace(&state);
+        state.completion_pass().await;
+        finalizations_done(&state).await;
+
+        let job = state.get_job("j1").unwrap();
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+        let deleted = deletions(&ms).await;
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].0, "delete");
+        assert!(deleted[0].1["filter"]
+            .as_str()
+            .unwrap()
+            .contains("_crawl_job_id != \"j1\""));
+    }
+
+    /// A page refused at every crawl keeps its own documents; one that failed
+    /// for now also keeps those of the pages only it may have linked to.
+    #[tokio::test]
+    async fn replace_keeps_the_documents_of_pages_that_failed() {
+        for (status, deleted) in [
+            (Some(403), vec!["gone", "unfound"]),
+            (Some(503), vec!["gone"]),
+            (None, vec!["gone"]),
+        ] {
+            let bus = ChannelBus::new();
+            let state = test_state(&bus);
+            let ms = replace_meilisearch(20, 0, &OLD_DOCUMENTS, Duration::ZERO).await;
+            let failures = [
+                ("https://a.test/busy", status),
+                ("https://a.test/gone", Some(404)),
+            ];
+            replace_job(&state, "j1", &ms.uri(), 20, &failures);
+            let job = complete(&state, "j1").await;
+            assert_eq!(job.status, JobStatus::Completed);
+            assert_eq!(job.warnings.len(), 1);
+            assert!(job.warnings[0].contains("1 page(s) could not be fetched"));
+            assert_eq!(
+                deletions(&ms).await,
+                vec![("delete-batch".to_string(), serde_json::json!(deleted))],
+                "{status:?}"
+            );
+        }
+    }
+
+    /// The pages of a sitemap that failed are not gone.
+    #[tokio::test]
+    async fn replace_deletes_no_page_not_found_when_a_sitemap_failed() {
+        let bus = ChannelBus::new();
+        let state = test_state(&bus);
+        let ms = replace_meilisearch(20, 0, &OLD_DOCUMENTS, Duration::ZERO).await;
+        replace_job(&state, "j1", &ms.uri(), 20, &[]);
+        state.process_event(
+            "j1",
+            &CrawlEvent::SitemapPublished {
+                job_id: "j1".into(),
+                count: 0,
+                url_message_id: "ok0".into(),
+                timestamp: 0,
+                incomplete: true,
+            },
+        );
+        let job = complete(&state, "j1").await;
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(job.warnings[0].contains("a sitemap could not be read whole"));
+        assert!(deletions(&ms).await.is_empty());
+    }
+
+    /// Two runs of one crawl: neither deletes the other's documents. A later
+    /// run alone cleans up.
+    #[tokio::test]
+    async fn overlapping_replace_runs_delete_nothing() {
+        let bus = ChannelBus::new();
+        let state = Arc::new(test_state(&bus));
+        let ms = replace_meilisearch(1, 0, &OLD_DOCUMENTS, Duration::from_millis(100)).await;
+        replace_job(&state, "a", &ms.uri(), 1, &[]);
+        state.mark_overlapping_runs("a");
+        assert!(!state.is_overlapped("a"));
+        // The same index, written another way.
+        let same = ms.uri().replace("http://", "HTTP://");
+        replace_job(&state, "b", &same, 1, &[]);
+        state.mark_overlapping_runs("b");
+        end_grace(&state);
+
+        state.completion_pass().await;
+        finalizations_done(&state).await;
+        for id in ["a", "b"] {
+            let job = state.get_job(id).unwrap();
+            assert_eq!(job.status, JobStatus::Completed);
+            assert!(
+                job.warnings[0].contains("ran at the same time"),
+                "{:?}",
+                job.warnings
+            );
+        }
+        assert!(deletions(&ms).await.is_empty());
+
+        replace_job(&state, "c", &ms.uri(), 1, &[]);
+        state.mark_overlapping_runs("c");
+        assert!(complete(&state, "c").await.warnings.is_empty());
+        assert_eq!(deletions(&ms).await.len(), 1);
+    }
+
+    /// Two crawls sharing an index clean it up in turn.
+    #[tokio::test]
+    async fn cleanups_of_one_index_run_one_at_a_time() {
+        let bus = ChannelBus::new();
+        let state = Arc::new(test_state(&bus));
+        let ms = replace_meilisearch(1, 0, &OLD_DOCUMENTS, Duration::from_millis(100)).await;
+        replace_job(&state, "a", &ms.uri(), 1, &[]);
+        // The same index, written another way.
+        let same = ms.uri().replace("http://", "HTTP://");
+        replace_job(&state, "b", &same, 1, &[]);
+        state.update_job("b", |j| j.start_urls = vec!["https://b.test".into()]);
+        state.mark_overlapping_runs("b");
+        end_grace(&state);
+        for done in 1..=2 {
+            state.completion_pass().await;
+            assert_eq!(state.crawl.finalizing.lock().len(), 1);
+            finalizations_done(&state).await;
+            assert_eq!(deletions(&ms).await.len(), done);
+        }
+        for id in ["a", "b"] {
+            let job = state.get_job(id).unwrap();
+            assert_eq!(job.status, JobStatus::Completed);
+            assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+        }
+    }
+
+    /// Creating a crawl marks the run it overlaps, whatever their strategies.
+    #[tokio::test]
+    async fn a_crawl_created_during_another_one_overlaps_it() {
+        let bus = ChannelBus::new();
+        let state = Arc::new(test_state(&bus));
+        let mut ids = Vec::new();
+        for strategy in ["update", "replace"] {
+            let config: CrawlConfig = serde_json::from_value(serde_json::json!({
+                "start_urls": ["https://a.test"], "index_uid": "idx",
+                "index_strategy": strategy,
+                "meilisearch": {"url": "http://meili.test:7700", "api_key": "k"}}))
+            .unwrap();
+            let created = do_create_crawl(&state, config, None).await.unwrap();
+            ids.push(created.job_id);
+            assert_eq!(state.is_overlapped(&ids[0]), ids.len() == 2);
+        }
+        assert!(state.is_overlapped(&ids[1]));
+    }
+
+    #[tokio::test]
+    async fn only_unfinished_runs_of_the_same_crawl_overlap() {
+        let bus = ChannelBus::new();
+        let state = test_state(&bus);
+        let ms = "http://meili.test:7700";
+        let overlaps = |other: &dyn Fn(&mut JobState)| {
+            for id in ["old", "new"] {
+                replace_job(&state, id, ms, 1, &[]);
+            }
+            state.update_job("old", |j| other(j));
+            state.mark_overlapping_runs("new");
+            assert_eq!(state.is_overlapped("old"), state.is_overlapped("new"));
+            state.is_overlapped("new")
+        };
+        assert!(overlaps(&|_| {}));
+        assert!(overlaps(&|j| j.status = JobStatus::Paused));
+        // A crawl that adds to the index: its target is in its config.
+        assert!(overlaps(&|j| {
+            j.swap_meilisearch_url = None;
+            j.config = Some(serde_json::json!({"meilisearch": {"url": ms}}));
+        }));
+        assert!(overlaps(&|j| j.swap_meilisearch_url = None), "unknown");
+        assert!(!overlaps(&|j| j.status = JobStatus::Completed));
+        assert!(!overlaps(&|j| j.index_uid = "other".into()));
+        assert!(!overlaps(&|j| {
+            j.swap_meilisearch_url = Some("http://meili2.test:7700".into());
+        }));
+        assert!(!overlaps(&|j| {
+            j.start_urls = vec!["https://b.test".into()];
+        }));
+    }
+
+    /// Job `a`, whose cleanup is waiting for the list of the old documents.
+    async fn listing_old_documents(state: &Arc<AppState>) -> wiremock::MockServer {
+        use wiremock::matchers::{body_string_contains, method, path};
+        let ms = replace_meilisearch(20, 0, &OLD_DOCUMENTS, Duration::ZERO).await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/indexes/idx/documents/fetch"))
+            .and(body_string_contains("_crawl_scope = "))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(2))
+                    .set_body_json(serde_json::json!({
+                        "results": [{"uid": "gone", "url": "https://a.test/gone"}],
+                        "limit": 1000, "offset": 0, "total": 1})),
+            )
+            .with_priority(1)
+            .mount(&ms)
+            .await;
+        // A refused page: the documents are listed before they are deleted.
+        let failures = [("https://a.test/x", Some(403))];
+        replace_job(state, "a", &ms.uri(), 20, &failures);
+        end_grace(state);
+        state.completion_pass().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let listed = ms
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| String::from_utf8_lossy(&r.body).contains("_crawl_scope = "));
+                if listed {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the documents are listed");
+        ms
+    }
+
+    /// A run that starts while the old documents are being listed stops the
+    /// deletion.
+    #[tokio::test]
+    async fn a_run_that_starts_during_a_cleanup_stops_it() {
+        let bus = ChannelBus::new();
+        let state = Arc::new(test_state(&bus));
+        let ms = listing_old_documents(&state).await;
+        replace_job(&state, "b", &ms.uri(), 1, &[]);
+        state.mark_overlapping_runs("b");
+        finalizations_done(&state).await;
+
+        let job = state.get_job("a").unwrap();
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(job.warnings[0].contains("ran at the same time"));
+        assert!(deletions(&ms).await.is_empty());
+    }
+
+    /// A run that starts once a deletion was sent: the warning does not say
+    /// that the old documents are still there.
+    #[tokio::test]
+    async fn a_run_that_starts_after_the_deletion_was_sent_warns_truly() {
+        use wiremock::matchers::{method, path_regex};
+        let bus = ChannelBus::new();
+        let state = Arc::new(test_state(&bus));
+        let ms = replace_meilisearch(20, 0, &OLD_DOCUMENTS, Duration::ZERO).await;
+        // The deletion's task takes long to answer.
+        wiremock::Mock::given(method("GET"))
+            .and(path_regex(r"^/tasks/\d+$"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .with_priority(1)
+            .mount(&ms)
+            .await;
+        replace_job(&state, "a", &ms.uri(), 20, &[]);
+        end_grace(&state);
+        state.completion_pass().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while deletions(&ms).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the deletion is sent");
+        replace_job(&state, "b", &ms.uri(), 1, &[]);
+        state.mark_overlapping_runs("b");
+        tokio::time::timeout(Duration::from_secs(10), finalizations_done(&state))
+            .await
+            .expect("the cleanup stops");
+
+        let job = state.get_job("a").unwrap();
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(job.warnings.len(), 1, "{:?}", job.warnings);
+        let warning = &job.warnings[0];
+        assert!(warning.contains("ran at the same time"), "{warning}");
+        assert!(warning.contains("may remain"), "{warning}");
+        assert!(!warning.contains("kept"), "{warning}");
+        assert_eq!(deletions(&ms).await.len(), 1);
+    }
+
+    /// A job that is over, or paused, deletes nothing more: the crawl may
+    /// already have been started again.
+    #[tokio::test]
+    async fn a_job_that_no_longer_runs_stops_its_cleanup() {
+        for end in ["cancel", "cancel and purge", "fail", "pause"] {
+            let bus = ChannelBus::new();
+            let state = Arc::new(test_state(&bus));
+            let ms = listing_old_documents(&state).await;
+            match end {
+                "pause" => drop(state.pause("a").unwrap()),
+                "fail" => state.fail_after_panic("a"),
+                _ => drop(state.cancel("a").unwrap()),
+            }
+            if end == "cancel and purge" {
+                state.crawl.jobs.write().remove("a");
+            }
+            replace_job(&state, "b", &ms.uri(), 1, &[]);
+            state.mark_overlapping_runs("b");
+            let stopped = Duration::from_secs(1);
+            tokio::time::timeout(stopped, finalizations_done(&state))
+                .await
+                .unwrap_or_else(|_| panic!("{end}: the cleanup goes on"));
+
+            assert!(deletions(&ms).await.is_empty(), "{end}");
+            let status = state.get_job("a").map(|j| j.status);
+            let expected = match end {
+                "cancel" => Some(JobStatus::Cancelled),
+                "fail" => Some(JobStatus::Failed),
+                "pause" => Some(JobStatus::Paused),
+                _ => None,
+            };
+            assert_eq!(status, expected, "{end}");
+            // A paused run is not over: the new one overlaps it.
+            assert_eq!(state.is_overlapped("b"), end == "pause", "{end}");
+        }
+    }
+
+    /// An index that never settles, as when the other run keeps writing.
+    async fn busy_meilisearch() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        let ms = replace_meilisearch(1, 0, &OLD_DOCUMENTS, Duration::ZERO).await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/tasks"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "uid": 2, "indexUid": "idx", "status": "enqueued",
+                        "type": "documentAdditionOrUpdate",
+                        "details": {"receivedDocuments": 1, "indexedDocuments": null},
+                        "canceledBy": null, "error": null, "duration": null,
+                        "enqueuedAt": "2026-01-01T00:00:00Z",
+                        "startedAt": null, "finishedAt": null}],
+                    "total": 1, "limit": 20, "from": 2, "next": null})),
+            )
+            .with_priority(1)
+            .mount(&ms)
+            .await;
+        ms
+    }
+
+    /// An overlapped run deletes nothing, so it waits for nothing: neither the
+    /// index, nor another cleanup's turn. All its pages are charged once.
+    #[tokio::test]
+    async fn an_overlapped_run_completes_while_the_index_is_busy() {
+        for overlap in ["before the end", "during the wait"] {
+            let bus = ChannelBus::new();
+            let (_, store) = sqlite_state(&bus).await;
+            let outbox = Arc::new(lab_events::MemoryOutbox::default());
+            let state = Arc::new(hosted_state(&bus, &store, outbox.clone()));
+            let ms = busy_meilisearch().await;
+            // Another crawl of the index, whose cleanup is waiting.
+            replace_job(&state, "docs", &ms.uri(), 1, &[]);
+            if overlap == "before the end" {
+                state.update_job("docs", |j| j.start_urls = vec!["https://docs.test".into()]);
+                end_grace(&state);
+                state.completion_pass().await;
+            } else {
+                state.cancel("docs").unwrap();
+            }
+
+            start_stored_crawl(&state, store.as_ref(), "a", 5).await;
+            state.update_job("a", |j| {
+                j.start_urls = vec!["https://a.test".into()];
+                j.index_uid = "idx".into();
+                j.swap_meilisearch_url = Some(ms.uri());
+            });
+            crawl_pages(&state, "a", 0..3);
+            report_after_a_minute(&state);
+            state.flush_to_db(store.as_ref()).await;
+            crawl_pages(&state, "a", 3..5);
+            for n in 0..5 {
+                state.process_event("a", &indexed("a", &format!("m{n}")));
+            }
+            let other_starts = || {
+                replace_job(&state, "b", &ms.uri(), 1, &[]);
+                state.process_event("b", &progress("b", 2, 2, 0)); // still crawling
+                state.mark_overlapping_runs("b");
+            };
+            if overlap == "before the end" {
+                other_starts();
+            }
+            end_grace(&state);
+            state.completion_pass().await;
+            if overlap == "during the wait" {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(state.get_job("a").unwrap().status, JobStatus::Running);
+                other_starts();
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while state.get_job("a").unwrap().status == JobStatus::Running {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{overlap}: still waiting"));
+
+            let job = state.get_job("a").unwrap();
+            assert_eq!(job.status, JobStatus::Completed, "{overlap}");
+            assert_eq!(job.pages_indexed, 5);
+            assert_eq!(job.warnings.len(), 1, "{:?}", job.warnings);
+            assert!(job.warnings[0].contains("ran at the same time"));
+            for _ in 0..2 {
+                state.completion_pass().await;
+                state.flush_to_db(store.as_ref()).await;
+            }
+            let of_a: Vec<u64> = events_of(&outbox, "usage.recorded")
+                .iter()
+                .filter(|e| e.data.to_string().contains("Job a "))
+                .map(|e| e.data["units"]["pages_http"].as_u64().unwrap())
+                .collect();
+            assert_eq!(of_a, vec![3, 2], "{overlap}");
+            assert!(deletions(&ms).await.is_empty());
+            state.stop_finalizations().await;
+        }
+    }
+
+    /// A paused run holds the cleanup back until someone ends it: the warning
+    /// names it, unless it belongs to another project.
+    #[tokio::test]
+    async fn the_overlap_warning_names_the_paused_run() {
+        let bus = ChannelBus::new();
+        let state = test_state(&bus);
+        let ms = replace_meilisearch(1, 0, &OLD_DOCUMENTS, Duration::ZERO).await;
+        for id in ["forgotten", "foreign", "crawling"] {
+            replace_job(&state, id, &ms.uri(), 1, &[]);
+        }
+        with_account(&state, "foreign");
+        state.pause("forgotten").unwrap();
+        state.pause("foreign").unwrap();
+        replace_job(&state, "a", &ms.uri(), 1, &[]);
+        state.mark_overlapping_runs("a");
+        let job = complete(&state, "a").await;
+        assert_eq!(job.status, JobStatus::Completed);
+        let warning = &job.warnings[0];
+        assert!(warning.contains("ran at the same time"), "{warning}");
+        assert!(warning.contains("job forgotten is paused"), "{warning}");
+        assert!(!warning.contains("foreign"), "{warning}");
+        assert!(!warning.contains("crawling"), "{warning}");
+
+        // Over: nothing more to say about it.
+        state.cancel("forgotten").unwrap();
+        let job = complete(&state, "crawling").await;
+        assert!(!job.warnings[0].contains("paused"), "{:?}", job.warnings);
+        assert!(deletions(&ms).await.is_empty());
+    }
+
+    /// Most of the site failed: the run does not tell what is gone.
+    #[tokio::test]
+    async fn replace_deletes_nothing_when_most_pages_failed() {
+        let bus = ChannelBus::new();
+        let state = test_state(&bus);
+        let ms = replace_meilisearch(1, 0, &OLD_DOCUMENTS, Duration::ZERO).await;
+        let failures = [
+            ("https://a.test/1", Some(503)),
+            ("https://a.test/2", Some(429)),
+            ("https://a.test/3", None),
+        ];
+        replace_job(&state, "j1", &ms.uri(), 1, &failures);
+        let job = complete(&state, "j1").await;
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(job.warnings[0].contains("could not be checked"));
+        assert!(deletions(&ms).await.is_empty());
+    }
+
+    /// The new documents are not in the index: the old ones stay, and the
+    /// job says so.
+    #[tokio::test]
+    async fn replace_deletes_nothing_when_the_new_documents_are_missing() {
+        for (in_index, failed_tasks, why) in [
+            (0, 2, "2 indexing task(s) failed"),
+            (9, 1, "1 indexing task(s) failed"),
+            (0, 0, "only 0 documents"),
+            (4, 0, "only 4 documents"),
+        ] {
+            let bus = ChannelBus::new();
+            let state = test_state(&bus);
+            let ms =
+                replace_meilisearch(in_index, failed_tasks, &OLD_DOCUMENTS, Duration::ZERO).await;
+            replace_job(&state, "j1", &ms.uri(), 10, &[]);
+            let job = complete(&state, "j1").await;
+            assert_eq!(job.status, JobStatus::Completed);
+            assert_eq!(job.pages_indexed, in_index);
+            let status = serde_json::to_value(JobStatusResponse::from(job)).unwrap();
+            let warning = status["warnings"][0].as_str().unwrap().to_string();
+            assert!(warning.contains(why), "{warning}");
+            assert!(deletions(&ms).await.is_empty(), "{why}");
+        }
+    }
+
+    /// Unknown is not fine: a count or a task list that cannot be read keeps
+    /// the old documents.
+    #[test]
+    fn documents_that_cannot_be_checked_are_not_verified() {
+        use scrapix_storage::meilisearch::FailedTasks;
+        let none = Some(FailedTasks::default());
+        assert!(unverified_documents(10, None, none).is_some());
+        assert!(unverified_documents(10, Some(10), None).is_some());
+        assert!(unverified_documents(0, Some(0), none).is_some());
+        assert!(unverified_documents(10, Some(10), none).is_none());
+        assert!(unverified_documents(10, Some(5), none).is_none());
+        assert!(unverified_documents(10, Some(80), none).is_none());
+    }
+
+    /// A job cancelled while its Meilisearch settles loses no document.
+    #[tokio::test]
+    async fn replace_deletes_nothing_for_a_job_cancelled_meanwhile() {
+        let bus = ChannelBus::new();
+        let state = Arc::new(test_state(&bus));
+        let ms = replace_meilisearch(1, 0, &OLD_DOCUMENTS, Duration::from_millis(300)).await;
+        replace_job(&state, "j1", &ms.uri(), 1, &[]);
+        end_grace(&state);
+        state.completion_pass().await;
+        state.cancel("j1").unwrap();
+        finalizations_done(&state).await;
+        assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Cancelled);
+        assert!(deletions(&ms).await.is_empty());
+    }
+
     #[tokio::test]
     async fn a_job_stored_with_a_malformed_key_fails_and_the_others_complete() {
         let bus = ChannelBus::new();
-        let state = test_state(&bus);
+        let state = Arc::new(test_state(&bus));
         for id in ["bad", "good"] {
             running_job(&state, id, 1);
             for e in [progress(id, 1, 1, 0), crawled(id, "m1"), indexed(id, "m1")] {
@@ -10663,6 +11919,7 @@ mod lifecycle_tests {
         state.completion_decisions(past);
 
         state.completion_pass().await;
+        finalizations_done(&state).await;
 
         assert_eq!(state.get_job("bad").unwrap().status, JobStatus::Failed);
         assert_eq!(state.get_job("good").unwrap().status, JobStatus::Completed);
@@ -12403,5 +13660,444 @@ mod lifecycle_tests {
     fn every_event_variant_maps_to_its_job() {
         assert_eq!(event_job_id(&crawled("jx", "m")), "jx");
         assert_eq!(event_job_id(&progress("jy", 1, 1, 0)), "jy");
+    }
+
+    // -- What a crawl costs while it runs (`crawl_spend`) ------------------
+
+    use crawl_spend::SpendRefusals;
+
+    /// A state over `store` whose Lab events go to `outbox`.
+    fn hosted_state(
+        bus: &ChannelBus,
+        store: &Arc<dyn job_store::JobStore>,
+        outbox: Arc<dyn lab_events::LabOutbox>,
+    ) -> AppState {
+        let mut state = test_state(bus);
+        state.job_store = Some(store.clone());
+        persist_on(&state);
+        state.lab = Some(Arc::new(lab_events::Lab::new(outbox)));
+        state
+    }
+
+    /// Start a stored crawl of `ACCT` with `seeds` seeds and one feature.
+    async fn start_stored_crawl(
+        state: &AppState,
+        store: &dyn job_store::JobStore,
+        id: &str,
+        seeds: u64,
+    ) {
+        stored_job(state, store, id, JobStatus::Running).await;
+        let mut acc = JobAccounting::default();
+        acc.seeds_published = seeds;
+        state.crawl.accounting.write().insert(id.into(), acc);
+        state.process_event(id, &progress(id, seeds, seeds, 0));
+    }
+
+    fn crawl_pages(state: &AppState, job_id: &str, pages: std::ops::Range<u64>) {
+        for n in pages {
+            state.process_event(job_id, &crawled(job_id, &format!("m{n}")));
+        }
+    }
+
+    /// Make the report due after a minute of crawling.
+    fn report_after_a_minute(state: &AppState) {
+        let now = Instant::now();
+        state.report_running_usage(now);
+        state.report_running_usage(now + crawl_spend::USAGE_REPORT_EVERY);
+    }
+
+    /// The process died: a new one recovers what the store holds.
+    async fn restart(
+        bus: &ChannelBus,
+        store: &Arc<dyn job_store::JobStore>,
+        outbox: &Arc<lab_events::MemoryOutbox>,
+    ) -> AppState {
+        let state = hosted_state(bus, store, outbox.clone());
+        for job in store.load_active_jobs().await {
+            state.insert_job(job);
+        }
+        state.recover_accounting(store.as_ref()).await;
+        state
+    }
+
+    /// Pages of each usage event of the outbox, in order.
+    fn reported_pages(outbox: &lab_events::MemoryOutbox) -> Vec<u64> {
+        events_of(outbox, "usage.recorded")
+            .iter()
+            .map(|e| e.data["units"]["pages_http"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_running_crawl_reports_its_pages_as_it_goes_and_the_rest_at_its_end() {
+        for end in ["complete", "cancel", "stall"] {
+            let bus = ChannelBus::new();
+            let (_, store) = sqlite_state(&bus).await;
+            let outbox = Arc::new(lab_events::MemoryOutbox::default());
+            let state = hosted_state(&bus, &store, outbox.clone());
+            start_stored_crawl(&state, store.as_ref(), "j1", 6).await;
+            crawl_pages(&state, "j1", 0..3);
+
+            state.flush_to_db(store.as_ref()).await;
+            assert!(reported_pages(&outbox).is_empty(), "not due yet");
+            report_after_a_minute(&state);
+            state.flush_to_db(store.as_ref()).await;
+            assert_eq!(reported_pages(&outbox), vec![3], "{end}");
+            state.flush_to_db(store.as_ref()).await;
+            assert_eq!(reported_pages(&outbox), vec![3], "nothing new to report");
+
+            crawl_pages(&state, "j1", 2..5); // m2 again: redelivered
+            match end {
+                "complete" => {
+                    crawl_pages(&state, "j1", 5..6);
+                    for n in 0..6 {
+                        state.process_event("j1", &indexed("j1", &format!("m{n}")));
+                    }
+                    state
+                        .finalize_job("j1", Finalize::Complete, Instant::now())
+                        .await;
+                }
+                "cancel" => {
+                    state.cancel("j1").unwrap();
+                }
+                _ => {
+                    let later = Instant::now() + Duration::from_secs(1801);
+                    state.finalize_job("j1", Finalize::FailStalled, later).await;
+                }
+            }
+            let rest = if end == "complete" { 3 } else { 2 };
+            state.flush_to_db(store.as_ref()).await;
+            state.flush_to_db(store.as_ref()).await;
+            assert_eq!(reported_pages(&outbox), vec![3, rest], "{end}");
+            assert_eq!(bills(&state), (1, 3 + rest), "{end}");
+            lab_events::assert_contract_valid(&outbox.events());
+            assert!(state.crawl.usage.lock().is_empty());
+            assert!(state.crawl.terminal_accounting.lock().is_empty());
+            assert!(store.load_active_jobs().await.is_empty(), "{end}");
+        }
+    }
+
+    /// A crash at any point between making a report and confirming it, then
+    /// more pages: every page is still charged once.
+    #[tokio::test]
+    async fn a_restart_neither_repeats_nor_loses_reported_pages() {
+        for crash in ["before the flush", "before the record", "after the record"] {
+            let bus = ChannelBus::new();
+            let (_, store) = sqlite_state(&bus).await;
+            let outbox = Arc::new(lab_events::MemoryOutbox::default());
+            let state = hosted_state(&bus, &store, outbox.clone());
+            start_stored_crawl(&state, store.as_ref(), "j1", 6).await;
+            crawl_pages(&state, "j1", 0..3);
+            state.flush_to_db(store.as_ref()).await;
+            report_after_a_minute(&state);
+            if crash != "before the flush" {
+                let batch = state.begin_flush();
+                store.flush_job_accounting(&batch.accounting).await.unwrap();
+                if crash == "after the record" {
+                    state.record_running_usage(&batch.accounting).await;
+                }
+            }
+            drop(state);
+
+            let state = restart(&bus, &store, &outbox).await;
+            crawl_pages(&state, "j1", 3..5);
+            state.flush_to_db(store.as_ref()).await;
+            state.cancel("j1").unwrap();
+            state.flush_to_db(store.as_ref()).await;
+            let pages = reported_pages(&outbox);
+            assert_eq!(pages.iter().sum::<u64>(), 5, "{crash}: {pages:?}");
+        }
+    }
+
+    /// A crash after the final charge was recorded and before the terminal
+    /// status was written: the job is recovered as running, and only pages it
+    /// crawls from then on are charged.
+    #[tokio::test]
+    async fn a_restart_after_the_final_report_does_not_charge_it_again() {
+        for reported_before in [false, true] {
+            let bus = ChannelBus::new();
+            let (_, store) = sqlite_state(&bus).await;
+            let outbox = Arc::new(lab_events::MemoryOutbox::default());
+            let state = hosted_state(&bus, &store, outbox.clone());
+            start_stored_crawl(&state, store.as_ref(), "j1", 9).await;
+            crawl_pages(&state, "j1", 0..3);
+            if reported_before {
+                report_after_a_minute(&state);
+            }
+            state.flush_to_db(store.as_ref()).await;
+            crawl_pages(&state, "j1", 3..5);
+            state.cancel("j1").unwrap();
+            let batch = state.begin_flush();
+            store.flush_job_accounting(&batch.accounting).await.unwrap();
+            assert!(state.record_owed_lab_events("j1").await);
+            drop(state);
+            assert_eq!(reported_pages(&outbox).iter().sum::<u64>(), 5);
+
+            let state = restart(&bus, &store, &outbox).await;
+            crawl_pages(&state, "j1", 5..7);
+            report_after_a_minute(&state);
+            state.flush_to_db(store.as_ref()).await;
+            // The recovered report is confirmed first, the new one is next.
+            report_after_a_minute(&state);
+            state.flush_to_db(store.as_ref()).await;
+            state.cancel("j1").unwrap();
+            state.flush_to_db(store.as_ref()).await;
+            let pages = reported_pages(&outbox);
+            assert_eq!(pages.iter().sum::<u64>(), 7, "{pages:?}");
+        }
+    }
+
+    /// A report whose record failed is recorded by a later flush, or with the
+    /// job's terminal write.
+    #[tokio::test]
+    async fn a_report_that_was_not_recorded_is_retried() {
+        for ends_first in [false, true] {
+            let bus = ChannelBus::new();
+            let (_, store) = sqlite_state(&bus).await;
+            let outbox = Arc::new(lab_events::MemoryOutbox::default());
+            let failing = Arc::new(FailingOnceOutbox {
+                inner: outbox.clone(),
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let state = hosted_state(&bus, &store, failing);
+            start_stored_crawl(&state, store.as_ref(), "j1", 6).await;
+            crawl_pages(&state, "j1", 0..3);
+            report_after_a_minute(&state);
+            state.flush_to_db(store.as_ref()).await;
+            assert!(outbox.events().is_empty(), "the outbox was down");
+            if ends_first {
+                crawl_pages(&state, "j1", 3..4);
+                state.cancel("j1").unwrap();
+            }
+            state.flush_to_db(store.as_ref()).await;
+            let expected = if ends_first { vec![3, 1] } else { vec![3] };
+            assert_eq!(reported_pages(&outbox), expected);
+        }
+    }
+
+    /// An uncharged failure adds nothing to what the crawl already reported,
+    /// and does not lose a report still to be recorded.
+    #[tokio::test]
+    async fn an_uncharged_failure_keeps_the_reports_already_made() {
+        let bus = ChannelBus::new();
+        let (_, store) = sqlite_state(&bus).await;
+        let outbox = Arc::new(lab_events::MemoryOutbox::default());
+        let state = hosted_state(&bus, &store, outbox.clone());
+        start_stored_crawl(&state, store.as_ref(), "j1", 6).await;
+        crawl_pages(&state, "j1", 0..3);
+        report_after_a_minute(&state);
+        crawl_pages(&state, "j1", 3..5);
+        state.fail_after_panic("j1");
+        state.flush_to_db(store.as_ref()).await;
+        assert_eq!(reported_pages(&outbox), vec![3]);
+    }
+
+    /// Two runs of one crawl are still known to overlap after a restart, even
+    /// when one of them is over by then.
+    #[tokio::test]
+    async fn an_overlap_survives_a_restart() {
+        let bus = ChannelBus::new();
+        let (_, store) = sqlite_state(&bus).await;
+        let outbox = Arc::new(lab_events::MemoryOutbox::default());
+        let state = hosted_state(&bus, &store, outbox.clone());
+        for id in ["j1", "j2"] {
+            start_stored_crawl(&state, store.as_ref(), id, 6).await;
+            state.update_job(id, |j| j.start_urls = vec!["https://a.test".into()]);
+        }
+        state.mark_overlapping_runs("j2");
+        state.flush_to_db(store.as_ref()).await;
+        state.cancel("j2").unwrap();
+        state.flush_to_db(store.as_ref()).await;
+        let state = restart(&bus, &store, &outbox).await;
+        assert!(state.get_job("j2").is_none(), "over");
+        assert!(state.is_overlapped("j1"));
+    }
+
+    #[tokio::test]
+    async fn standalone_crawls_keep_no_usage_ledger() {
+        let bus = ChannelBus::new();
+        let (state, store) = sqlite_state(&bus).await;
+        persist_on(&state);
+        start_stored_crawl(&state, store.as_ref(), "j1", 6).await;
+        crawl_pages(&state, "j1", 0..3);
+        report_after_a_minute(&state);
+        assert!(state.crawl.usage.lock().is_empty());
+        assert!(persisted(&state, "j1").get("usage").is_none());
+        check_spend(&state, &mut SpendRefusals::default(), 0).await; // no Lab
+        assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Running);
+    }
+
+    /// A state with one crawl of `ACCT` that has three of its six pages, and
+    /// the fake Lab it asks about the project.
+    async fn crawl_with_a_lab(
+        bus: &ChannelBus,
+    ) -> (
+        AppState,
+        lab_client::testing::FakeLab,
+        Arc<lab_events::MemoryOutbox>,
+    ) {
+        use lab_client::testing::{FakeLab, INSTANCE_ID, SECRET};
+        let lab = FakeLab::start().await;
+        lab.set_project(ACCT, FakeLab::project(ACCT, "free", 1_000));
+        let mut state = test_state(bus);
+        let outbox = with_memory_lab(&mut state);
+        state.lab_api = Some(Arc::new(lab_client::LabClient::new(
+            &lab.url,
+            INSTANCE_ID,
+            SECRET,
+        )));
+        running_job(&state, "j1", 6);
+        with_account(&state, "j1");
+        state.process_event("j1", &progress("j1", 6, 6, 0));
+        crawl_pages(&state, "j1", 0..3);
+        (state, lab, outbox)
+    }
+
+    /// The spend check made `secs` seconds after the first one.
+    async fn check_spend(state: &AppState, refusals: &mut SpendRefusals, secs: u64) {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(Instant::now);
+        state
+            .check_running_spend(refusals, start + Duration::from_secs(secs))
+            .await;
+    }
+
+    /// An auto top-up takes a while: the balance is refused until then, and
+    /// the crawl goes on. Each refusal is confirmed from its own start.
+    #[tokio::test]
+    async fn a_balance_topped_up_in_time_stops_nothing() {
+        use lab_client::testing::FakeLab;
+        let bus = ChannelBus::new();
+        let (state, lab, outbox) = crawl_with_a_lab(&bus).await;
+        let mut refusals = SpendRefusals::default();
+        // (seconds, balance; `None`: the Lab does not answer)
+        for (at, balance) in [
+            (0, Some(0)),
+            (30, Some(5)),
+            (60, Some(0)),
+            (120, Some(0)),
+            (145, None),
+            (160, Some(0)),
+            (240, Some(0)),
+            (245, Some(5)),
+        ] {
+            lab.set_down(balance.is_none());
+            if let Some(balance) = balance {
+                lab.set_project(ACCT, FakeLab::project(ACCT, "free", balance));
+            }
+            check_spend(&state, &mut refusals, at).await;
+            assert_eq!(
+                state.get_job("j1").unwrap().status,
+                JobStatus::Running,
+                "{at}"
+            );
+        }
+        assert!(events_of(&outbox, "job.failed").is_empty());
+    }
+
+    /// Finding out mid-crawl that the project may not spend stops the crawl,
+    /// says why, and charges the pages crawled once.
+    #[tokio::test]
+    async fn a_running_crawl_stops_once_its_project_may_not_spend() {
+        for (reason, code, text) in [
+            ("balance", "insufficient_balance", "balance is used up"),
+            ("budget", "project_budget_exhausted", "monthly budget"),
+        ] {
+            let bus = ChannelBus::new();
+            let control = bus.consumer();
+            control.subscribe(&[topic_names::JOB_STATUS]).unwrap();
+            let (state, lab, outbox) = crawl_with_a_lab(&bus).await;
+            // Another project's crawl, which may go on.
+            let other = "22222222-2222-4222-8222-222222222222";
+            running_job(&state, "j2", 6);
+            state.update_job("j2", |j| j.project_id = Some(other.into()));
+            lab.set_project(
+                other,
+                lab_client::testing::FakeLab::project(other, "free", 5),
+            );
+
+            let mut refusals = SpendRefusals::default();
+            check_spend(&state, &mut refusals, 0).await;
+            assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Running);
+
+            let mut answer = lab_client::testing::FakeLab::project(ACCT, "free", 0);
+            answer["can_spend"] = false.into();
+            answer["reason"] = reason.into();
+            lab.set_project(ACCT, answer);
+            check_spend(&state, &mut refusals, 30).await;
+            if reason == "balance" {
+                // It may be topped up: only a refusal that lasts counts.
+                for at in [60, 90] {
+                    check_spend(&state, &mut refusals, at).await;
+                    let status = state.get_job("j1").unwrap().status;
+                    assert_eq!(status, JobStatus::Running, "{at}");
+                }
+                check_spend(&state, &mut refusals, 120).await;
+            }
+
+            let job = state.get_job("j1").unwrap();
+            assert_eq!(job.status, JobStatus::Failed);
+            let message = job.error_message.unwrap();
+            assert!(message.contains(text), "{message}");
+            assert_eq!(state.get_job("j2").unwrap().status, JobStatus::Running);
+            let ctl = next_control(&control).await.expect("the pipeline is told");
+            assert_eq!((ctl.job_id.as_str(), ctl.action), ("j1", JobAction::Finish));
+
+            crawl_pages(&state, "j1", 3..5); // still in flight: not charged
+            check_spend(&state, &mut refusals, 300).await;
+            state.flush_to_db(&TerminalStore::watching(&outbox)).await;
+            assert_eq!(reported_pages(&outbox), vec![3]);
+            let failed = events_of(&outbox, "job.failed");
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].data["reason"], code);
+            lab_events::assert_contract_valid(&outbox.events());
+        }
+    }
+
+    /// The Lab not answering stops nothing, even when the last thing it said
+    /// was no; nor does one 404.
+    #[tokio::test]
+    async fn an_unreachable_lab_does_not_stop_a_running_crawl() {
+        use lab_client::testing::FakeLab;
+        let bus = ChannelBus::new();
+        let (state, lab, _outbox) = crawl_with_a_lab(&bus).await;
+        let running = || state.get_job("j1").unwrap().status == JobStatus::Running;
+        let mut refusals = SpendRefusals::default();
+        lab.set_project(ACCT, FakeLab::project(ACCT, "free", 0));
+        let api = state.lab_api.clone().unwrap();
+        assert!(!api.refresh_balance(ACCT).await.unwrap().unwrap().can_spend);
+        lab.set_down(true);
+        for _ in 0..3 {
+            check_spend(&state, &mut refusals, 0).await;
+            assert!(running());
+        }
+        lab.set_down(false);
+
+        let mut inactive = FakeLab::project(ACCT, "free", 5);
+        inactive["active"] = false.into();
+        lab.set_project(ACCT, inactive.clone());
+        check_spend(&state, &mut refusals, 0).await;
+        assert!(running(), "once is not enough");
+        lab.set_project(ACCT, FakeLab::project(ACCT, "free", 5));
+        check_spend(&state, &mut refusals, 0).await;
+        lab.set_project(ACCT, inactive);
+        check_spend(&state, &mut refusals, 0).await;
+        assert!(running(), "not twice in a row");
+        check_spend(&state, &mut refusals, 0).await;
+        assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Failed);
+    }
+
+    /// A crawl with all its work done is left to complete.
+    #[tokio::test]
+    async fn a_crawl_about_to_complete_is_not_stopped() {
+        let bus = ChannelBus::new();
+        let (state, lab, _outbox) = crawl_with_a_lab(&bus).await;
+        crawl_pages(&state, "j1", 3..6);
+        for n in 0..6 {
+            state.process_event("j1", &indexed("j1", &format!("m{n}")));
+        }
+        lab.set_project(ACCT, lab_client::testing::FakeLab::project(ACCT, "free", 0));
+        check_spend(&state, &mut SpendRefusals::default(), 0).await;
+        assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Running);
     }
 }

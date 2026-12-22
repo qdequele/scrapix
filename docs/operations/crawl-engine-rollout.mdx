@@ -216,7 +216,11 @@ fire — keep that window short.
   recorded). If the API crashes within that window, the job is recovered as
   *running* and later ends `FailStalled` (billed for the pages crawled) and
   sends a "failed" email. The charge is **not** duplicated — the crawl's
-  usage event has a deterministic id.
+  usage events have deterministic ids.
+- **Rolling back to an engine that reports crawl usage only at the end.** It
+  does not know the reports a running crawl already made and charges all its
+  pages again. Wait for running crawls to end, or cancel them, before the
+  rollback.
 - Live job updates (`GET /ws/job/{id}`) still need `SESSION_COOKIE_DOMAIN`
   (see the pre-deploy checklist above) so the console can present the session
   cookie to the API.
@@ -470,6 +474,7 @@ confirm the job's counters survive and it still reaches a terminal state).
 
 ```bash
 rpk topic create scrapix.fetch.feedback --partitions 6
+rpk topic create scrapix.pages.waiting --partitions 6
 rpk topic list | grep -E 'scrapix\.(jobs\.status|dlq\.urls)'
 ```
 
@@ -478,12 +483,14 @@ the frontier (releases the domain politeness slot, feeds robots
 `Crawl-delay`/`Retry-After` into the domain's delay) — it must exist before
 crawlers that publish to it are rolled out (see "4. Deploy order"). Confirm
 `scrapix.jobs.status` and `scrapix.dlq.urls` already exist; create them with
-`rpk topic create` if not.
+`rpk topic create` if not. `scrapix.pages.waiting` holds the pages whose
+Meilisearch does not keep up: give it the size limits of `scrapix.pages.raw`.
 
 ## 3. Environment: `REDIS_URL`, instance ids, wake ports
 
-In `/etc/scrapix/scrapix.env`, set `REDIS_URL` for both `scrapix-frontier` and
-`scrapix-crawler`:
+In `/etc/scrapix/scrapix.env`, set `REDIS_URL` for `scrapix-frontier`,
+`scrapix-crawler` and `scrapix-content` (without it on the content workers,
+incremental crawls fetch every page in full):
 
 ```bash
 REDIS_URL=redis://<host>:6379
@@ -635,8 +642,9 @@ After all services are deployed:
    by the Lab during the contract v2 transition release) match the pre-v2
    formula in `docs/api-reference/lab-events.mdx`.
 3. Confirm the completion email was sent (exactly one) and the crawl's
-   single `usage_deduction` row landed in the ledger (it is applied by Rails
-   a few seconds after the job ends).
+   `usage_deduction` row landed in the ledger (it is applied by Rails a few
+   seconds after the job ends; a crawl longer than a minute has one row per
+   minute, which add up to its pages).
 4. Cancel a second crawl mid-way and confirm the frontier and workers stop
    dispatching/processing its URLs, and that it's billed for the pages
    crawled before cancellation.

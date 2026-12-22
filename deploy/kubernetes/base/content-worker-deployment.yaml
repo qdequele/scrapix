@@ -46,6 +46,16 @@ spec:
               value: "hosted"
             - name: KAFKA_GROUP_ID
               value: "scrapix-content"
+            # Pages waiting for a Meilisearch that does not answer. Keep the
+            # volume's sizeLimit above SPOOL_MAX_MB: past it, the pod is
+            # evicted.
+            - name: SPOOL_DIR
+              value: "/var/spool/scrapix"
+            - name: SPOOL_MAX_MB
+              value: "2048"
+          volumeMounts:
+            - name: spool
+              mountPath: /var/spool/scrapix
           resources:
             requests:
               cpu: "100m"
@@ -53,4 +63,10 @@ spec:
             limits:
               cpu: "1000m"
               memory: "512Mi"
+      volumes:
+        # On the node's disk (no `medium: Memory`, which would count against
+        # the memory limit).
+        - name: spool
+          emptyDir:
+            sizeLimit: 3Gi
       restartPolicy: Always

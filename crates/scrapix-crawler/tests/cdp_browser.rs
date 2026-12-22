@@ -19,9 +19,10 @@
 use std::time::{Duration, Instant};
 
 use scrapix_core::browser::Action;
-use scrapix_core::ScrapixError;
+use scrapix_core::{CrawlUrl, ScrapixError};
 use scrapix_crawler::{
-    CdpRenderer, CdpRendererBuilder, PageOptions, ScreenshotOptions, ACTION_TIMEOUT,
+    CdpRenderer, CdpRendererBuilder, FetchOptions, PageOptions, ScreenshotOptions, ACTIONS_BUDGET,
+    ACTION_TIMEOUT,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -500,12 +501,11 @@ async fn mobile_emulation_renders_mobile_layout() {
     let server = MockServer::start().await;
     let url = serve_echo(&server).await;
 
-    let mut opts = PageOptions {
+    let opts = PageOptions {
         mobile: true,
         screenshot: Some(ScreenshotOptions { full_page: false }),
         ..Default::default()
     };
-    opts.isolate = true;
     let (fp, _) = fingerprint(&r, &url, opts.clone()).await;
     eprintln!("mobile fingerprint: {fp:#}");
     assert_eq!(fp["narrow"], true, "mobile media query matches: {fp}");
@@ -528,7 +528,7 @@ async fn mobile_emulation_renders_mobile_layout() {
     r.close().await;
 }
 
-/// Supplied cookies reach the server on the browser path; isolated renders
+/// Supplied cookies reach the server on the browser path; renders
 /// never see each other's cookies (supplied or set by the page).
 #[tokio::test]
 async fn cookies_are_sent_and_isolated() {
@@ -546,7 +546,6 @@ async fn cookies_are_sent_and_isolated() {
     };
     let first = PageOptions {
         cookies: vec![cookie("sid", "abc123"), cookie("theme", "dark")],
-        isolate: true,
         actions: vec![Action::ExecuteJavascript {
             script: "document.cookie = 'set_by_page=1; path=/'; document.cookie".into(),
         }],
@@ -559,12 +558,8 @@ async fn cookies_are_sent_and_isolated() {
     // HttpOnly cookies are not visible to the page's script.
     assert_eq!(result.javascript_returns[0], "set_by_page=1");
 
-    // A later isolated render starts from an empty jar.
-    let second = PageOptions {
-        isolate: true,
-        ..Default::default()
-    };
-    let result = r.render_page(&url, &second).await.unwrap();
+    // A later render starts from an empty jar.
+    let result = r.render(&url).await.unwrap();
     assert_eq!(pre(&result.html, "cookie"), "", "no cookie leaks");
     r.close().await;
 }
@@ -577,7 +572,6 @@ async fn extra_headers_are_sent() {
     let url = serve_echo(&server).await;
     let opts = PageOptions {
         extra_headers: vec![("X-Test".into(), "lab-recheck".into())],
-        isolate: true,
         ..Default::default()
     };
     let result = r.render_page(&url, &opts).await.unwrap();
@@ -596,27 +590,27 @@ async fn timeout_bounds_the_render() {
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_raw("<html><body>late</body></html>", "text/html")
-                .set_delay(Duration::from_secs(5)),
+                .set_delay(Duration::from_secs(60)),
         )
         .mount(&server)
         .await;
     let url = format!("{}/slow", server.uri().replace("127.0.0.1", "localhost"));
     let opts = PageOptions {
-        isolate: true,
-        timeout: Some(Duration::from_millis(800)),
+        timeout: Some(Duration::from_secs(3)),
         ..Default::default()
     };
     let started = Instant::now();
     let err = r.render_page(&url, &opts).await.unwrap_err();
     assert!(matches!(err, ScrapixError::Timeout(_)), "{err:?}");
+    // Well before the renderer's own timeout (20 s).
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(15),
         "{:?}",
         started.elapsed()
     );
 
     let fast = serve(&server, "/fast", "<html><body>ok</body></html>").await;
-    let result = r.render_page(&fast, &opts).await.unwrap();
+    let result = r.render(&fast).await.unwrap();
     assert!(result.html.contains("ok"));
     r.close().await;
 }
@@ -650,7 +644,6 @@ async fn subresources_do_not_replace_the_document_response() {
     )
     .await;
 
-    // The crawler's options: shared context, no request guard.
     for _ in 0..3 {
         let result = r.render_page(&url, &PageOptions::default()).await.unwrap();
         let ct = result.content_type.clone().unwrap_or_default();
@@ -729,18 +722,16 @@ async fn blocked_resources_are_not_requested_unless_the_render_needs_pixels() {
     };
     let server = MockServer::start().await;
 
-    // Plain renders: the crawler's options, then `/scrape`'s (request
-    // guard, isolated context).
+    // Resource blocking alone, then with the request guard (the default).
     for (tag, opts) in [
-        ("plain", PageOptions::default()),
         (
-            "guarded",
+            "plain",
             PageOptions {
-                guard_requests: true,
-                isolate: true,
+                guard_requests: false,
                 ..Default::default()
             },
         ),
+        ("guarded", PageOptions::default()),
     ] {
         let url = serve_page_with_subresources(&server, tag).await;
         let result = r.render_page(&url, &opts).await.unwrap();
@@ -781,7 +772,6 @@ async fn blocked_resources_are_not_requested_unless_the_render_needs_pixels() {
             PageOptions {
                 screenshot: Some(ScreenshotOptions { full_page: true }),
                 guard_requests: true,
-                isolate: true,
                 ..Default::default()
             },
         ),
@@ -888,7 +878,6 @@ async fn request_guard_still_applies_with_resource_blocking() {
     let (url, _) = serve_guarded_page(&server).await;
     let opts = PageOptions {
         guard_requests: true,
-        isolate: true,
         ..Default::default()
     };
     let result = r.render_page(&url, &opts).await.unwrap();
@@ -903,7 +892,6 @@ async fn request_guard_still_applies_with_resource_blocking() {
         "await fetch('{internal}/secret').then(r => r.text()).catch(e => 'blocked: ' + e.message)"
     );
     let mut opts = with_actions(vec![Action::ExecuteJavascript { script }]);
-    opts.isolate = true;
     opts.screenshot = Some(ScreenshotOptions { full_page: false });
     let result = r.render_page(&url, &opts).await.unwrap();
     let fetched = result.javascript_returns[0].as_str().unwrap().to_string();
@@ -947,36 +935,475 @@ async fn timeout_can_start_after_the_browser_slot() {
     };
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/slowish"))
+        .and(path("/slow"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(1500))
+                .set_delay(Duration::from_secs(8))
                 .set_body_raw("<html><body>slow page</body></html>", "text/html"),
         )
         .mount(&server)
         .await;
-    let url = format!("{}/slowish", server.uri().replace("127.0.0.1", "localhost"));
+    let fast = serve(&server, "/fast", "<html><body>fast page</body></html>").await;
+    let slow = fast.replace("/fast", "/slow");
 
-    // Two renders on one slot, each needing ~1.5 s, with a 2.5 s timeout.
-    let queued = PageOptions {
-        timeout: Some(Duration::from_millis(2500)),
-        timeout_after_slot: true,
-        ..Default::default()
-    };
-    let (a, b) = tokio::join!(r.render_page(&url, &queued), r.render_page(&url, &queued));
-    assert!(a.is_ok(), "{a:?}");
-    assert!(b.is_ok(), "{b:?}");
-
-    // Default: the wait for the slot counts, so the queued one times out.
+    // Both wait for the slot longer than their timeout.
     let strict = PageOptions {
-        timeout: Some(Duration::from_millis(2500)),
+        timeout: Some(Duration::from_secs(4)),
         ..Default::default()
     };
-    let (a, b) = tokio::join!(r.render_page(&url, &strict), r.render_page(&url, &strict));
-    let timeouts = [&a, &b]
-        .iter()
-        .filter(|r| matches!(r, Err(ScrapixError::Timeout(_))))
-        .count();
-    assert_eq!(timeouts, 1, "{a:?} / {b:?}");
+    let queued = PageOptions {
+        timeout_after_slot: true,
+        ..strict.clone()
+    };
+    let behind = async {
+        while requests_for(&server, "/slow").await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::join!(r.render_page(&fast, &queued), r.render_page(&fast, &strict))
+    };
+    let (holder, (queued, strict)) = tokio::join!(r.render(&slow), behind);
+    assert!(holder.is_ok(), "{holder:?}");
+    assert!(queued.is_ok(), "{queued:?}");
+    assert!(
+        matches!(strict, Err(ScrapixError::Timeout(_))),
+        "{strict:?}"
+    );
+    r.close().await;
+}
+
+/// A page holding every connection it may have does not slow down the
+/// render beside it, and its connections end with its render.
+#[tokio::test]
+async fn a_page_with_many_connections_does_not_hold_up_another_render() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tokio::io::AsyncReadExt;
+
+    let Some(r) = renderer_with(|b| b.max_concurrent_pages(2)).await else {
+        return;
+    };
+    // Accepts connections and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let open = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = silent.accept().await {
+            let counter = counter.clone();
+            counter.fetch_add(1, SeqCst);
+            tokio::spawn(async move {
+                // Until the other side is gone.
+                let mut received = [0; 1024];
+                while matches!(stream.read(&mut received).await, Ok(n) if n > 0) {}
+                counter.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    let server = MockServer::start().await;
+    let greedy = serve(
+        &server,
+        "/greedy",
+        &format!(
+            "<html><body>greedy<script>for (let i = 0; i < 200; i++)\
+             new WebSocket('ws://h' + i + '.localhost:{port}/')</script></body></html>"
+        ),
+    )
+    .await;
+    let plain = serve(&server, "/plain", "<html><body>plain</body></html>").await;
+
+    // Longer than the rest of the test, which drops the render.
+    let hold = with_actions(actions(
+        serde_json::json!([{"type": "wait", "ms": ACTIONS_BUDGET.as_millis() as u64 - 1000}]),
+    ));
+    {
+        let mut greedy = std::pin::pin!(r.render_page(&greedy, &hold));
+        let beside = async {
+            // Until the page opens no more of them.
+            let mut before = 0;
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let now = open.load(SeqCst);
+                if now >= 32 && now == before {
+                    break;
+                }
+                before = now;
+            }
+            r.render(&plain).await
+        };
+        tokio::select! {
+            biased;
+            ended = &mut greedy => panic!("the plain render waited for the other one: {ended:?}"),
+            plain = beside => assert!(plain.unwrap().html.contains("plain")),
+        }
+        assert!(open.load(SeqCst) >= 32, "the page let its connections go");
+    }
+    let dropped = Instant::now();
+    while open.load(SeqCst) > 0 {
+        assert!(
+            dropped.elapsed() < Duration::from_secs(10),
+            "{} connections outlive their render",
+            open.load(SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    r.close().await;
+}
+
+/// Cookies, storage and cache of one crawl render are gone in the next,
+/// which may belong to another project.
+#[tokio::test]
+async fn crawl_renders_share_no_state() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    Mock::given(path("/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "sid=secret; Path=/; Max-Age=3600")
+                .set_body_raw(
+                    "<html><body><script>localStorage.setItem('k', 'secret')</script></body></html>",
+                    "text/html",
+                ),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/cached.js"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "max-age=3600")
+                .set_body_raw("", "application/javascript"),
+        )
+        .mount(&server)
+        .await;
+    let echo = serve_echo(&server).await;
+    let base = echo.trim_end_matches("/echo").to_string();
+    let storage = serve(
+        &server,
+        "/storage",
+        "<html><body><pre id=\"k\"></pre><script src=\"/cached.js\"></script><script>\
+         document.getElementById('k').textContent = localStorage.getItem('k') || ''\
+         </script></body></html>",
+    )
+    .await;
+
+    let fetch = |url: String| {
+        let r = &r;
+        async move {
+            r.fetch_with_options(&CrawlUrl::seed(&url), &FetchOptions::default())
+                .await
+                .unwrap()
+        }
+    };
+    fetch(format!("{base}/login")).await;
+    assert_eq!(pre(&fetch(echo).await.html, "cookie"), "");
+    assert_eq!(pre(&fetch(storage.clone()).await.html, "k"), "");
+    fetch(storage).await;
+    assert_eq!(requests_for(&server, "/cached.js").await, 2);
+    r.close().await;
+}
+
+/// The status and headers are the main document's own, with and without
+/// subresources, an empty body, or an iframe that answers otherwise.
+#[tokio::test]
+async fn error_statuses_are_reported() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    serve(&server, "/ok-frame", "<html><body>frame</body></html>").await;
+    Mock::given(path("/style.css"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("body{}", "text/css"))
+        .mount(&server)
+        .await;
+    let base = server.uri().replace("127.0.0.1", "localhost");
+    let bodies = [
+        "<html><body>plain</body></html>",
+        r#"<html><head><link rel="stylesheet" href="/style.css"></head>
+        <body>loaded<iframe src="/ok-frame"></iframe></body></html>"#,
+        "",
+    ];
+    for status in [404, 403, 429, 503] {
+        for (i, body) in bodies.iter().enumerate() {
+            let route = format!("/{status}/{i}");
+            Mock::given(path(route.as_str()))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("retry-after", "7")
+                        .set_body_raw(*body, "text/html; charset=utf-8"),
+                )
+                .mount(&server)
+                .await;
+            let url = format!("{base}{route}");
+            let result = r.render(&url).await.unwrap();
+            assert_eq!(result.status, status, "{route}");
+            assert_eq!(result.headers["retry-after"], "7", "{route}");
+            assert_eq!(result.final_url, url);
+            assert!(
+                result.content_type.unwrap().starts_with("text/html"),
+                "{route}"
+            );
+        }
+    }
+
+    // The answer at the end of a redirect.
+    Mock::given(path("/moved"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/404/0"))
+        .mount(&server)
+        .await;
+    let result = r.render(&format!("{base}/moved")).await.unwrap();
+    assert_eq!(result.status, 404);
+    assert_eq!(result.final_url, format!("{base}/404/0"));
+    r.close().await;
+}
+
+/// A page that navigates while it is read: the URL, the HTML and the
+/// status returned always belong to the same document. (The URL used to be
+/// read and checked first, the screenshot taken, and the HTML read last.)
+#[tokio::test]
+async fn url_html_and_status_come_from_one_document() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let base = server.uri().replace("127.0.0.1", "localhost");
+    Mock::given(path("/b"))
+        .respond_with(
+            ResponseTemplate::new(203)
+                .set_body_raw("<html><body>document-b</body></html>", "text/html"),
+        )
+        .mount(&server)
+        .await;
+    let options = PageOptions {
+        screenshot: Some(ScreenshotOptions { full_page: true }),
+        ..Default::default()
+    };
+    // The navigation falls at every point of the render in turn.
+    for delay in (0..1500).step_by(100) {
+        let url = serve(
+            &server,
+            &format!("/a{delay}"),
+            &format!(
+                "<html><body><div style='height:3000px'>document-a</div><script>\
+                 setTimeout(() => location.replace('/b'), {delay})</script></body></html>"
+            ),
+        )
+        .await;
+        let result = r.render_page(&url, &options).await.unwrap();
+        let (name, status) = if result.final_url == url {
+            ("document-a", 200)
+        } else {
+            assert_eq!(result.final_url, format!("{base}/b"));
+            ("document-b", 203)
+        };
+        assert!(
+            result.html.contains(name),
+            "{delay} ms: {} with {}",
+            result.final_url,
+            result.html
+        );
+        assert_eq!(result.status, status, "{delay} ms");
+    }
+    r.close().await;
+}
+
+/// A page that rewrites its URL, then leaves for an internal address, is
+/// never returned with the internal page's content.
+#[tokio::test]
+async fn a_late_navigation_to_an_internal_address_returns_no_internal_content() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    Mock::given(path("/internal"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("top-secret", "text/html"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    for delay in [0, 100, 300, 500, 520, 560, 700] {
+        let url = serve(
+            &server,
+            &format!("/late-{delay}"),
+            &format!(
+                "<html><body>own page<script>history.replaceState(null, '', '/x');\
+                 setTimeout(() => {{ location = '{}/internal' }}, {delay})</script></body></html>",
+                server.uri()
+            ),
+        )
+        .await;
+        match r.render(&url).await {
+            Ok(result) => {
+                assert!(result.html.contains("own page"), "{}", result.html);
+                assert!(!result.html.contains("top-secret"));
+            }
+            Err(e) => assert!(matches!(e, ScrapixError::Refused(_)), "{e:?}"),
+        }
+    }
+    drop(server);
+    r.close().await;
+}
+
+/// Old libraries define `toJSON` on arrays and strings, and a page can
+/// replace the DOM's own accessors: what is returned is still the document.
+#[tokio::test]
+async fn capture_ignores_what_the_page_redefines() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let old_library = serve(
+        &server,
+        "/old-library",
+        "<!doctype html><html><head><script>\
+         Array.prototype.toJSON = function () { return '[array]'; };\
+         String.prototype.toJSON = function () { return '[string]'; };\
+         Object.prototype.toJSON = function () { return '[object]'; };\
+         </script></head><body><p>real content</p></body></html>",
+    )
+    .await;
+    let hostile = serve(
+        &server,
+        "/hostile",
+        "<!doctype html><html><body><p>real content</p>\
+         <form name='documentElement'></form><form name='doctype'></form>\
+         <form name='contentType'></form><script>\
+         const fake = { get() { return 'faked'; }, configurable: true };\
+         Object.defineProperty(Element.prototype, 'outerHTML', fake);\
+         Object.defineProperty(Document.prototype, 'documentElement', fake);\
+         Object.defineProperty(document, 'readyState', fake);\
+         XMLSerializer.prototype.serializeToString = () => 'faked';\
+         JSON.stringify = () => 'faked';\
+         String.prototype.concat = () => 'faked';\
+         </script></body></html>",
+    )
+    .await;
+    // Half of a surrogate pair is legal in a page, not in JSON.
+    let surrogate = serve(
+        &server,
+        "/surrogate",
+        "<!doctype html><html><body><p>real content</p><p id='s'></p><script>\
+         document.getElementById('s').textContent = 'cut \\ud83d here';\
+         </script></body></html>",
+    )
+    .await;
+    for url in [old_library, hostile, surrogate] {
+        let result = r
+            .render(&url)
+            .await
+            .unwrap_or_else(|e| panic!("{url}: {e}"));
+        assert_eq!((result.status, &result.final_url), (200, &url));
+        assert!(result.html.starts_with("<!DOCTYPE html><html>"), "{url}");
+        assert!(
+            result.html.contains("<p>real content</p>"),
+            "{url}: {}",
+            result.html
+        );
+    }
+    r.close().await;
+}
+
+/// A server whose every page but `/slow` is `first`, and whose `/slow`
+/// sends its last element `body_time` after its first (never, if `None`).
+async fn slow_body_server(first: String, body_time: Option<Duration>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let first = first.clone();
+            tokio::spawn(async move {
+                let mut request = vec![0; 8192];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let slow = request[..read].starts_with(b"GET /slow ");
+                let (status, body) = if slow {
+                    ("203 Slow", "<html><body><p>slow start</p>")
+                } else {
+                    ("200 OK", first.as_str())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all((head + body).as_bytes()).await;
+                if slow {
+                    match body_time {
+                        Some(time) => tokio::time::sleep(time).await,
+                        None => std::future::pending().await,
+                    }
+                    let _ = stream
+                        .write_all(b"<p id='last'>slow end</p></body></html>")
+                        .await;
+                }
+            });
+        }
+    });
+    format!("http://localhost:{port}")
+}
+
+/// A page that leaves while it is captured is returned as the document it
+/// went to only once that document has fully arrived.
+#[tokio::test]
+async fn a_document_reached_during_capture_is_returned_whole() {
+    let Some(r) = renderer().await else { return };
+    let options = PageOptions {
+        screenshot: Some(ScreenshotOptions { full_page: true }),
+        ..Default::default()
+    };
+    let mut reached = 0;
+    for delay in (0..240).step_by(20) {
+        let base = slow_body_server(
+            format!(
+                "<html><body><div style='height:3000px'>first</div><script>\
+                 addEventListener('load', () => setTimeout(() => location.replace('/slow'), {delay}))\
+                 </script></body></html>"
+            ),
+            Some(Duration::from_millis(1500)),
+        )
+        .await;
+        let started = Instant::now();
+        let result = r
+            .render_page(&format!("{base}/first"), &options)
+            .await
+            .unwrap_or_else(|e| panic!("{delay} ms: {e}"));
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(12), "{delay} ms: took {took:?}");
+        if result.final_url.ends_with("/slow") {
+            reached += 1;
+            assert_eq!(result.status, 203, "{delay} ms");
+            assert!(result.html.contains("slow end"), "{delay} ms: truncated");
+        } else {
+            assert_eq!(result.status, 200, "{delay} ms");
+            assert!(result.html.contains("first"), "{delay} ms");
+        }
+    }
+    assert!(reached > 0, "no render met the navigation");
+    r.close().await;
+}
+
+/// A document that never arrives in full is an error, not a short page.
+#[tokio::test]
+async fn a_document_that_never_finishes_is_an_error() {
+    let Some(r) = renderer_with(|b| b.timeout(Duration::from_secs(3))).await else {
+        return;
+    };
+    let base = slow_body_server("<html><body>first</body></html>".to_string(), None).await;
+    let started = Instant::now();
+    let result = r
+        .render_page(
+            &format!("{base}/first"),
+            &with_actions(actions(serde_json::json!([
+                {"type": "execute_javascript", "script": "location.replace('/slow')"}
+            ]))),
+        )
+        .await;
+    assert!(result.is_err(), "{:?}", result.map(|r| r.html));
+    assert!(started.elapsed() < Duration::from_secs(15));
+    r.close().await;
+}
+
+/// `document.write` after the page loaded, never closed: the document stays
+/// "loading" although all of it is there.
+#[tokio::test]
+async fn a_document_left_open_by_a_script_is_returned() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let url = serve(
+        &server,
+        "/written",
+        "<html><body>first<script>addEventListener('load', () => \
+         document.write('<p>written later</p>'))</script></body></html>",
+    )
+    .await;
+    let result = r.render(&url).await.unwrap();
+    assert!(result.html.contains("written later"), "{}", result.html);
     r.close().await;
 }

@@ -49,7 +49,7 @@ Create an asynchronous crawl job. Returns immediately with a job ID that you can
 | `max_pages` | integer | No | Maximum number of pages to crawl |
 | `crawler_type` | string | No | `"http"` (default) or `"browser"` for JS rendering |
 | `allowed_domains` | string[] | No | Restrict crawling to these domains (auto-inferred from start_urls if omitted) |
-| `index_strategy` | string | No | `"update"` (default) adds and updates documents; `"replace"` also deletes, on completion, the documents of an earlier run of the same crawl (same `start_urls`) that were not indexed again; other crawls' documents in the index are kept. The legacy `replace_index: true` still means `"replace"` |
+| `index_strategy` | string | No | `"update"` (default) adds and updates documents; `"replace"` also deletes, on completion, the documents of an earlier run of the same crawl (same `start_urls`) whose pages no longer exist (see [Replace and shared indexes](/configuration/crawl-configs#replace-and-shared-indexes)); other crawls' documents in the index are kept. The legacy `replace_index: true` still means `"replace"` |
 | `meilisearch` | object | No | Meilisearch connection settings. Behind the Meilisearch Lab, omit it to write to the team's default instance, or send only `url` to pick another registered instance (the Lab supplies its key) |
 
 See [Crawl Configs](/configuration/crawl-configs) for the complete schema with all options.
@@ -113,16 +113,15 @@ If `allowed_domains` is not specified, Scrapix auto-infers it from `start_urls`:
 
 This prevents domain explosion during crawling.
 
-### Atomic Index Swap
+### Replacing an Index
 
-When `replace_index` is `true`, Scrapix:
+When `index_strategy` is `"replace"`, Scrapix:
 
-1. Creates a temporary index (`{index_uid}_tmp_{job_id_prefix}`)
-2. Crawls and indexes all pages into the temp index
-3. On successful completion, atomically swaps the temp index with the target
-4. On failure, cleans up the temp index
+1. Writes the crawled pages to the target index as it goes
+2. On completion, checks that the new documents are in the index
+3. Deletes the documents of an earlier run whose pages no longer exist, and keeps those it could not check
 
-This ensures zero-downtime re-indexing — the target index always contains either the old or the new data, never partial results.
+If the crawl fails or is cancelled before step 3, nothing is deleted. Cancelling or pausing it during step 3 stops the deletion. See [Replace and shared indexes](/configuration/crawl-configs#replace-and-shared-indexes) for what is kept.
 
 ### Example
 

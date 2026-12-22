@@ -18,15 +18,20 @@ use chromiumoxide::cdp::browser_protocol::input::{
     DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
 };
 use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
-use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+use chromiumoxide::cdp::browser_protocol::page::{CreateIsolatedWorldParams, FrameId};
+use chromiumoxide::cdp::js_protocol::runtime::{EvaluateParams, EvaluateParamsBuilder};
 use chromiumoxide::keys;
 use chromiumoxide::Page;
 use futures::StreamExt;
 use parking_lot::Mutex;
+use tokio::sync::{watch, OnceCell};
+use tokio::task::JoinSet;
 use tracing::debug;
 
 use scrapix_core::browser::Action;
 
+use crate::cdp_egress::Lookups;
+use crate::renderer_cdp::AbortOnDrop;
 use crate::safe_dns::{is_link_local_or_metadata, is_public_ip};
 
 /// Timeout for one action (a `wait` with `ms` gets `ms` plus a margin).
@@ -52,22 +57,48 @@ fn js_str(s: &str) -> String {
 /// non-JSON numbers such as `NaN` become their string form). A thrown
 /// exception is an `Err` with the exception's message.
 async fn eval(page: &Page, expression: String) -> Result<serde_json::Value, String> {
-    eval_with(page, expression, false).await
-}
-
-/// [`eval`], optionally in REPL mode (top-level `await` allowed, the
-/// completion value is returned — but a promise *value* is not awaited).
-async fn eval_with(
-    page: &Page,
-    expression: String,
-    repl_mode: bool,
-) -> Result<serde_json::Value, String> {
     let params = EvaluateParams::builder()
         .expression(expression)
-        .return_by_value(true)
+        .await_promise(true)
+        .user_gesture(true);
+    run_evaluation(page, params).await
+}
+
+/// [`eval`] in REPL mode (top-level `await` allowed, the completion value is
+/// returned — but a promise *value* is not awaited).
+async fn eval_repl(page: &Page, expression: String) -> Result<serde_json::Value, String> {
+    let params = EvaluateParams::builder()
+        .expression(expression)
         .await_promise(true)
         .user_gesture(true)
-        .repl_mode(repl_mode)
+        .repl_mode(true);
+    run_evaluation(page, params).await
+}
+
+/// Evaluate `expression` in an isolated world of `frame`: it sees the same
+/// DOM as the page's scripts, but none of what they define or replace.
+/// Fails if the frame navigates meanwhile.
+pub(crate) async fn eval_isolated(
+    page: &Page,
+    frame: FrameId,
+    expression: &str,
+) -> Result<serde_json::Value, String> {
+    // The same name gives the same world for as long as the document lives.
+    let mut world = CreateIsolatedWorldParams::new(frame);
+    world.world_name = Some("capture".to_string());
+    let world = page.execute(world).await.map_err(|e| e.to_string())?;
+    let params = EvaluateParams::builder()
+        .expression(expression)
+        .context_id(world.result.execution_context_id);
+    run_evaluation(page, params).await
+}
+
+async fn run_evaluation(
+    page: &Page,
+    params: EvaluateParamsBuilder,
+) -> Result<serde_json::Value, String> {
+    let params = params
+        .return_by_value(true)
         .build()
         .map_err(|e| format!("invalid evaluation: {e}"))?;
     let resp = page.execute(params).await.map_err(|e| e.to_string())?;
@@ -255,7 +286,7 @@ async fn run_action(
                     eval(page, format!("(async () => {{\n{script}\n}})()")).await?
                 }
                 Err(e) if e.contains("await is only valid") => {
-                    eval_with(page, script.clone(), true).await?
+                    eval_repl(page, script.clone()).await?
                 }
                 other => other?,
             };
@@ -365,6 +396,10 @@ where
     Ok(javascript_returns)
 }
 
+/// What the request guard found for each host of a render. A host is looked
+/// up once, however many requests wait for it.
+type Verdicts = Mutex<HashMap<String, Arc<OnceCell<bool>>>>;
+
 /// Whether the browser may request `url`: non-network schemes pass; IP
 /// literals must be public (always, even with `allow_private_ips`, like
 /// raw-IP seeds); hostnames must resolve only to public addresses unless
@@ -372,7 +407,8 @@ where
 async fn request_allowed(
     url: &str,
     allow_private_ips: bool,
-    verdicts: &Mutex<HashMap<String, bool>>,
+    lookups: &Lookups,
+    verdicts: &Verdicts,
 ) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
@@ -390,23 +426,18 @@ async fn request_allowed(
     let port = parsed.port_or_known_default().unwrap_or(443);
     // The opt-out changes the verdict, so it is part of the key.
     let key = format!("{host}:{port}:{allow_private_ips}");
-    if let Some(&verdict) = verdicts.lock().get(&key) {
-        return verdict;
-    }
-    let verdict = match tokio::net::lookup_host((host.as_str(), port)).await {
-        Ok(addrs) => {
-            let addrs: Vec<_> = addrs.collect();
-            if allow_private_ips {
+    let verdict = verdicts.lock().entry(key).or_default().clone();
+    let look_up = || async {
+        match lookups.resolve(&host, port).await {
+            Ok(addrs) if allow_private_ips => {
                 !addrs.iter().any(|a| is_link_local_or_metadata(a.ip()))
-            } else {
-                !addrs.is_empty() && addrs.iter().all(|a| is_public_ip(a.ip()))
             }
+            Ok(addrs) => !addrs.is_empty() && addrs.iter().all(|a| is_public_ip(a.ip())),
+            // With the opt-out a DNS failure is left to the browser.
+            Err(_) => allow_private_ips,
         }
-        // With the opt-out a DNS failure is left to the browser.
-        Err(_) => allow_private_ips,
     };
-    verdicts.lock().insert(key, verdict);
-    verdict
+    *verdict.get_or_init(look_up).await
 }
 
 /// Subresource types a render does not download (they are failed with
@@ -452,15 +483,43 @@ impl BlockedResources {
     }
 }
 
+/// A running interception. Dropping it stops answering paused requests, which
+/// are then never sent, and gives up on the lookups they wait for: keep it
+/// until the page is captured.
+pub(crate) struct Interception {
+    refused_document: watch::Receiver<Option<String>>,
+    _task: AbortOnDrop,
+}
+
+impl Interception {
+    /// Resolves, with the host, once the request guard has refused a
+    /// navigation of the page itself.
+    pub(crate) async fn document_refused(&self) -> String {
+        let mut refused = self.refused_document.clone();
+        let host = match refused.wait_for(Option::is_some).await {
+            Ok(host) => host.clone(),
+            Err(_) => None,
+        };
+        match host {
+            Some(host) => host,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// Intercept the requests `page` makes (`Fetch.enable`) and answer each
-/// paused one. Returns the task answering them; abort it once the page is
-/// closed. One interception serves both purposes:
+/// paused one, until the returned [`Interception`] is dropped. One
+/// interception serves both purposes:
 ///
 /// - **Request guard** (`guard = Some(allow_private_ips)`): every request
 ///   is paused and the ones to non-public addresses are failed —
 ///   navigations triggered by clicks or scripts, redirects, subresources,
 ///   `fetch`/XHR — so the page can never *request* an internal URL, not
-///   just never *end* on one.
+///   just never *end* on one. A refused navigation of the page itself is
+///   aborted, which leaves it on the document it had instead of on an
+///   error page. `Fetch` does not see every request (cross-site iframes'
+///   and shared workers' own, WebSockets, speculative ones): those are
+///   refused by the browser's egress proxy (`cdp_egress`).
 /// - **Resource blocking** (`blocked`): requests of the blocked types are
 ///   failed without being sent. Without the guard only those types are
 ///   paused at all, so every other request costs no CDP round trip.
@@ -473,9 +532,11 @@ impl BlockedResources {
 /// without a pattern pauses every request.
 pub(crate) async fn install_request_interception(
     page: &Page,
+    main_frame: &FrameId,
     guard: Option<bool>,
+    lookups: Lookups,
     blocked: BlockedResources,
-) -> Result<tokio::task::JoinHandle<()>, String> {
+) -> Result<Interception, String> {
     let patterns: Vec<RequestPattern> = if guard.is_some() {
         vec![RequestPattern::builder().url_pattern("*").build()]
     } else {
@@ -495,12 +556,27 @@ pub(crate) async fn install_request_interception(
         .await
         .map_err(|e| format!("request guard listener: {e}"))?;
     let guard_page = page.clone();
-    let task = tokio::spawn(async move {
+    let main_frame = main_frame.clone();
+    let (refused, refused_document) = watch::channel(None);
+    let task: AbortOnDrop = tokio::spawn(async move {
         let verdicts = Arc::new(Mutex::new(HashMap::new()));
-        while let Some(event) = paused.next().await {
+        let mut answers = JoinSet::new();
+        loop {
+            let event = tokio::select! {
+                event = paused.next() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+                Some(_) = answers.join_next() => continue,
+            };
             let page = guard_page.clone();
+            let lookups = lookups.clone();
             let verdicts = verdicts.clone();
-            tokio::spawn(async move {
+            // The page's own navigations (not its iframes').
+            let refused = (event.resource_type == ResourceType::Document
+                && event.frame_id == main_frame)
+                .then(|| refused.clone());
+            answers.spawn(async move {
                 let url = event.request.url.clone();
                 let allowed = if blocked.blocks(&event.resource_type) {
                     debug!(url = %url, resource_type = ?event.resource_type, "Browser subresource not needed for this render blocked");
@@ -508,7 +584,9 @@ pub(crate) async fn install_request_interception(
                 } else {
                     match guard {
                         Some(allow_private_ips) => {
-                            let allowed = request_allowed(&url, allow_private_ips, &verdicts).await;
+                            let allowed =
+                                request_allowed(&url, allow_private_ips, &lookups, &verdicts)
+                                    .await;
                             if !allowed {
                                 debug!(url = %url, "Browser request to a non-public address blocked");
                             }
@@ -522,22 +600,31 @@ pub(crate) async fn install_request_interception(
                         .execute(ContinueRequestParams::new(event.request_id.clone()))
                         .await;
                 } else {
+                    let mut reason = ErrorReason::BlockedByClient;
+                    if let Some(refused) = refused {
+                        reason = ErrorReason::Aborted;
+                        let host = url::Url::parse(&url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string))
+                            .unwrap_or_default();
+                        refused.send_replace(Some(host));
+                    }
                     let _ = page
-                        .execute(FailRequestParams::new(
-                            event.request_id.clone(),
-                            ErrorReason::BlockedByClient,
-                        ))
+                        .execute(FailRequestParams::new(event.request_id.clone(), reason))
                         .await;
                 }
             });
         }
-    });
+    })
+    .into();
     let enable = FetchEnableParams::builder().patterns(patterns).build();
-    if let Err(e) = page.execute(enable).await {
-        task.abort();
-        return Err(format!("request guard: {e}"));
-    }
-    Ok(task)
+    page.execute(enable)
+        .await
+        .map_err(|e| format!("request guard: {e}"))?;
+    Ok(Interception {
+        refused_document,
+        _task: task,
+    })
 }
 
 #[cfg(test)]
@@ -546,10 +633,10 @@ mod tests {
 
     #[tokio::test]
     async fn request_guard_rules() {
-        let v = Mutex::new(HashMap::new());
+        let (v, l) = (Verdicts::default(), Lookups::new());
         // Non-network schemes pass.
-        assert!(request_allowed("data:text/plain,hi", false, &v).await);
-        assert!(request_allowed("blob:https://example.com/uuid", false, &v).await);
+        assert!(request_allowed("data:text/plain,hi", false, &l, &v).await);
+        assert!(request_allowed("blob:https://example.com/uuid", false, &l, &v).await);
         // Non-public IP literals never pass, even with the opt-out.
         for url in [
             "http://127.0.0.1/",
@@ -560,15 +647,35 @@ mod tests {
             "http://[::1]:8080/",
             "http://10.0.0.1/",
         ] {
-            assert!(!request_allowed(url, false, &v).await, "{url}");
-            assert!(!request_allowed(url, true, &v).await, "{url}");
+            assert!(!request_allowed(url, false, &l, &v).await, "{url}");
+            assert!(!request_allowed(url, true, &l, &v).await, "{url}");
         }
         // Public IP literals pass.
-        assert!(request_allowed("http://8.8.8.8/", false, &v).await);
+        assert!(request_allowed("http://8.8.8.8/", false, &l, &v).await);
         // Hostnames resolving to loopback: refused unless opted out.
-        assert!(!request_allowed("http://localhost:1234/", false, &v).await);
-        assert!(request_allowed("http://localhost:1234/", true, &v).await);
-        assert!(!request_allowed("not a url", false, &v).await);
+        assert!(!request_allowed("http://localhost:1234/", false, &l, &v).await);
+        assert!(request_allowed("http://localhost:1234/", true, &l, &v).await);
+        assert!(!request_allowed("not a url", false, &l, &v).await);
+    }
+
+    /// The guard's lookups wait for a place, and the requests of a page to
+    /// one host take one place together.
+    #[tokio::test]
+    async fn the_guard_looks_a_host_up_once_within_the_limits() {
+        let verdicts = Verdicts::default();
+        let mut lookups = Lookups::new();
+        lookups.process = Arc::new(tokio::sync::Semaphore::new(0));
+        let places = lookups.render.available_permits();
+        let requests = futures::future::join_all(
+            (0..places).map(|_| request_allowed("http://localhost/", true, &lookups, &verdicts)),
+        );
+        tokio::pin!(requests);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut requests).await;
+        assert!(early.is_err(), "looked up without a place");
+        assert_eq!(lookups.render.available_permits(), places - 1);
+        lookups.process.add_permits(1);
+        let answers = tokio::time::timeout(Duration::from_secs(5), requests).await;
+        assert!(answers.unwrap().into_iter().all(|allowed| allowed));
     }
 
     #[test]

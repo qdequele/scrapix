@@ -92,14 +92,27 @@ impl LabEvent {
         )
     }
 
-    /// The one usage event of a terminal crawl.
+    /// The usage event of a crawl that reports once, when it ends.
+    #[cfg(test)]
     pub fn crawl_final_usage(
         job_id: &str,
         project_id: &str,
         units: Value,
         description: String,
     ) -> Self {
-        let id = Uuid::new_v5(&LAB_NAMESPACE, format!("job:{job_id}:final").as_bytes());
+        Self::crawl_usage(job_id, project_id, "final", units, description)
+    }
+
+    /// One usage report of a crawl. `report` names it within the job: the
+    /// same report always has the same event id.
+    pub fn crawl_usage(
+        job_id: &str,
+        project_id: &str,
+        report: &str,
+        units: Value,
+        description: String,
+    ) -> Self {
+        let id = Uuid::new_v5(&LAB_NAMESPACE, format!("job:{job_id}:{report}").as_bytes());
         event(
             id,
             "usage.recorded",
@@ -137,6 +150,13 @@ pub enum JobFailure {
     NoPages,
     /// The Replace cleanup in Meilisearch failed; carries its error message.
     IndexCleanup(String),
+    /// Stopped while running: the team's balance is used up.
+    NoBalance,
+    /// Stopped while running: the project is over its monthly budget.
+    OverBudget,
+    /// Stopped while running: the project was deleted or its team is
+    /// inactive.
+    ProjectInactive,
     /// Anything else (a failure the engine did not classify).
     Other,
 }
@@ -176,6 +196,11 @@ pub fn failure_reason(failure: &JobFailure) -> &'static str {
                 "destination_rejected"
             }
         }
+        JobFailure::NoBalance => "insufficient_balance",
+        // Not in the contract's list of known codes, which is open: the Lab
+        // shows the event's message for them.
+        JobFailure::OverBudget => "project_budget_exhausted",
+        JobFailure::ProjectInactive => "project_inactive",
         JobFailure::Other => "internal",
     }
 }
@@ -809,6 +834,9 @@ mod tests {
         assert_eq!(r(JobFailure::Stalled), "stalled");
         assert_eq!(r(JobFailure::NoPages), "no_pages");
         assert_eq!(r(JobFailure::Other), "internal");
+        assert_eq!(r(JobFailure::NoBalance), "insufficient_balance");
+        assert_eq!(r(JobFailure::OverBudget), "project_budget_exhausted");
+        assert_eq!(r(JobFailure::ProjectInactive), "project_inactive");
         let cleanup = |m: &str| r(JobFailure::IndexCleanup(m.into()));
         // The Meilisearch SDK's error texts, as wrapped by the storage layer.
         for auth in [
@@ -845,6 +873,7 @@ mod tests {
         for code in [
             "stalled",
             "no_pages",
+            "insufficient_balance",
             "internal",
             "destination_auth",
             "destination_unreachable",

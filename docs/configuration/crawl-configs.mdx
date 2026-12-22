@@ -35,7 +35,7 @@ The simplest crawl config only needs `start_urls` and `index_uid`:
 | `max_depth` | `integer` | — | Maximum link depth from start URLs |
 | `max_pages` | `integer` | — | Maximum pages to crawl |
 | `allowed_domains` | `string[]` | `[]` | Strict domain whitelist |
-| `index_strategy` | `"update"` or `"replace"` | `"update"` | `replace` writes to the index, then on completion deletes the pages of a previous run of this crawl that were not crawled again (the legacy `replace_index: true` means the same). See [Replace and shared indexes](#replace-and-shared-indexes) |
+| `index_strategy` | `"update"` or `"replace"` | `"update"` | `replace` writes to the index, then on completion deletes the pages of a previous run of this crawl that no longer exist (the legacy `replace_index: true` means the same). See [Replace and shared indexes](#replace-and-shared-indexes) |
 | `headers` | `object` | `{}` | Custom HTTP headers |
 | `user_agents` | `string[]` | `[]` | User-Agent rotation list |
 
@@ -76,6 +76,39 @@ run no longer found. Documents of other crawls writing to the same index
 (another scope) are left alone, so a blog crawl and a docs crawl can share an
 index. Both fields are made filterable automatically.
 
+A document is deleted only when the run is sure its page is gone: the page
+answered 404 or 410, or no crawled page leads to it any more. The others are
+kept, and the job's `warnings` say so:
+
+- A page that could not be fetched (429, 5xx, 403, timeout, network error, bot
+  protection) keeps its documents, and those of the pages below its URL. A page
+  whose document was refused keeps its own.
+- When one of those failures may pass (429, 5xx, timeout, network error, bot
+  protection), only the pages that answered 404 or 410 are removed: the page
+  may be the only one that links to others. A page that fails this way at every
+  crawl holds the cleanup back each time: exclude it with `url_patterns`.
+- Pages refused at every crawl (401, 403, a file too large) only hold it back
+  when they are more than one page in ten, or more than 1,000.
+- When a sitemap could not be read whole, only the pages that answered 404 or
+  410 are removed: it failed (a sitemap that answers 404 or 410 is just
+  absent), it is over a size limit, or it lists more than `MAX_SITEMAP_URLS`
+  URLs.
+- The same applies to a job started on an older version of Scrapix.
+- The new documents are checked in Meilisearch first. If an indexing task
+  failed, if there are far fewer documents than pages indexed, or if either
+  cannot be read, only the pages that answered 404 or 410 are removed.
+
+When two crawls of the same `start_urls` into the same index overlap, neither
+deletes anything: each would take the other's documents for old ones. Both
+complete without waiting for the index, and say so in their `warnings`. A crawl
+that was already deleting when the other started stops there: what it deleted
+stays deleted. A paused
+crawl is not over: every run of the same crawl keeps the old documents until you
+resume or cancel it, and the warning names the paused job.
+
+A later run that reaches those pages, alone, cleans them up. The whole cleanup may take
+15 minutes; past that the job fails, and the new documents stay in the index.
+
 Documents indexed before `_crawl_scope` existed have none. The cleanup
 deletes those only when their `url` lies under one of the crawl's start URLs
 (same host, same path prefix).
@@ -98,7 +131,12 @@ scope stay in the index until you delete them (for example with
 `sitemap.enabled` defaults to **`true`**. Sitemap discovery is per-job (not
 shared across workers/domains), uses the same URL-pattern matcher as link
 extraction, keeps PDFs when the job's PDF feature is enabled, and runs off
-the hot path so it never blocks the first fetch.
+the hot path so it never blocks the first fetch. A sitemap over 50 MB once
+decompressed is ignored, and at most 200 MB of sitemaps are read per
+discovery: the URLs found up to there are kept. A crawl that replaces its index
+then keeps the pages it did not find (see
+[Replace and shared indexes](#replace-and-shared-indexes)). `Sitemap:` lines are read in
+the first 500 KB of `robots.txt`.
 
 ### Concurrency
 
@@ -223,7 +261,11 @@ Toggle individual extraction features:
   matches).
 
 With `block_split`, `custom` and `schema` are copied onto every block
-document of the page.
+document of the page. When the copies would pass 32 MB for one page, only its
+first block has them, and the page's metadata.
+
+A heading is kept up to 1,000 characters in the `h1`-`h6` fields of the blocks.
+The rest of a longer one is still in a block's text.
 
 #### Documents (PDF, office formats) and OCR
 

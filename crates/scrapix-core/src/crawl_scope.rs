@@ -16,6 +16,12 @@
 //! cleanup falls back to [`CrawlScope::contains`]: a document whose `url`
 //! lies under one of the start URLs (same host, path prefix on a `/`
 //! boundary) is the crawl's.
+//!
+//! A run does not always tell whether a page is gone: a fetch can fail for
+//! a passing reason. [`StalePages`] says which of the old documents the
+//! cleanup may delete, and keeps those the run could not check.
+
+use std::collections::{HashMap, HashSet};
 
 use url::Url;
 use uuid::Uuid;
@@ -83,6 +89,125 @@ impl CrawlScope {
     }
 }
 
+/// `(host, path)` pages, looked up with or without the pages below them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PageSet(HashMap<String, HashSet<String>>);
+
+impl PageSet {
+    /// False when `url` cannot be parsed.
+    fn insert(&mut self, url: &str) -> bool {
+        let Some((host, path)) = host_and_path(url) else {
+            return false;
+        };
+        self.0.entry(host).or_default().insert(path);
+        true
+    }
+
+    fn contains(&self, host: &str, path: &str) -> bool {
+        self.0.get(host).is_some_and(|paths| paths.contains(path))
+    }
+
+    /// Whether the page, or a page whose path is a parent of it, is here.
+    fn covers(&self, host: &str, path: &str) -> bool {
+        let Some(paths) = self.0.get(host) else {
+            return false;
+        };
+        let mut path = path;
+        loop {
+            if paths.contains(path) {
+                return true;
+            }
+            match path.rfind('/') {
+                Some(at) => path = path[..at].trim_end_matches('/'),
+                None => return false,
+            }
+        }
+    }
+}
+
+/// Which documents of earlier runs a Replace cleanup may delete, out of
+/// those the run did not re-index. By default, all of them.
+///
+/// A document is deleted only when the run is sure of it: its page answered
+/// 404 or 410, or no page led to it any more. A page that could not be
+/// fetched keeps its document, and those below its address too: the links to
+/// them could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StalePages {
+    /// Delete the documents of `gone` only.
+    keep_unfound: bool,
+    unreached: PageSet,
+    refused: PageSet,
+    /// Compared exactly, query included (scheme and fragment aside).
+    gone: HashSet<String>,
+}
+
+impl StalePages {
+    /// Keep the documents of a page that could not be fetched, and of the
+    /// pages below it.
+    pub fn keep_unreached(&mut self, url: &str) {
+        if !self.unreached.insert(url) {
+            self.keep_unfound = true;
+        }
+    }
+
+    /// Keep the documents of a page that was fetched but not indexed.
+    pub fn keep_refused(&mut self, url: &str) {
+        if !self.refused.insert(url) {
+            self.keep_unfound = true;
+        }
+    }
+
+    /// The page no longer exists: its documents go, whatever else is kept.
+    pub fn add_gone(&mut self, url: &str) {
+        self.gone.insert(exact_page(url).to_string());
+    }
+
+    /// Keep the documents of every page the run did not find: it does not
+    /// tell which ones are gone.
+    pub fn keep_unfound(&mut self) {
+        self.keep_unfound = true;
+    }
+
+    pub fn keeps_unfound(&self) -> bool {
+        self.keep_unfound
+    }
+
+    /// Every document the run did not re-index is stale.
+    pub fn is_everything(&self) -> bool {
+        !self.keep_unfound && self.unreached.0.is_empty() && self.refused.0.is_empty()
+    }
+
+    /// No document may be deleted.
+    pub fn is_nothing(&self) -> bool {
+        self.keep_unfound && self.gone.is_empty()
+    }
+
+    /// Whether a document of `url` that the run did not re-index may be
+    /// deleted.
+    pub fn is_stale(&self, url: &str) -> bool {
+        if self.gone.contains(exact_page(url)) {
+            return true;
+        }
+        if self.keep_unfound {
+            return false;
+        }
+        match host_and_path(url) {
+            Some((host, path)) => {
+                !self.unreached.covers(&host, &path) && !self.refused.contains(&host, &path)
+            }
+            // Not a page's address: nothing to compare.
+            None => self.is_everything(),
+        }
+    }
+}
+
+/// `url` without its scheme and fragment.
+fn exact_page(url: &str) -> &str {
+    let url = without_http_scheme(url);
+    url.split_once('#').map_or(url, |(page, _)| page)
+}
+
 /// `(host, path)` of an http(s) URL: host lowercase without a leading
 /// `www.`, path without trailing `/`.
 fn host_and_path(url: &str) -> Option<(String, String)> {
@@ -137,6 +262,68 @@ pub fn keep_https(requested: &str, final_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_failures_everything_is_stale() {
+        let stale = StalePages::default();
+        assert!(stale.is_everything() && !stale.is_nothing());
+        assert!(stale.is_stale("https://a.test/x"));
+    }
+
+    #[test]
+    fn an_unreached_page_keeps_its_documents_and_those_below_it() {
+        let mut stale = StalePages::default();
+        stale.keep_unreached("https://www.a.test/blog/?page=2");
+        assert!(!stale.is_everything());
+        for kept in [
+            "http://a.test/blog",
+            "https://a.test/blog/",
+            "https://a.test/blog/2024/post",
+        ] {
+            assert!(!stale.is_stale(kept), "{kept}");
+        }
+        for deleted in [
+            "https://a.test/blogging",
+            "https://a.test/",
+            "https://b.test/blog",
+        ] {
+            assert!(stale.is_stale(deleted), "{deleted}");
+        }
+        // A site whose home page is out of reach keeps everything.
+        stale.keep_unreached("https://b.test/");
+        assert!(!stale.is_stale("https://b.test/any/page"));
+    }
+
+    #[test]
+    fn a_refused_page_keeps_its_own_documents_only() {
+        let mut stale = StalePages::default();
+        stale.keep_refused("https://a.test/docs");
+        assert!(!stale.is_stale("https://a.test/docs/"));
+        assert!(stale.is_stale("https://a.test/docs/old"));
+    }
+
+    #[test]
+    fn a_gone_page_is_stale_whatever_is_kept() {
+        let mut stale = StalePages::default();
+        stale.keep_unreached("https://a.test/");
+        stale.keep_unfound();
+        assert!(stale.is_nothing());
+        stale.add_gone("https://a.test/p?id=1");
+        assert!(!stale.is_nothing());
+        assert!(stale.is_stale("http://a.test/p?id=1#top"));
+        assert!(!stale.is_stale("https://a.test/p?id=2"), "another page");
+        assert!(!stale.is_stale("https://a.test/unfound"));
+    }
+
+    #[test]
+    fn an_unreadable_address_keeps_everything() {
+        let mut stale = StalePages::default();
+        stale.keep_unreached("not a url");
+        assert!(stale.is_nothing());
+        let mut stale = StalePages::default();
+        stale.keep_refused("https://a.test/x");
+        assert!(!stale.is_stale("not a url"));
+    }
 
     #[test]
     fn scope_id_is_stable_across_scheme_order_and_trailing_slash() {

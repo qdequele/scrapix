@@ -512,6 +512,9 @@ fn html_literals(source: &str) -> Vec<String> {
     literals
 }
 
+const RANDOM_PAGES: usize = 800;
+const RANDOM_PAGES_SEED: u64 = 0x5C4A_9012_2026_0090;
+
 /// Every page of the corpus, each once.
 fn corpus() -> Vec<String> {
     fn add(pages: &mut Vec<String>, seen: &mut BTreeSet<String>, page: String) {
@@ -527,8 +530,8 @@ fn corpus() -> Vec<String> {
     }
     let handwritten = pages.len();
 
-    let mut rng = Rng(0x5C4A_9012_2026_0090);
-    for _ in 0..800 {
+    let mut rng = Rng(RANDOM_PAGES_SEED);
+    for _ in 0..RANDOM_PAGES {
         add(&mut pages, &mut seen, random_page(&mut rng));
     }
     let random = pages.len() - handwritten;
@@ -704,6 +707,62 @@ fn changed_on_purpose(page: &str) -> bool {
     })
 }
 
+/// Pages with a `<` and a later `>` of their own, in their text or in an
+/// attribute, that the legacy conversion took for a tag, deleting what is
+/// between them (`Vec<T>` in a code block): removing the leftover tags from
+/// html2md's output does not give the same Markdown.
+///
+/// That removal is all that may differ on them: html2md's own output must
+/// be the same before it, but for how the angle brackets of attributes are
+/// escaped (`%3C` in a link's target, `\<` in an image's text).
+fn keeps_its_angle_brackets_on_purpose(page: &str) -> bool {
+    [NON_CONTENT_TAGS, STRIPPED_TAGS.len()].iter().any(|&tags| {
+        let stripped = strip_tags(Cow::Borrowed(page), 0..tags);
+        let raw = parse_html(&stripped);
+        let legacy_raw = html2md::parse_html(&stripped);
+        let kept = restore_angle_brackets(strip_remaining_html(&raw));
+        if kept == legacy::strip_remaining_html(&legacy_raw) {
+            return false;
+        }
+        let decoded = |markdown: &str| {
+            let markdown = markdown.replace("%3C", "<").replace("%3E", ">");
+            markdown.replace("\\<", "<").replace("\\>", ">")
+        };
+        assert_eq!(
+            decoded(&restore_angle_brackets(Cow::Borrowed(&raw))),
+            decoded(&legacy_raw),
+            "more than the angle brackets changed: {}",
+            excerpt(page)
+        );
+        true
+    })
+}
+
+/// `page` with `‹` and `›` for the `<` and `>` of its text and attributes.
+fn without_angle_brackets(page: &str) -> String {
+    let neutral = |text: &str| text.replace('<', "\u{2039}").replace('>', "\u{203A}");
+    let mut dom = scraper::Html::parse_document(page);
+    let ids: Vec<_> = dom.tree.nodes().map(|node| node.id()).collect();
+    for id in ids {
+        let Some(mut node) = dom.tree.get_mut(id) else {
+            continue;
+        };
+        match node.value() {
+            scraper::Node::Text(text) => text.text = neutral(text).into(),
+            scraper::Node::Element(element) => {
+                for (_, value) in &mut element.attrs {
+                    let value_without = ["%3C", "%3c", "%3E", "%3e"]
+                        .iter()
+                        .fold(neutral(value), |v, encoded| v.replace(encoded, "_"));
+                    *value = value_without.into();
+                }
+            }
+            _ => {}
+        }
+    }
+    dom.html()
+}
+
 #[test]
 fn public_entry_points_match_the_legacy_implementation() {
     let mut pages = corpus();
@@ -712,6 +771,38 @@ fn public_entry_points_match_the_legacy_implementation() {
     let changed = all - pages.len();
     eprintln!("{changed} of {all} pages changed on purpose");
     assert!(changed * 10 < all, "{changed} of {all} pages left out");
+    // The same pages without the angle brackets of their text must match in
+    // everything else.
+    let handwritten: BTreeSet<String> = handwritten_pages().into_iter().collect();
+    let mut rng = Rng(RANDOM_PAGES_SEED);
+    let random: BTreeSet<String> = (0..RANDOM_PAGES).map(|_| random_page(&mut rng)).collect();
+    let (mut kept, mut by_origin, mut left_out) = (0, [0; 3], 0);
+    pages.retain_mut(|page| {
+        if !keeps_its_angle_brackets_on_purpose(page) {
+            return true;
+        }
+        kept += 1;
+        let origin = if handwritten.contains(page) {
+            0
+        } else if random.contains(page) {
+            1
+        } else {
+            2
+        };
+        by_origin[origin] += 1;
+        *page = without_angle_brackets(page);
+        let comparable = !changed_on_purpose(page) && !keeps_its_angle_brackets_on_purpose(page);
+        left_out += usize::from(!comparable);
+        comparable
+    });
+    let [handwritten, random, literals] = by_origin;
+    eprintln!(
+        "{kept} of {all} pages keep angle brackets the legacy conversion deleted \
+         ({handwritten} handwritten, {random} random, {literals} literals); \
+         {left_out} not compared without them"
+    );
+    assert!(kept > 0);
+    assert!(left_out * 50 < all, "{left_out} of {all} pages left out");
     let configs = [
         MarkdownConfig::default(),
         MarkdownConfig {

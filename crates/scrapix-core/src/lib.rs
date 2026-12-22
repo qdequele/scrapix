@@ -27,7 +27,7 @@ pub mod url_normalize;
 pub use ack::Ack;
 pub use ai_usage::AiUsage;
 pub use config::*;
-pub use crawl_scope::CrawlScope;
+pub use crawl_scope::{CrawlScope, StalePages};
 pub use document::*;
 pub use error::*;
 pub use job_spec::JobSpec;

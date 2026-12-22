@@ -463,7 +463,7 @@ async fn fetch_robots_body(client: &Client, config: &RobotsConfig, robots_url: &
 /// complete line before the limit and the rest is not read. A read error
 /// gives an empty body, as before. Decoding is `Response::text`'s (the
 /// `Content-Type` charset, UTF-8 by default).
-async fn read_capped_text(mut response: reqwest::Response) -> String {
+pub(crate) async fn read_capped_text(mut response: reqwest::Response) -> String {
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
