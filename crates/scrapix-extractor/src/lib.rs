@@ -277,7 +277,7 @@ impl Extractor {
 
     /// Extract all enabled features from HTML (parses DOM once internally)
     pub fn extract(&self, html: &str) -> Result<ExtractionResult, ExtractorError> {
-        let document = Html::parse_document(html);
+        let document = scrapix_parser::parse_html_document(html);
         self.extract_from_dom(&document)
     }
 

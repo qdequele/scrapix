@@ -1,6 +1,8 @@
 //! HTML to Markdown conversion
 
-use html2md::parse_html;
+mod convert;
+
+use convert::parse_html;
 use regex::Regex;
 use std::borrow::Cow;
 use std::sync::OnceLock;

@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 scrapix-core = { path = "../scrapix-core" }
+scrapix-parser = { path = "../scrapix-parser" }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

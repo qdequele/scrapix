@@ -1,7 +1,6 @@
 //! MiniHTML conversion — strips HTML to semantic tags with minimal attributes.
 
 use scraper::node::Node;
-use scraper::Html;
 
 /// Tags whose content is kept as-is (with allowed attributes).
 const KEPT_TAGS: &[&str] = &[
@@ -51,7 +50,7 @@ fn allowed_attrs(tag: &str) -> &'static [&'static str] {
 
 /// Convert full-page HTML to MiniHTML (all semantic content preserved).
 pub fn html_to_minihtml(html: &str) -> String {
-    let dom = Html::parse_document(html);
+    let dom = crate::dom::parse_html_document(html);
     let mut out = String::with_capacity(html.len() / 2);
     for child in dom.tree.root().children() {
         walk_node(&child, false, &mut out);
@@ -61,7 +60,7 @@ pub fn html_to_minihtml(html: &str) -> String {
 
 /// Convert HTML to MiniHTML, stripping boilerplate sections (nav, footer, header, aside).
 pub fn html_to_main_content_minihtml(html: &str) -> String {
-    let dom = Html::parse_document(html);
+    let dom = crate::dom::parse_html_document(html);
     let mut out = String::with_capacity(html.len() / 2);
     for child in dom.tree.root().children() {
         walk_node(&child, true, &mut out);

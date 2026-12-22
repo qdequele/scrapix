@@ -263,7 +263,7 @@ impl BlockSplitter {
     /// Split HTML into content blocks
     #[instrument(skip(self, html), level = "debug")]
     pub fn split(&self, html: &str) -> Result<ExtractedBlocks, BlockError> {
-        let document = Html::parse_document(html);
+        let document = scrapix_parser::parse_html_document(html);
         self.split_from_dom(&document)
     }
 
@@ -612,6 +612,22 @@ fn clean_heading(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// One stack frame per level used to abort the process.
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() {
+        let html = format!(
+            "<main><h2>Title</h2>{}The end of a long page, which must still be in the block once flattened.</main>",
+            "<span>".repeat(10_000)
+        );
+        let blocks = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || BlockSplitter::with_defaults().split(&html).unwrap())
+            .unwrap()
+            .join()
+            .expect("must not panic or overflow");
+        assert!(blocks.blocks[0].content.contains("The end of a long page"));
+    }
+
     #[test]
     fn headings_drop_invisible_characters() {
         let html = "<html><body><main><h1>Guide</h1><p>Intro paragraph long enough.</p>\
