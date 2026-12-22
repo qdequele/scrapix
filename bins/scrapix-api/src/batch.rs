@@ -189,6 +189,7 @@ pub(crate) fn parse_batch_body(body: Value) -> Result<ParsedBatch, ApiError> {
 
     let sample = scrape_request_for(&options, &urls[0])
         .map_err(|e| ApiError::new(format!("Invalid scrape options: {e}"), "validation_error"))?;
+    crate::validate_selector_count(&sample)?;
     Ok(ParsedBatch {
         urls,
         concurrency,

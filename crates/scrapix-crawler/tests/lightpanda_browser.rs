@@ -172,6 +172,53 @@ async fn sends_the_job_user_agent_and_headers() {
     assert!(render.result.html.contains("Matched"));
 }
 
+/// Each render has a connection, so a cookie jar, of its own: nothing a
+/// site sets in one render is sent by the next, which may belong to
+/// another project.
+#[tokio::test]
+async fn renders_share_no_cookies() {
+    let Some(r) = renderer(1).await else { return };
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/visit"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "sid=secret; Path=/; Max-Age=3600")
+                .set_body_raw("<html><body><p>visited</p></body></html>", "text/html"),
+        )
+        .mount(&server)
+        .await;
+    let url = format!("{}/visit", server.uri().replace("127.0.0.1", "localhost"));
+    for _ in 0..2 {
+        r.render(&url, None, &[], None).await.unwrap();
+    }
+    let mut requests = server.received_requests().await.unwrap();
+    requests.retain(|r| r.url.path() == "/visit");
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(request.headers.get("cookie").is_none(), "{request:?}");
+    }
+}
+
+/// Old libraries define `toJSON` on arrays and strings.
+#[tokio::test]
+async fn renders_a_page_that_defines_to_json() {
+    let Some(r) = renderer(1).await else { return };
+    let server = MockServer::start().await;
+    let url = serve(
+        &server,
+        "/old-library",
+        200,
+        "<!doctype html><html><head><script>\
+         Array.prototype.toJSON = String.prototype.toJSON = () => 'broken';\
+         </script></head><body><p>real content</p></body></html>",
+    )
+    .await;
+    let render = r.render(&url, None, &[], None).await.unwrap();
+    assert_eq!(render.result.final_url, url);
+    assert!(render.result.html.contains("<p>real content</p>"));
+}
+
 #[tokio::test]
 async fn refuses_raw_ip_targets_before_navigating() {
     let Some(r) = renderer(1).await else { return };
@@ -185,13 +232,13 @@ async fn refuses_raw_ip_targets_before_navigating() {
 }
 
 #[tokio::test]
-async fn reuses_connections_and_renders_in_parallel() {
+async fn renders_one_after_the_other_and_in_parallel() {
     let Some(r) = renderer(3).await else { return };
     let r = Arc::new(r);
     let server = MockServer::start().await;
     let url = serve(&server, "/spa", 200, SPA_PAGE).await;
 
-    // Sequential renders on the pool (connection reuse).
+    // Sequential renders, more than there are connections.
     for _ in 0..4 {
         let render = r.render(&url, None, &[], None).await.unwrap();
         assert!(render.result.html.contains("item gamma"));

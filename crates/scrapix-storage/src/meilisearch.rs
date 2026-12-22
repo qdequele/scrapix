@@ -2,7 +2,8 @@
 //!
 //! Primary storage for documents with full-text search, metadata, and vector capabilities.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,7 +19,7 @@ use tracing::{debug, error, info, instrument, warn};
 
 use scrapix_core::config::{FeaturesConfig, MeilisearchSettings};
 use scrapix_core::crawl_scope::{CRAWL_JOB_ID_FIELD, CRAWL_SCOPE_FIELD};
-use scrapix_core::{Ack, CrawlScope, Document, JobSpec, Result, ScrapixError};
+use scrapix_core::{Ack, CrawlScope, Document, JobSpec, Result, ScrapixError, StalePages};
 
 /// Default cap on the serialized size of one document-addition request
 /// (20 MiB): well under Meilisearch's default payload limit (100 MB) and
@@ -60,10 +61,13 @@ pub struct MeilisearchConfig {
     /// Timeout for each Meilisearch request (document batches, index
     /// lookups, settings). A timed-out request counts as a retryable failure.
     pub timeout: Duration,
-    /// Longest a document waits for buffer space while Meilisearch keeps
-    /// rejecting batches; past it the document is rejected
-    /// ("meilisearch backpressure timeout").
+    /// Longest a document waits while Meilisearch takes no batch; past it
+    /// the document is rejected ("meilisearch backpressure timeout"),
+    /// whether it is buffered or waits for buffer space.
     pub backpressure_timeout: Duration,
+    /// How long requests must have failed without one document batch
+    /// answered before [`MeilisearchStorage::is_stalled`] reports it.
+    pub stalled_after: Duration,
 }
 
 impl Default for MeilisearchConfig {
@@ -98,9 +102,21 @@ impl Default for MeilisearchConfig {
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             timeout: Duration::from_secs(30),
             backpressure_timeout: Duration::from_secs(60),
+            stalled_after: Duration::from_secs(30),
         }
     }
 }
+
+/// How long pages leave an index configuration alone after a failed attempt.
+/// Without it, each page of a job would wait for its own request timeout in
+/// turn. A flush of the index's documents still retries it first.
+const CONFIGURE_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// Reason given for the documents rejected after `backpressure_timeout`.
+const BACKPRESSURE_TIMEOUT: &str = "meilisearch backpressure timeout";
+
+/// Longest wait between two attempts to make room in a full buffer.
+const MAX_FLUSH_BACKOFF: Duration = Duration::from_secs(10);
 
 /// Called with the reason when Meilisearch permanently refused a document.
 pub type RejectFn = Box<dyn FnOnce(String) + Send>;
@@ -146,30 +162,54 @@ impl From<Ack> for DocAck {
     }
 }
 
-/// One buffered document with its completion token and its serialized
-/// size (JSON bytes, plus one for the separator).
+/// A document as the JSON sent to Meilisearch. A [`Document`] holding many
+/// small values takes many times the size of its JSON in memory, so documents
+/// wait in this form.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct JsonDocument(Box<serde_json::value::RawValue>);
+
+impl JsonDocument {
+    pub fn new(doc: &Document) -> Result<Self> {
+        serde_json::value::to_raw_value(doc)
+            .map(Self)
+            .map_err(|e| ScrapixError::Storage(format!("Failed to serialize a document: {e}")))
+    }
+
+    pub fn json(&self) -> &str {
+        self.0.get()
+    }
+}
+
+/// One buffered document with its completion token.
 struct Pending {
-    doc: Document,
+    doc: JsonDocument,
     ack: DocAck,
-    bytes: usize,
+}
+
+impl Pending {
+    /// Size in a JSON array payload: the document plus a separator.
+    fn bytes(&self) -> usize {
+        self.doc.json().len() + 1
+    }
 }
 
 /// Documents buffered for one index, oldest first.
 #[derive(Default)]
 struct IndexBuffer {
     queue: VecDeque<Pending>,
-    /// Sum of the queue's `bytes`.
+    /// Sum of the queue's [`Pending::bytes`].
     bytes: usize,
 }
 
 impl IndexBuffer {
     fn push_back(&mut self, pending: Pending) {
-        self.bytes += pending.bytes;
+        self.bytes += pending.bytes();
         self.queue.push_back(pending);
     }
 
     fn push_front(&mut self, pending: Pending) {
-        self.bytes += pending.bytes;
+        self.bytes += pending.bytes();
         self.queue.push_front(pending);
     }
 
@@ -182,10 +222,10 @@ impl IndexBuffer {
             let Some(next) = self.queue.front() else {
                 break;
             };
-            if !batch.is_empty() && bytes.saturating_add(next.bytes) > max_bytes {
+            if !batch.is_empty() && bytes.saturating_add(next.bytes()) > max_bytes {
                 break;
             }
-            bytes = bytes.saturating_add(next.bytes);
+            bytes = bytes.saturating_add(next.bytes());
             batch.extend(self.queue.pop_front());
         }
         self.bytes = self.bytes.saturating_sub(bytes);
@@ -193,8 +233,9 @@ impl IndexBuffer {
     }
 }
 
-/// Size of `doc` in a JSON array payload: its JSON bytes plus a separator.
-fn serialized_len(doc: &Document) -> usize {
+/// Number of bytes of `value` as JSON, counted without keeping them. A value
+/// that does not serialize counts for what was written before the error.
+pub fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     struct ByteCounter(usize);
     impl std::io::Write for ByteCounter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -206,10 +247,8 @@ fn serialized_len(doc: &Document) -> usize {
         }
     }
     let mut counter = ByteCounter(0);
-    // A document that fails to serialize counts as empty here; the request
-    // carrying it fails and is handled there.
-    let _ = serde_json::to_writer(&mut counter, doc);
-    counter.0 + 1
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 /// Failed document tasks of one index over a period, and the documents
@@ -309,20 +348,16 @@ fn unscoped_candidates_filter(job_id: &str) -> String {
     )
 }
 
-/// Primary keys of the unscoped `docs` (fetched with the primary key and
-/// `url`) that belong to `scope`. A document without a `url` is never
-/// selected: it was not indexed by a crawl.
-fn unscoped_ids_in_scope(
+/// Primary keys of the `docs` (fetched with the primary key and `url`)
+/// whose `url` is `selected`. A document without a `url` never is: it was
+/// not indexed by a crawl.
+fn ids_with_url(
     docs: &[serde_json::Value],
     primary_key: &str,
-    scope: &CrawlScope,
+    selected: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     docs.iter()
-        .filter(|d| {
-            d.get("url")
-                .and_then(|u| u.as_str())
-                .is_some_and(|u| scope.contains(u))
-        })
+        .filter(|d| d.get("url").and_then(|u| u.as_str()).is_some_and(&selected))
         .filter_map(|d| match d.get(primary_key)? {
             serde_json::Value::String(s) => Some(s.clone()),
             serde_json::Value::Number(n) => Some(n.to_string()),
@@ -332,7 +367,7 @@ fn unscoped_ids_in_scope(
 }
 
 /// JSON text with object keys sorted at every level (array order kept).
-fn canonical_json(v: &serde_json::Value) -> String {
+pub(crate) fn canonical_json(v: &serde_json::Value) -> String {
     use serde_json::Value;
     match v {
         Value::Object(map) => {
@@ -386,11 +421,105 @@ pub struct MeilisearchStorage {
     /// Serializes flushes so a failed batch is re-queued before the next
     /// attempt reads the buffer (keeps per-index order, no double sends).
     flush_lock: tokio::sync::Mutex<()>,
-    /// Index configurations already applied, keyed by a fingerprint of
-    /// (index, keep_settings, derived settings). Concurrent pages of a job
-    /// wait on the same cell, so its settings are submitted before any of
-    /// its documents.
-    configured: parking_lot::Mutex<HashMap<u64, std::sync::Arc<tokio::sync::OnceCell<()>>>>,
+    /// What each index should be configured with; shared by the storages of
+    /// a worker (see [`IndexConfigurations`]).
+    configurations: Arc<IndexConfigurations>,
+    /// Tells this storage's configuration requests from another storage's.
+    id: u64,
+    /// The requests that failed since Meilisearch last answered a document
+    /// batch (`None` while it does).
+    failing: parking_lot::Mutex<Option<Failing>>,
+}
+
+/// Requests failing without one document batch answered in between. Other
+/// answers do not count: a Meilisearch with a full disk still serves its
+/// index lookups.
+#[derive(Clone, Copy)]
+struct Failing {
+    /// Start of the first one.
+    since: tokio::time::Instant,
+    /// End of the last one.
+    last: tokio::time::Instant,
+    count: u32,
+}
+
+/// Indexes remembered by [`IndexConfigurations`]; past it the least recently
+/// used one is forgotten.
+const MAX_CONFIGURED_INDEXES: usize = 10_000;
+
+/// Configuration requests remembered per index.
+const MAX_REQUESTS_PER_INDEX: usize = 1024;
+
+/// The configuration last requested for each index, by Meilisearch URL and
+/// index uid. Jobs that write to one index through different storages
+/// (another key, batch size or primary key) must share one of these: only the
+/// newest request is ever sent, so an older job cannot put its settings back
+/// over a newer job's, whatever failed or arrives late.
+#[derive(Default)]
+pub struct IndexConfigurations {
+    indexes: parking_lot::Mutex<HashMap<(String, String), Arc<IndexConfiguration>>>,
+}
+
+struct IndexConfiguration {
+    requests: parking_lot::Mutex<ConfigurationRequests>,
+    /// Held while a configuration is sent, so that two are never sent at
+    /// once or out of order. The request last applied.
+    applied: tokio::sync::Mutex<Option<u64>>,
+}
+
+struct ConfigurationRequests {
+    /// Every request seen, by the hash of its job and settings: a later page
+    /// of an older job is not a new request.
+    seen: HashSet<u64>,
+    order: VecDeque<u64>,
+    newest: Option<ConfigurationRequest>,
+    last_used: tokio::time::Instant,
+}
+
+/// One job's index configuration.
+#[derive(Clone)]
+struct ConfigurationRequest {
+    id: u64,
+    /// The storage that asked for it last, the one that sends it.
+    storage: u64,
+    features: FeaturesConfig,
+    spec: Option<JobSpec>,
+    failed_at: Option<tokio::time::Instant>,
+}
+
+impl IndexConfigurations {
+    fn get(&self, url: &str, index_uid: &str) -> Option<Arc<IndexConfiguration>> {
+        let key = (url.trim_end_matches('/').to_string(), index_uid.to_string());
+        self.indexes.lock().get(&key).cloned()
+    }
+
+    fn get_or_insert(&self, url: &str, index_uid: &str) -> Arc<IndexConfiguration> {
+        let key = (url.trim_end_matches('/').to_string(), index_uid.to_string());
+        let mut indexes = self.indexes.lock();
+        if !indexes.contains_key(&key) && indexes.len() >= MAX_CONFIGURED_INDEXES {
+            let oldest = indexes
+                .iter()
+                .min_by_key(|(_, index)| index.requests.lock().last_used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                indexes.remove(&oldest);
+            }
+        }
+        indexes
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(IndexConfiguration {
+                    requests: parking_lot::Mutex::new(ConfigurationRequests {
+                        seen: HashSet::new(),
+                        order: VecDeque::new(),
+                        newest: None,
+                        last_used: tokio::time::Instant::now(),
+                    }),
+                    applied: tokio::sync::Mutex::new(None),
+                })
+            })
+            .clone()
+    }
 }
 
 /// A Meilisearch client. The SDK unwraps the `Authorization` header it
@@ -424,6 +553,16 @@ impl MeilisearchStorage {
     /// [`configure_index`](Self::configure_index), which honors per-job
     /// `keep_settings`.
     pub fn connect(config: MeilisearchConfig) -> Result<Self> {
+        Self::connect_with(config, Arc::default())
+    }
+
+    /// [`connect`](Self::connect), sharing `configurations` with the other
+    /// storages that may write to the same index.
+    pub fn connect_with(
+        config: MeilisearchConfig,
+        configurations: Arc<IndexConfigurations>,
+    ) -> Result<Self> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let client = new_client(&config.url, config.api_key.as_deref()).map_err(|e| {
             ScrapixError::Storage(format!("Failed to create Meilisearch client: {}", e))
         })?;
@@ -435,7 +574,9 @@ impl MeilisearchStorage {
             index,
             pending: parking_lot::Mutex::new(HashMap::new()),
             flush_lock: tokio::sync::Mutex::new(()),
-            configured: parking_lot::Mutex::new(HashMap::new()),
+            configurations,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            failing: parking_lot::Mutex::new(None),
         })
     }
 
@@ -453,6 +594,56 @@ impl MeilisearchStorage {
     /// [`MeilisearchConfig::max_batch_bytes`]).
     pub fn max_batch_bytes(&self) -> usize {
         self.config.max_batch_bytes.max(1)
+    }
+
+    /// Whether Meilisearch has not answered a document batch for
+    /// `stalled_after`: those sent since then failed retryably (timeout,
+    /// connection error, 5xx).
+    pub fn is_stalled(&self) -> bool {
+        self.failing_for()
+            .is_some_and(|failing| failing >= self.config.stalled_after)
+    }
+
+    /// How long Meilisearch has not answered a document batch, counted from
+    /// the first failed request (`None` while it does).
+    pub fn failing_for(&self) -> Option<Duration> {
+        self.failing.lock().map(|f| f.since.elapsed())
+    }
+
+    /// Whether that lasts for `backpressure_timeout`.
+    fn given_up(&self) -> bool {
+        self.failing_for()
+            .is_some_and(|failing| failing >= self.config.backpressure_timeout)
+    }
+
+    /// Record that a request started at `started` got no answer.
+    fn note_failure(&self, started: tokio::time::Instant) {
+        let mut failing = self.failing.lock();
+        let now = tokio::time::Instant::now();
+        let failing = failing.get_or_insert(Failing {
+            since: started,
+            last: now,
+            count: 0,
+        });
+        failing.last = now;
+        failing.count = failing.count.saturating_add(1);
+    }
+
+    /// How long to leave Meilisearch alone after its last failure: shared by
+    /// all the documents waiting for buffer space, so that they make one
+    /// attempt together and not one each.
+    fn retry_in(&self) -> Duration {
+        self.failing.lock().map_or(Duration::ZERO, |f| {
+            let doublings = f.count.saturating_sub(1).min(5);
+            (Duration::from_millis(500) * (1 << doublings))
+                .min(MAX_FLUSH_BACKOFF)
+                .saturating_sub(f.last.elapsed())
+        })
+    }
+
+    /// Whether a request failed since `at`.
+    fn failed_since(&self, at: tokio::time::Instant) -> bool {
+        self.failing.lock().is_some_and(|f| f.last >= at)
     }
 
     /// Initialize index with configured settings
@@ -538,47 +729,82 @@ impl MeilisearchStorage {
         index_uid: &str,
         ack: impl Into<DocAck>,
     ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + self.config.backpressure_timeout;
         let ack = ack.into();
+        let doc = match JsonDocument::new(&doc) {
+            Ok(doc) => doc,
+            Err(e) => {
+                ack.reject(e.to_string());
+                return Err(e);
+            }
+        };
+        self.add_before(doc, index_uid, ack, deadline).await
+    }
+
+    /// [`add_document_to_index`](Self::add_document_to_index) for all the
+    /// documents of one page, which share one backpressure deadline: past
+    /// it, the documents still waiting for buffer space are rejected.
+    pub async fn add_page_to_index(&self, docs: Vec<(JsonDocument, DocAck)>, index_uid: &str) {
+        let deadline = tokio::time::Instant::now() + self.config.backpressure_timeout;
+        for (doc, ack) in docs {
+            if let Err(e) = self.add_before(doc, index_uid, ack, deadline).await {
+                warn!(index = %index_uid, error = %e, "Failed to buffer document for Meilisearch");
+            }
+        }
+    }
+
+    async fn add_before(
+        &self,
+        doc: JsonDocument,
+        index_uid: &str,
+        ack: DocAck,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
         let batch_size = self.batch_size();
         let max_bytes = self.max_batch_bytes();
-        let bytes = serialized_len(&doc);
-        let deadline = tokio::time::Instant::now() + self.config.backpressure_timeout;
-        let mut backoff = Duration::from_millis(500);
         while self.buffer_full(index_uid) {
-            if tokio::time::Instant::now() >= deadline {
-                let reason = "meilisearch backpressure timeout".to_string();
-                ack.reject(reason.clone());
-                return Err(ScrapixError::Storage(format!("{reason} ({index_uid})")));
+            let now = tokio::time::Instant::now();
+            if now >= deadline || self.given_up() {
+                ack.reject(BACKPRESSURE_TIMEOUT.to_string());
+                return Err(ScrapixError::Storage(format!(
+                    "{BACKPRESSURE_TIMEOUT} ({index_uid})"
+                )));
             }
-            if let Err(e) = self.flush_index(index_uid).await {
-                if !self.buffer_full(index_uid) {
-                    // A permanently refused batch freed space: re-check now.
-                    continue;
-                }
-                let wait =
-                    backoff.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            // Never longer than a second, to see room or a recovery that
+            // another task made.
+            let step = deadline.min(now + Duration::from_secs(1));
+            let retry_in = self.retry_in();
+            if !retry_in.is_zero() {
+                tokio::time::sleep_until(step.min(now + retry_in)).await;
+                continue;
+            }
+            let Ok(guard) = tokio::time::timeout_at(step, self.flush_lock.lock()).await else {
+                continue;
+            };
+            if !self.buffer_full(index_uid) || !self.retry_in().is_zero() {
+                continue;
+            }
+            if let Err(e) = self.flush_index_locked(index_uid, guard).await {
                 warn!(
                     index = %index_uid,
                     error = %e,
-                    retry_in_ms = wait.as_millis() as u64,
-                    "Meilisearch buffer full and flush failed; waiting before retry"
+                    retry_in_ms = self.retry_in().as_millis() as u64,
+                    "Meilisearch buffer full and flush failed"
                 );
-                tokio::time::sleep(wait).await;
-                backoff = (backoff * 2).min(Duration::from_secs(10));
             }
         }
 
         let (buffered, buffered_bytes) = {
             let mut pending = self.pending.lock();
             let buffer = pending.entry(index_uid.to_string()).or_default();
-            buffer.push_back(Pending { doc, ack, bytes });
+            buffer.push_back(Pending { doc, ack });
             (buffer.queue.len(), buffer.bytes)
         };
 
         if buffered >= batch_size || buffered_bytes >= max_bytes {
             // A retryable failure keeps the documents buffered; the periodic
             // flush (or the next add) retries them.
-            if let Err(e) = self.flush_index(index_uid).await {
+            if let Err(e) = self.flush_index_before(index_uid, deadline).await {
                 warn!(index = %index_uid, error = %e, "Batch flush failed");
             }
         }
@@ -628,9 +854,38 @@ impl MeilisearchStorage {
     /// refused for its size (413) is split in two and each half retried (a
     /// single document refused for its size is rejected); a retryable
     /// failure puts the unsent documents back at the front of the buffer and
-    /// stops. Returns the accepted count, or the first error.
+    /// stops, or rejects the whole buffer once Meilisearch has taken no batch
+    /// for `backpressure_timeout`. Returns the accepted count, or the first
+    /// error.
     async fn flush_index(&self, index_uid: &str) -> Result<usize> {
-        let _guard = self.flush_lock.lock().await;
+        let guard = self.flush_lock.lock().await;
+        self.flush_index_locked(index_uid, guard).await
+    }
+
+    /// [`flush_index`](Self::flush_index), waiting for a flush already
+    /// running until `deadline` at most. Nothing is sent when a request
+    /// failed during that wait: it would only fail in turn.
+    async fn flush_index_before(
+        &self,
+        index_uid: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<usize> {
+        let asked = tokio::time::Instant::now();
+        match tokio::time::timeout_at(deadline, self.flush_lock.lock()).await {
+            Ok(_) if self.failed_since(asked) => Ok(0),
+            Ok(guard) => self.flush_index_locked(index_uid, guard).await,
+            Err(_) => Err(ScrapixError::Storage(format!(
+                "another flush of {index_uid} is still running"
+            ))),
+        }
+    }
+
+    async fn flush_index_locked(
+        &self,
+        index_uid: &str,
+        _guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<usize> {
+        self.apply_newest_configuration(index_uid, true).await;
         let batch_size = self.batch_size();
         let max_bytes = self.max_batch_bytes();
         let index = self.client.index(index_uid);
@@ -661,10 +916,13 @@ impl MeilisearchStorage {
                 debug!(count, index = %index_uid, "Submitting documents to Meilisearch");
 
                 let sent = {
-                    let docs: Vec<&Document> = chunk.iter().map(|p| &p.doc).collect();
+                    let docs: Vec<&JsonDocument> = chunk.iter().map(|p| &p.doc).collect();
                     self.bounded(index.add_documents(&docs, Some(&self.config.primary_key)))
                         .await
                 };
+                if !matches!(sent, Err(CallError::Retryable(_))) {
+                    *self.failing.lock() = None;
+                }
                 match sent {
                     Ok(task) => {
                         for pending in chunk {
@@ -714,6 +972,11 @@ impl MeilisearchStorage {
                         for doc in chunk.into_iter().rev() {
                             buffer.push_front(doc);
                         }
+                        let expired = self.given_up().then(|| pending.remove(index_uid));
+                        drop(pending);
+                        for expired in expired.flatten().into_iter().flat_map(|b| b.queue) {
+                            expired.ack.reject(BACKPRESSURE_TIMEOUT.to_string());
+                        }
                         return Err(ScrapixError::Storage(format!(
                             "Failed to add documents to {}: {}",
                             index_uid, e
@@ -730,12 +993,14 @@ impl MeilisearchStorage {
     }
 
     /// Run one Meilisearch call under the configured request timeout and
-    /// classify its failure.
+    /// classify its failure. A retryable one is recorded as such; only the
+    /// answer to a document batch ends an outage (see [`Failing`]).
     async fn bounded<T>(
         &self,
         call: impl std::future::Future<Output = std::result::Result<T, meilisearch_sdk::errors::Error>>,
     ) -> std::result::Result<T, CallError> {
-        match tokio::time::timeout(self.config.timeout, call).await {
+        let started = tokio::time::Instant::now();
+        let result = match tokio::time::timeout(self.config.timeout, call).await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) if is_payload_too_large(&e) => Err(CallError::TooLarge(e.to_string())),
             Ok(Err(e)) if is_permanent(&e) => Err(CallError::Permanent(e.to_string())),
@@ -744,7 +1009,11 @@ impl MeilisearchStorage {
                 "request timed out after {}s",
                 self.config.timeout.as_secs()
             ))),
+        };
+        if matches!(result, Err(CallError::Retryable(_))) {
+            self.note_failure(started);
         }
+        result
     }
 
     /// Wait for a Meilisearch task to complete by polling.
@@ -777,33 +1046,114 @@ impl MeilisearchStorage {
         }
     }
 
-    /// [`configure_index`](Self::configure_index) once per distinct job
-    /// configuration: pages of the same (index, keep_settings, settings)
-    /// share one attempt (concurrent callers wait for it); a job with other
-    /// settings on the same index gets them applied. A failed attempt is
-    /// retried by the next page.
+    /// Configure `index_uid` for a job, once per job and settings: records
+    /// the request, then [`apply_configuration`](Self::apply_configuration).
     pub async fn ensure_configured(
         &self,
         index_uid: &str,
+        job_id: &str,
         features: &FeaturesConfig,
         spec: Option<&JobSpec>,
     ) {
-        let fingerprint = self.settings_fingerprint(index_uid, features, spec);
-        let cell = self
-            .configured
+        self.request_configuration(index_uid, job_id, features, spec);
+        self.apply_configuration(index_uid).await;
+    }
+
+    /// Record, without calling Meilisearch, that a page of `job_id` asks for
+    /// this configuration of `index_uid`. The first page of a job replaces
+    /// what older jobs asked for; their later pages change nothing.
+    pub fn request_configuration(
+        &self,
+        index_uid: &str,
+        job_id: &str,
+        features: &FeaturesConfig,
+        spec: Option<&JobSpec>,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (job_id, self.settings_fingerprint(index_uid, features, spec)).hash(&mut hasher);
+        let id = hasher.finish();
+
+        let index = self
+            .configurations
+            .get_or_insert(&self.config.url, index_uid);
+        let mut requests = index.requests.lock();
+        requests.last_used = tokio::time::Instant::now();
+        if let Some(newest) = requests.newest.as_mut().filter(|r| r.id == id) {
+            newest.storage = self.id;
+            return;
+        }
+        if !requests.seen.insert(id) {
+            return;
+        }
+        requests.order.push_back(id);
+        if requests.order.len() > MAX_REQUESTS_PER_INDEX {
+            if let Some(oldest) = requests.order.pop_front() {
+                requests.seen.remove(&oldest);
+            }
+        }
+        requests.newest = Some(ConfigurationRequest {
+            id,
+            storage: self.id,
+            features: features.clone(),
+            spec: spec.cloned(),
+            failed_at: None,
+        });
+    }
+
+    /// Send the newest configuration requested for `index_uid`, if this
+    /// storage asked for it and it is not applied yet. Concurrent callers
+    /// share one attempt. A failed one is retried before the index's next
+    /// flush, and by the calls made `CONFIGURE_RETRY_AFTER` later; until then
+    /// they do not wait for it.
+    pub async fn apply_configuration(&self, index_uid: &str) {
+        self.apply_newest_configuration(index_uid, false).await;
+    }
+
+    /// Unless `retry_now`, a recent failed attempt is not repeated. Best
+    /// effort: the documents are sent either way.
+    async fn apply_newest_configuration(&self, index_uid: &str, retry_now: bool) {
+        let Some(index) = self.configurations.get(&self.config.url, index_uid) else {
+            return;
+        };
+        let mine = || {
+            index
+                .requests
+                .lock()
+                .newest
+                .as_ref()
+                .is_some_and(|r| r.storage == self.id)
+        };
+        if !mine() {
+            return;
+        }
+        let mut applied = index.applied.lock().await;
+        // Read under the lock: a newer job may have asked in the meantime.
+        let newest = index.requests.lock().newest.clone();
+        let Some(request) = newest.filter(|r| r.storage == self.id && *applied != Some(r.id))
+        else {
+            return;
+        };
+        let failed_recently = request
+            .failed_at
+            .is_some_and(|at| at.elapsed() < CONFIGURE_RETRY_AFTER);
+        if failed_recently && !retry_now {
+            return;
+        }
+        if self
+            .configure_index(index_uid, &request.features, request.spec.as_ref())
+            .await
+        {
+            *applied = Some(request.id);
+        } else if let Some(newest) = index
+            .requests
             .lock()
-            .entry(fingerprint)
-            .or_default()
-            .clone();
-        let _ = cell
-            .get_or_try_init(|| async {
-                if self.configure_index(index_uid, features, spec).await {
-                    Ok(())
-                } else {
-                    Err(())
-                }
-            })
-            .await;
+            .newest
+            .as_mut()
+            .filter(|r| r.id == request.id)
+        {
+            newest.failed_at = Some(tokio::time::Instant::now());
+        }
     }
 
     /// Stable fingerprint of a job's index configuration: (index,
@@ -846,24 +1196,33 @@ impl MeilisearchStorage {
     ) -> bool {
         let keep_settings = spec.is_some_and(|s| s.keep_settings);
         let index = self.client.index(index_uid);
-        let exists =
-            match tokio::time::timeout(self.config.timeout, self.client.get_index(index_uid)).await
+        let started = tokio::time::Instant::now();
+        let found =
+            tokio::time::timeout(self.config.timeout, self.client.get_index(index_uid)).await;
+        let answered = match &found {
+            Ok(Ok(_)) => true,
+            Ok(Err(e)) => is_permanent(e),
+            Err(_) => false,
+        };
+        if !answered {
+            self.note_failure(started);
+        }
+        let exists = match found {
+            Ok(Ok(_)) => true,
+            Ok(Err(meilisearch_sdk::errors::Error::Meilisearch(e)))
+                if e.error_code == meilisearch_sdk::errors::ErrorCode::IndexNotFound =>
             {
-                Ok(Ok(_)) => true,
-                Ok(Err(meilisearch_sdk::errors::Error::Meilisearch(e)))
-                    if e.error_code == meilisearch_sdk::errors::ErrorCode::IndexNotFound =>
-                {
-                    false
-                }
-                Ok(Err(e)) => {
-                    warn!(index = %index_uid, error = %e, "Failed to look up index");
-                    return false;
-                }
-                Err(_) => {
-                    warn!(index = %index_uid, "Timed out looking up index");
-                    return false;
-                }
-            };
+                false
+            }
+            Ok(Err(e)) => {
+                warn!(index = %index_uid, error = %e, "Failed to look up index");
+                return false;
+            }
+            Err(_) => {
+                warn!(index = %index_uid, "Timed out looking up index");
+                return false;
+            }
+        };
 
         if !exists {
             // Tasks on one index run in order, so settings and documents
@@ -1028,6 +1387,40 @@ impl MeilisearchStorage {
         settings
     }
 
+    /// Whether `index_uid` holds every document of `ids`, each written by
+    /// `job_id` (its `_crawl_job_id`). An index or a document that is gone
+    /// is `Ok(false)`; an error means Meilisearch could not say.
+    pub async fn holds_job_documents(
+        &self,
+        index_uid: &str,
+        ids: &[String],
+        job_id: &str,
+    ) -> Result<bool> {
+        let index = self.client.index(index_uid);
+        let mut query = DocumentsQuery::new(&index);
+        query
+            .with_ids(ids.iter().map(String::as_str))
+            .with_fields([CRAWL_JOB_ID_FIELD])
+            .with_limit(ids.len());
+        match self
+            .bounded(index.get_documents_with::<serde_json::Value>(&query))
+            .await
+        {
+            Ok(page) => Ok(!ids.is_empty()
+                && page
+                    .results
+                    .iter()
+                    .filter(|d| d.get(CRAWL_JOB_ID_FIELD).and_then(|v| v.as_str()) == Some(job_id))
+                    .count()
+                    == ids.len()),
+            Err(e) if e.message().contains("index_not_found") => Ok(false),
+            Err(e) => Err(ScrapixError::Storage(format!(
+                "Failed to look up documents in {index_uid}: {}",
+                e.message()
+            ))),
+        }
+    }
+
     /// Get document count in the index
     pub async fn count(&self) -> Result<u64> {
         let stats = self
@@ -1170,61 +1563,76 @@ impl MeilisearchStorage {
         Ok(())
     }
 
+    /// First step of the Replace cleanup: wait for the index's pending tasks,
+    /// so that the job's documents can be counted, and make the fields the
+    /// cleanup filters on filterable when the index lacks them.
+    pub async fn prepare_stale_cleanup(
+        meilisearch_url: &str,
+        api_key: Option<&str>,
+        index_uid: &str,
+    ) -> Result<()> {
+        let client = Self::cleanup_client(meilisearch_url, api_key)?;
+        Self::wait_for_index_idle_with_client(&client, index_uid, Duration::from_secs(300)).await?;
+        Self::ensure_cleanup_filterable_with_client(&client, &client.index(index_uid)).await
+    }
+
+    fn cleanup_client(meilisearch_url: &str, api_key: Option<&str>) -> Result<Client> {
+        new_client(meilisearch_url, api_key).map_err(|e| {
+            ScrapixError::Storage(format!(
+                "Failed to create Meilisearch client for stale cleanup: {}",
+                e,
+            ))
+        })
+    }
+
     /// Replace index strategy: after a crawl completes, delete the documents
     /// of this crawl's scope that the job did not (re)index, preserving
     /// freshly crawled ones and every other crawl's documents in the same
-    /// index.
+    /// index. Only documents `stale` allows are deleted. Runs after
+    /// [`Self::prepare_stale_cleanup`].
     ///
     /// 1. Documents carrying `_crawl_scope = scope` and another
-    ///    `_crawl_job_id` are deleted by filter.
+    ///    `_crawl_job_id` are deleted, by filter when all of them are stale,
+    ///    else one by one from their `url`.
     /// 2. Documents without `_crawl_scope` (indexed before it existed) are
     ///    deleted only when their `url` lies under one of the crawl's start
     ///    URLs ([`CrawlScope::contains`]); the others are left alone.
-    ///
-    /// Both fields are made filterable first when the index lacks them.
     pub async fn delete_stale_documents(
         meilisearch_url: &str,
         api_key: Option<&str>,
         index_uid: &str,
         job_id: &str,
         scope: &CrawlScope,
+        stale: &StalePages,
     ) -> Result<()> {
-        let client = new_client(meilisearch_url, api_key).map_err(|e| {
-            ScrapixError::Storage(format!(
-                "Failed to create Meilisearch client for stale cleanup: {}",
-                e,
-            ))
-        })?;
-
-        // Wait for all pending indexing tasks to settle first
-        Self::wait_for_index_idle_with_client(&client, index_uid, Duration::from_secs(300)).await?;
-
+        let client = Self::cleanup_client(meilisearch_url, api_key)?;
         let mut index = client.index(index_uid);
-        Self::ensure_cleanup_filterable_with_client(&client, &index).await?;
 
         info!(
             index = %index_uid,
             job_id = %job_id,
             scope = %scope.id(),
+            all = stale.is_everything(),
             "Deleting stale documents of this crawl's scope not indexed by this job"
         );
 
-        let filter = scoped_stale_filter(scope, job_id);
-        let mut query = DocumentDeletionQuery::new(&index);
-        query.with_filter(&filter);
-        let task_info = index.delete_documents_with(&query).await.map_err(|e| {
-            ScrapixError::Storage(format!(
-                "Failed to delete stale documents from {}: {}",
-                index_uid, e,
-            ))
-        })?;
-        Self::wait_cleanup_task(&client, task_info, index_uid).await?;
+        if stale.is_everything() {
+            let filter = scoped_stale_filter(scope, job_id);
+            let mut query = DocumentDeletionQuery::new(&index);
+            query.with_filter(&filter);
+            let task_info = index.delete_documents_with(&query).await.map_err(|e| {
+                ScrapixError::Storage(format!(
+                    "Failed to delete stale documents from {}: {}",
+                    index_uid, e,
+                ))
+            })?;
+            Self::wait_cleanup_task(&client, task_info, index_uid).await?;
+        }
 
-        // Documents indexed before `_crawl_scope` existed.
         let primary_key = match index.get_primary_key().await {
             Ok(Some(pk)) => pk.to_string(),
             Ok(None) => {
-                info!(index = %index_uid, "Index has no primary key yet, no unscoped documents to clean up");
+                info!(index = %index_uid, "Index has no primary key yet, no other documents to clean up");
                 return Ok(());
             }
             Err(e) => {
@@ -1234,50 +1642,78 @@ impl MeilisearchStorage {
                 )))
             }
         };
+        let mut deleted = 0;
+        if !stale.is_everything() {
+            let filter = scoped_stale_filter(scope, job_id);
+            deleted += Self::delete_listed(&client, &index, &filter, &primary_key, |url| {
+                stale.is_stale(url)
+            })
+            .await?;
+        }
+        // Documents indexed before `_crawl_scope` existed.
         let filter = unscoped_candidates_filter(job_id);
-        let mut ids = Vec::new();
-        let mut offset = 0usize;
+        deleted += Self::delete_listed(&client, &index, &filter, &primary_key, |url| {
+            scope.contains(url) && stale.is_stale(url)
+        })
+        .await?;
+
+        info!(
+            index = %index_uid,
+            job_id = %job_id,
+            deleted_by_id = deleted,
+            "Stale document cleanup completed"
+        );
+        Ok(())
+    }
+
+    /// Delete the documents matching `filter` whose `url` is `selected`, and
+    /// return how many. Each page of them is deleted as soon as it is listed,
+    /// before the next one is: a deletion by id has no condition, so a
+    /// document that another crawl indexes again during the cleanup must no
+    /// longer match the filter when its page is read.
+    async fn delete_listed(
+        client: &Client,
+        index: &Index,
+        filter: &str,
+        primary_key: &str,
+        selected: impl Fn(&str) -> bool,
+    ) -> Result<usize> {
         const PAGE: usize = 1000;
+        let mut deleted = 0;
+        // The documents kept so far, which the next listing returns again.
+        let mut kept = 0usize;
         loop {
-            let mut query = DocumentsQuery::new(&index);
+            let mut query = DocumentsQuery::new(index);
             query
-                .with_filter(&filter)
-                .with_fields([primary_key.as_str(), "url"])
+                .with_filter(filter)
+                .with_fields([primary_key, "url"])
                 .with_limit(PAGE)
-                .with_offset(offset);
+                .with_offset(kept);
             let page = index
                 .get_documents_with::<serde_json::Value>(&query)
                 .await
                 .map_err(|e| {
                     ScrapixError::Storage(format!(
-                        "Failed to list unscoped documents of {}: {}",
-                        index_uid, e
+                        "Failed to list the documents to clean up of {}: {}",
+                        index.uid, e
                     ))
                 })?;
-            let n = page.results.len();
-            ids.extend(unscoped_ids_in_scope(&page.results, &primary_key, scope));
-            offset += n;
-            if n < PAGE || offset >= page.total as usize {
-                break;
+            let ids = ids_with_url(&page.results, primary_key, &selected);
+            if !ids.is_empty() {
+                let task_info = index.delete_documents(&ids).await.map_err(|e| {
+                    ScrapixError::Storage(format!(
+                        "Failed to delete stale documents from {}: {}",
+                        index.uid, e,
+                    ))
+                })?;
+                Self::wait_cleanup_task(client, task_info, &index.uid).await?;
+            }
+            deleted += ids.len();
+            kept += page.results.len() - ids.len();
+            if page.results.len() < PAGE {
+                return Ok(deleted);
             }
         }
-        for chunk in ids.chunks(10_000) {
-            let task_info = index.delete_documents(chunk).await.map_err(|e| {
-                ScrapixError::Storage(format!(
-                    "Failed to delete unscoped stale documents from {}: {}",
-                    index_uid, e,
-                ))
-            })?;
-            Self::wait_cleanup_task(&client, task_info, index_uid).await?;
-        }
-
-        info!(
-            index = %index_uid,
-            job_id = %job_id,
-            unscoped_deleted = ids.len(),
-            "Stale document cleanup completed"
-        );
-        Ok(())
     }
 
     /// Make the cleanup's filter fields filterable on `index` when missing,
@@ -1543,6 +1979,7 @@ impl scrapix_core::traits::Storage for MeilisearchStorage {
 /// Builder for MeilisearchStorage
 pub struct MeilisearchStorageBuilder {
     config: MeilisearchConfig,
+    configurations: Arc<IndexConfigurations>,
 }
 
 impl MeilisearchStorageBuilder {
@@ -1553,6 +1990,7 @@ impl MeilisearchStorageBuilder {
                 index_uid: index_uid.into(),
                 ..Default::default()
             },
+            configurations: Arc::default(),
         }
     }
 
@@ -1608,13 +2046,28 @@ impl MeilisearchStorageBuilder {
         self
     }
 
+    /// See [`MeilisearchConfig::stalled_after`].
+    pub fn stalled_after(mut self, after: Duration) -> Self {
+        self.config.stalled_after = after;
+        self
+    }
+
+    /// Share `configurations` with the other storages that may write to the
+    /// same index (see [`IndexConfigurations`]).
+    pub fn configurations(mut self, configurations: Arc<IndexConfigurations>) -> Self {
+        self.configurations = configurations;
+        self
+    }
+
     pub async fn build(self) -> Result<MeilisearchStorage> {
-        MeilisearchStorage::new(self.config).await
+        let storage = self.connect()?;
+        storage.initialize_index().await?;
+        Ok(storage)
     }
 
     /// Build without touching Meilisearch (see [`MeilisearchStorage::connect`]).
     pub fn connect(self) -> Result<MeilisearchStorage> {
-        MeilisearchStorage::connect(self.config)
+        MeilisearchStorage::connect_with(self.config, self.configurations)
     }
 }
 

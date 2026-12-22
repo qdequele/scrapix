@@ -53,7 +53,7 @@ When PostgreSQL is configured, this endpoint also returns historical jobs that h
 | `status` | string | `pending`, `running`, `completed`, `failed`, `cancelled`, or `paused` |
 | `index_uid` | string | Target Meilisearch index |
 | `pages_crawled` | integer | Number of pages successfully fetched |
-| `pages_indexed` | integer | Number of pages indexed to Meilisearch. For a `replace` job, checked at completion against the job's own documents in the index |
+| `pages_indexed` | integer | Number of pages indexed to Meilisearch. For a `replace` job, checked at completion against the job's own documents in the index, unless another run of the same crawl overlapped it |
 | `documents_sent` | integer | Number of Meilisearch documents written: one per page, or one per block with `block_split` |
 | `errors` | integer | Number of failed page fetches |
 | `started_at` | string | ISO 8601 timestamp when crawl started |
@@ -84,7 +84,7 @@ Pending | Running | Paused ── DELETE /job/{id} ──▶ Cancelled
 - **Running**: Actively crawling and indexing pages
 - **Paused**: No new pages are dispatched (via `POST /job/{id}/pause`); pages already in flight finish
 - **Completed**: All work derived from the job is accounted for
-- **Failed**: Unrecoverable error, no page could be crawled, or no progress for `JOB_STALL_TIMEOUT_SECS`
+- **Failed**: Unrecoverable error, no page could be crawled, no progress for `JOB_STALL_TIMEOUT_SECS`, or (hosted) the project can no longer spend: its team's balance is used up or it is over its monthly budget. `error_message` says which
 - **Cancelled**: Manually cancelled by user
 
 `Completed`, `Failed` and `Cancelled` are terminal. A request for a transition the job's current status does not allow returns `409` with code `conflict`, and the status is unchanged.

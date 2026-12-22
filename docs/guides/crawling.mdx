@@ -206,10 +206,10 @@ Re-index a site with zero downtime using `replace_index`:
 ```
 
 How it works:
-1. Creates a temporary index: `production-docs_tmp_550e8400`
-2. Indexes all crawled content into the temp index
-3. On completion, atomically swaps `production-docs` with the temp index
-4. On failure, deletes the temp index (original stays untouched)
+1. Indexes the crawled pages into `production-docs` as it goes
+2. On completion, checks that the new documents are there, then deletes the documents of an earlier run whose pages no longer exist
+3. Keeps the documents of pages it could not fetch or find for sure this time, and says so in the job's `warnings`
+4. On failure or cancellation, deletes nothing
 
 This is ideal for scheduled re-crawls where you want to replace stale content.
 
@@ -382,6 +382,6 @@ Saved configs with cron scheduling are a hosted-platform feature — see
 1. **Start small** — Test with `max_depth: 2` and `max_pages: 50` before scaling up
 2. **Use URL patterns** — Exclude non-content pages (login, admin, RSS feeds)
 3. **Respect rate limits** — Set `requests_per_second` to avoid overloading target sites
-4. **Use `replace_index`** — For production re-crawls, atomic swap prevents stale search results
+4. **Use `replace_index`** — For production re-crawls, removes the pages that no longer exist
 5. **Enable block splitting** — For documentation sites, creates better search results by matching on section-level content
 6. **Monitor with SSE** — Stream events to catch errors early instead of waiting for completion

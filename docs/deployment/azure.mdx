@@ -127,7 +127,7 @@ az eventhubs namespace create \
   --enable-kafka true
 
 # Create topics
-for topic in scrapix.urls.frontier scrapix.urls.processing scrapix.pages.raw scrapix.documents scrapix.events scrapix.dlq.urls scrapix.jobs.status; do
+for topic in scrapix.urls.frontier scrapix.urls.processing scrapix.pages.raw scrapix.pages.waiting scrapix.documents scrapix.events scrapix.dlq.urls scrapix.jobs.status; do
   az eventhubs eventhub create \
     --name $topic \
     --namespace-name scrapix-events \

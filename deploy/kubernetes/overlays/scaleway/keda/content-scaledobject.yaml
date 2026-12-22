@@ -39,5 +39,17 @@ spec:
         consumerGroup: scrapix-content
         topic: scrapix.pages.raw
         lagThreshold: "100"
-        activationLagThreshold: "1"
+        # Active above it: one page is enough to need a worker.
+        activationLagThreshold: "0"
+        offsetResetPolicy: earliest
+    # Pages waiting for a Meilisearch without room for them. They need a
+    # worker, even with nothing left on the raw topic; more workers would not
+    # make their Meilisearch faster, hence the high threshold.
+    - type: kafka
+      metadata:
+        bootstrapServers: redpanda.scrapix.svc.cluster.local:9092
+        consumerGroup: scrapix-content-waiting
+        topic: scrapix.pages.waiting
+        lagThreshold: "1000"
+        activationLagThreshold: "0"
         offsetResetPolicy: earliest

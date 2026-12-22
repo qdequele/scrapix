@@ -612,6 +612,10 @@ pub enum CrawlEvent {
         url_message_id: String,
         #[serde(default)]
         timestamp: i64,
+        /// A sitemap could not be read, or only in part: the pages it lists
+        /// may be missing from this crawl.
+        #[serde(default)]
+        incomplete: bool,
     },
 }
 

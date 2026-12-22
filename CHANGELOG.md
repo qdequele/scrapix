@@ -8,6 +8,17 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ## [Unreleased]
 
+### Added
+- **Pages wait for a Meilisearch that is down.** The content worker keeps them
+  in memory, then on disk, and indexes them when it is back. `SPOOL_DIR`
+  (default: the system temp directory) and `SPOOL_MAX_MB` (default `2048`,
+  `0` = never on disk) set where and how much; past that they wait on the new
+  topic `scrapix.pages.waiting`. They fail only after
+  `MEILISEARCH_OUTAGE_TIMEOUT_SECS` (default `900`) without a document batch
+  answered. **Upgrade note:** create the topic with the limits of
+  `scrapix.pages.raw` before upgrading (without it those pages go around on
+  the raw topic), and let it empty before going back to an older version.
+
 ### Changed
 
 - **Hosted: the tenant is the Lab project, not the team** (needs the Lab's
@@ -37,6 +48,29 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   "balance" instead of "credits".
 - **The metric `scrapix_lab_requests_total`'s `endpoint="account"` is now
   `endpoint="project"`.** Dashboards filtering on `account` go empty.
+- **Hosted: a running crawl reports its usage every minute** instead of once
+  when it ends, so the balance and the monthly budget follow it. Each page is
+  still charged once. **Upgrade note:** before going back to an older engine,
+  wait for running crawls to end or cancel them: it would charge their pages
+  again.
+- **Hosted: a running crawl stops when its project can no longer spend**: at
+  the next check over the monthly budget, and after 90 seconds of refusals for
+  a used-up balance, so an auto top-up arrives in time. The job ends `failed`
+  with the reason and is charged for the pages it crawled. Crawls go on while
+  the Lab does not answer.
+- **Incremental crawls keep their page history per tenant, Meilisearch, index
+  and page**, and skip an unchanged page only when Meilisearch still holds its
+  documents. The first crawl after the upgrade fetches every page in full.
+  Content workers need the crawlers' `REDIS_URL`; without it every page is
+  fetched in full.
+- `include_selectors` and `exclude_selectors` take at most 100 selectors each
+  on `/scrape` and `/batch/scrape`; more is a `400 validation_error`.
+- With `block_split`, a heading is kept up to 1,000 characters in `h1`-`h6`
+  (its full text is in a block), and a page whose `schema`, `custom` and
+  metadata would take over 32 MB once copied to its blocks has them on the
+  first block only.
+- The Kubernetes content worker mounts a 3 GiB disk-backed volume for waiting
+  pages, and KEDA also scales on `scrapix.pages.waiting`.
 
 ### Removed
 
@@ -52,6 +86,31 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   inner text. Other tables are unchanged. A `<li>` outside any list no longer
   indents the whole page. Pages with either are rewritten once at their next
   crawl.
+- **`index_strategy: replace` deletes only what it is sure of.** When a page
+  fails for a reason that may pass (429, 5xx, timeout, network error, bot
+  protection), a sitemap could not be read whole, or the new documents are not
+  all in Meilisearch, only the pages that answered 404 or 410 are removed, and
+  the job's `warnings` say so. A page that fails this way at every crawl holds
+  the cleanup back each time: exclude it with `url_patterns`.
+- **Two overlapping `replace` crawls of the same start URLs into one index no
+  longer delete each other's documents**: neither cleans up, and the next run
+  on its own does. A paused crawl counts as overlapping; the warning names it.
+  Cancelling or pausing a crawl during its cleanup stops it.
+- A slow or unreachable Meilisearch no longer delays the completion of other
+  jobs, nor the indexing of other destinations.
+- A content worker sends only the newest job's settings to an index, reports a
+  page whose processing panics as failed, and does not stop as idle while
+  pages wait.
+- **A rendered page reports its real HTTP status and headers** instead of
+  always `200`: a 404 or 503 behind `render_js` or `crawler_type: "browser"`
+  is now a failure.
+- A render whose caller goes away closes its tab before freeing its browser
+  slot, and one page's connections or name lookups no longer hold up another's.
+- Markdown keeps the `<` and `>` of the page's own text (`Vec<String>`, JSX and
+  HTML samples), which were deleted as if they were tags. Such pages are
+  rewritten once at their next crawl.
+- `include_selectors` returns each part of the page once, in page order. Text
+  in lists nested more than 8 levels deep is not repeated in `content`.
 
 ### Security
 
@@ -76,6 +135,16 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   also read only from an instance of the account, so a job created before
   this fix is not read from the URL it named. Standalone is unchanged: the
   operator's `meilisearch.url` can be any address.
+- **Everything a rendered page requests can only reach public addresses**,
+  WebSockets, workers and iframes included: Chrome connects through a proxy
+  inside the process. The URL and HTML of a page are read and checked together.
+- **Every browser render has its own context, discarded afterwards**: cookies,
+  storage and cache are not shared between pages, crawls or projects. Small
+  pages of one site render more slowly as a result.
+- **Sitemaps are bounded by their decompressed size** (50 MB each, 200 MB per
+  discovery) and `robots.txt` to 500 KB, and malformed or deeply nested pages
+  are bounded before they are parsed, in links as in content.
+- `quick-xml` upgraded to 0.41 (RUSTSEC-2026-0194).
 
 ## [0.7.1] - 2026-12-10
 

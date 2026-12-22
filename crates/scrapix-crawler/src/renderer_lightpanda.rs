@@ -14,16 +14,18 @@
 //!
 //! Lightpanda 1.0 serves one browser context, and one page, per CDP
 //! connection, and many connections per server (`--cdp-max-connections`,
-//! default 16). The renderer keeps a pool of up to
-//! [`LightpandaConfig::max_connections`] connections and renders one page
-//! at a time on each. A connection that fails a render is dropped, not
-//! reused.
+//! default 16). The renderer opens one connection per render, up to
+//! [`LightpandaConfig::max_connections`] at once, and closes it with the
+//! page. Connections are never reused: the server keeps a connection's
+//! context, with its cookies and storage, until it closes, and the renders
+//! that follow each other here belong to different jobs and projects.
 //!
 //! ## Security
 //!
 //! The same checks as the Chrome renderer run on every render: SSRF check
 //! of the target before navigating, robots.txt, the link-local URL block,
-//! and the SSRF check of the URL the page ended on. Lightpanda resolves DNS
+//! and the SSRF check of the URL of the document that is returned (read
+//! together with its HTML). Lightpanda resolves DNS
 //! itself, so also run it with `--block-private-networks`, which refuses
 //! non-routable addresses for every request the page makes.
 
@@ -36,7 +38,7 @@ use chromiumoxide::handler::HandlerConfig;
 use chromiumoxide::types::{Command, Method, MethodId};
 use chromiumoxide::Page;
 use futures::StreamExt;
-use parking_lot::Mutex;
+use scraper::Node;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -46,8 +48,8 @@ use scrapix_core::{CrawlUrl, RawPage, Result, ScrapixError};
 
 use crate::fetcher::FetchOptions;
 use crate::renderer_cdp::{
-    check_render_final_url, check_render_target, document_content_type, document_status,
-    is_main_document, response_headers, CdpRenderer, RenderResult, BROWSER_PROXY_UNSUPPORTED,
+    check_render_final_url, check_render_target, parse_captured_document, CdpRenderer,
+    DocumentResponses, RenderResult, BROWSER_PROXY_UNSUPPORTED, CAPTURE_DOCUMENT,
     LINK_LOCAL_URL_PATTERNS,
 };
 use crate::robots::RobotsCache;
@@ -63,8 +65,9 @@ pub struct LightpandaConfig {
     /// CDP endpoint of a running `lightpanda serve`: a `ws://`/`wss://`
     /// URL, or an `http://`/`https://` URL whose `/json/version` names it.
     pub cdp_url: String,
-    /// Connections (so pages rendering at once) to keep open. Keep it at
-    /// or below the server's `--cdp-max-connections`.
+    /// Connections (so pages rendering at once) open at the same time. Keep
+    /// it below the server's `--cdp-max-connections`, which also counts the
+    /// connections it has not finished closing.
     pub max_connections: usize,
     /// Navigation timeout of one render.
     pub timeout: Duration,
@@ -239,22 +242,21 @@ pub fn should_retry_in_chrome(err: &ScrapixError) -> bool {
 /// Visible text characters (non-whitespace) of `html`, outside `<script>`,
 /// `<style>`, `<noscript>` and `<template>`.
 pub fn visible_text_chars(html: &str) -> usize {
-    let doc = scraper::Html::parse_document(html);
-    doc.tree
-        .nodes()
-        .filter_map(|node| {
-            let text = node.value().as_text()?;
-            let hidden = node.ancestors().any(|a| {
-                a.value().as_element().is_some_and(|e| {
-                    matches!(e.name(), "script" | "style" | "noscript" | "template")
-                })
-            });
-            (!hidden).then(|| text.chars().filter(|c| !c.is_whitespace()).count())
-        })
-        .sum()
+    let doc = scrapix_parser::parse_html_document(html);
+    let mut chars = 0;
+    let mut left = vec![doc.tree.root()];
+    while let Some(node) = left.pop() {
+        match node.value() {
+            Node::Text(text) => chars += text.chars().filter(|c| !c.is_whitespace()).count(),
+            Node::Element(e)
+                if matches!(e.name(), "script" | "style" | "noscript" | "template") => {}
+            _ => left.extend(node.children()),
+        }
+    }
+    chars
 }
 
-/// One open CDP connection.
+/// One open CDP connection, used for one render.
 struct Connection {
     browser: Browser,
     handler: JoinHandle<()>,
@@ -271,14 +273,13 @@ impl Drop for Connection {
 pub struct LightpandaRenderer {
     config: LightpandaConfig,
     ws_url: String,
-    idle: Mutex<Vec<Connection>>,
     slots: Arc<Semaphore>,
     robots_cache: Option<Arc<RobotsCache>>,
 }
 
 impl LightpandaRenderer {
     /// Resolve the CDP endpoint and open one connection to check the server
-    /// answers (it stays in the pool).
+    /// answers.
     pub async fn new(
         config: LightpandaConfig,
         robots_cache: Option<Arc<RobotsCache>>,
@@ -293,11 +294,9 @@ impl LightpandaRenderer {
             slots: Arc::new(Semaphore::new(config.max_connections)),
             config,
             ws_url,
-            idle: Mutex::new(Vec::new()),
             robots_cache,
         };
-        let first = renderer.connect().await?;
-        renderer.idle.lock().push(first);
+        renderer.connect().await?;
         Ok(renderer)
     }
 
@@ -365,42 +364,13 @@ impl LightpandaRenderer {
             .map_err(|_| ScrapixError::Crawl("Lightpanda renderer closed".to_string()))?;
         let start = Instant::now();
 
-        let pooled = self.idle.lock().pop();
-        let conn = match pooled {
-            Some(conn) => conn,
-            None => self.connect().await?,
-        };
-
-        let page = match conn.browser.new_page("about:blank").await {
-            Ok(page) => page,
-            Err(e) => {
-                // A pooled connection the server closed: retry once fresh.
-                drop(conn);
-                warn!(error = %e, "Lightpanda connection unusable; reconnecting");
-                let conn = self.connect().await?;
-                let page = conn.browser.new_page("about:blank").await.map_err(|e| {
-                    ScrapixError::Crawl(format!("Lightpanda could not open a page: {e}"))
-                })?;
-                return self
-                    .finish(conn, page, url, user_agent, extra_headers, start)
-                    .await;
-            }
-        };
-        self.finish(conn, page, url, user_agent, extra_headers, start)
-            .await
-    }
-
-    /// Render on `page`, close it, and return `conn` to the pool if the
-    /// render succeeded.
-    async fn finish(
-        &self,
-        conn: Connection,
-        page: Page,
-        url: &str,
-        user_agent: Option<&str>,
-        extra_headers: &[(String, String)],
-        start: Instant,
-    ) -> Result<LightpandaRender> {
+        // Closed when it goes out of scope, however the render ends: the
+        // server then drops its context (page, cookies, storage).
+        let conn = self.connect().await?;
+        let page =
+            conn.browser.new_page("about:blank").await.map_err(|e| {
+                ScrapixError::Crawl(format!("Lightpanda could not open a page: {e}"))
+            })?;
         let result = tokio::time::timeout(
             // Navigation is bounded by `timeout`; leave room for the rest.
             self.config.timeout + Duration::from_secs(5),
@@ -413,10 +383,7 @@ impl LightpandaRenderer {
                 self.config.timeout.as_secs() + 5
             )))
         });
-        let closed = page.close().await.is_ok();
-        if result.is_ok() && closed {
-            self.idle.lock().push(conn);
-        }
+        let _ = page.close().await;
         result
     }
 
@@ -447,8 +414,18 @@ impl LightpandaRenderer {
             .map_err(|e| ScrapixError::Crawl(format!("Lightpanda set extra headers: {e}")))?;
         }
 
+        let page_error = |e: String| ScrapixError::Crawl(format!("Lightpanda page content: {e}"));
+        let main_frame = page
+            .mainframe()
+            .await
+            .map_err(|e| page_error(e.to_string()))?
+            .ok_or_else(|| page_error("no main frame".to_string()))?;
+        let responses = DocumentResponses::watch(page, main_frame)
+            .await
+            .map_err(page_error)?;
+
         let timeout = self.config.timeout;
-        let navigation = tokio::time::timeout(timeout, async {
+        tokio::time::timeout(timeout, async {
             page.goto(url).await?;
             page.wait_for_navigation_response().await
         })
@@ -456,17 +433,17 @@ impl LightpandaRenderer {
         .map_err(|_| ScrapixError::Timeout("Lightpanda page load timeout".to_string()))?
         .map_err(|e| ScrapixError::Crawl(format!("Lightpanda navigation failed: {e}")))?;
 
-        let final_url = page
-            .url()
+        // Read the URL and the HTML together, then check that URL: nothing
+        // the page does during the check can change what is returned.
+        let captured: String = page
+            .evaluate(CAPTURE_DOCUMENT)
             .await
-            .map_err(|e| ScrapixError::Crawl(format!("Lightpanda page URL: {e}")))?
-            .unwrap_or_else(|| url.to_string());
+            .map_err(|e| page_error(e.to_string()))?
+            .into_value()
+            .map_err(|e| page_error(e.to_string()))?;
+        let (final_url, html, document_type) =
+            parse_captured_document(&captured).map_err(page_error)?;
         check_render_final_url(&final_url, url, self.config.allow_private_ips).await?;
-
-        let html = page
-            .content()
-            .await
-            .map_err(|e| ScrapixError::Crawl(format!("Lightpanda page content: {e}")))?;
 
         let status = match page.execute(GetPageStatus {}).await {
             Ok(resp) => Some(resp.result),
@@ -476,27 +453,24 @@ impl LightpandaRenderer {
             }
         };
 
-        let response = navigation
-            .as_deref()
-            .filter(|r| is_main_document(r))
-            .and_then(|r| r.response.as_ref());
-        let http_status = document_status(response.map(|r| r.status))
-            .or_else(|| status.as_ref().and_then(|s| s.http_status))
+        // Lightpanda's own status of the page it loaded, else that of the
+        // document's response. With neither the page is an error (Chrome
+        // takes over), never a 200.
+        let response = responses.last();
+        let http_status = status
+            .as_ref()
+            .and_then(|s| s.http_status)
             .filter(|s| (100..=599).contains(s))
-            .unwrap_or(200);
-        let headers = response
-            .map(|r| response_headers(r.headers.inner()))
-            .unwrap_or_default();
-        let content_type = headers
-            .get("content-type")
-            .cloned()
-            .or_else(|| {
-                response
-                    .map(|r| r.mime_type.clone())
-                    .filter(|m| !m.is_empty())
-            })
-            .or(document_content_type(page).await)
+            .or_else(|| response.as_ref().and_then(|r| r.status))
+            .ok_or_else(|| {
+                ScrapixError::Crawl("Lightpanda reported no HTTP status for the page".to_string())
+            })?;
+        let content_type = response
+            .as_ref()
+            .and_then(|r| r.content_type())
+            .or(document_type)
             .or_else(|| Some("text/html".to_string()));
+        let headers = response.map(|r| r.headers).unwrap_or_default();
 
         let text_chars = visible_text_chars(&html);
         let render_duration = start.elapsed();
@@ -763,6 +737,17 @@ mod tests {
             visible_text_chars("<body><p>Hello world</p></body>"),
             "Helloworld".len()
         );
+    }
+
+    /// Parsing used to cost the number of elements times their nesting.
+    #[test]
+    fn counts_the_text_of_a_deeply_nested_page() {
+        let elements = 150_000;
+        let html = "<div>x".repeat(elements);
+        let start = Instant::now();
+        assert_eq!(visible_text_chars(&html), elements);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     #[test]

@@ -39,8 +39,8 @@ Scrape a single URL and return extracted content in the requested formats.
 | `include_links` | boolean | `false` | Include discovered links in response |
 | `timeout_ms` | integer | `30000` | Time allowed to load the page, in milliseconds, browser rendering included. Page `actions` get their own 30 s budget on top. Past it the request fails with `timeout` |
 | `headers` | object | `{}` | Custom HTTP headers to send |
-| `exclude_selectors` | string[] | `[]` | CSS selectors to remove before extraction |
-| `include_selectors` | string[] | `[]` | CSS selectors to keep (extract only from these) |
+| `exclude_selectors` | string[] | `[]` | CSS selectors to remove before extraction (at most 100) |
+| `include_selectors` | string[] | `[]` | CSS selectors to keep (extract only from these, at most 100). The matched elements come out in page order, each once: one inside another matched element is not repeated |
 | `extract` | object | `{}` | Custom CSS selector extraction (see below) |
 | `ai` | object | `null` | AI enrichment options (see below) |
 | `render_js` | boolean | `false` | Render the page in a headless browser before extracting content |

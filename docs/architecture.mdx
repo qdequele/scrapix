@@ -35,7 +35,7 @@ graph LR
 | API Server | `scrapix api` | REST API, WebSocket, job management | No (job accounting persists to the engine's own database) |
 | Frontier | `scrapix frontier` | URL deduplication, priority scheduling, rate limiting, politeness | `FrontierStore`: Redis in production (`REDIS_URL`), in-memory for tests and `scrapix all` |
 | Crawler | `scrapix crawler` | HTTP fetching, link extraction, robots.txt | No (robots.txt and DNS caches are in-process; `REDIS_URL` shares incremental-crawl headers) |
-| Content | `scrapix content` | HTML parsing, extraction, Meilisearch indexing | No |
+| Content | `scrapix content` | HTML parsing, extraction, Meilisearch indexing | No (`REDIS_URL` records the accepted pages for incremental crawls) |
 | All-in-One | `scrapix all` | All services in a single process | In-process channel bus (no redelivery, so at-least-once delivery only holds over Kafka) |
 
 With `REDIS_URL` set, the frontier's admission/dedup state and its
@@ -84,6 +84,7 @@ All inter-service communication flows through these topics:
 | `scrapix.urls.frontier` | API | Frontier | New URLs to crawl |
 | `scrapix.urls.processing` | Frontier | Crawler | Ready-to-fetch URLs |
 | `scrapix.pages.raw` | Crawler | Content | Raw HTML pages |
+| `scrapix.pages.waiting` | Content | Content | Raw pages whose Meilisearch does not keep up |
 | `scrapix.documents` | Content | — | Processed documents (optional) |
 | `scrapix.events` | All | Analytics | Crawl events for monitoring |
 | `scrapix.dlq.urls` | All | — | Dead letter queue for failed messages |

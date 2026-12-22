@@ -30,12 +30,14 @@
 //! ```
 
 use std::collections::HashSet;
-use std::io::BufRead;
-use std::sync::Mutex;
+use std::io::{BufRead, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
+use quick_xml::escape::unescape;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Client;
@@ -62,9 +64,101 @@ const DEFAULT_SITEMAP_NAMES: [&str; 5] = [
 /// and the usual locations are tried without it.
 const ROBOTS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Sitemap files already fetched during one discovery, by URL (requested
-/// and after redirects), so a file reachable twice is read once.
-type SeenSitemaps = Mutex<HashSet<String>>;
+/// Most entries read from one sitemap index, the protocol's own limit.
+const MAX_INDEX_ENTRIES: usize = 50_000;
+
+/// What the sitemaps of one discovery share.
+struct Run {
+    /// Files already fetched, by URL (requested and after redirects), so a
+    /// file reachable twice is read once.
+    seen: Mutex<HashSet<String>>,
+    /// Decoded bytes still allowed ([`SitemapConfig::max_total_size`]).
+    remaining: Mutex<usize>,
+    /// Something listed in the sitemaps may be missing from the result: a
+    /// file that could not be read, or that a limit or an error cut short.
+    incomplete: AtomicBool,
+}
+
+impl Run {
+    fn new(config: &SitemapConfig) -> Self {
+        Self {
+            seen: Mutex::default(),
+            remaining: Mutex::new(config.max_total_size),
+            incomplete: AtomicBool::new(false),
+        }
+    }
+
+    fn mark_incomplete(&self) {
+        self.incomplete.store(true, Ordering::Relaxed);
+    }
+
+    fn is_incomplete(&self) -> bool {
+        self.incomplete.load(Ordering::Relaxed)
+    }
+
+    /// Whether `url` had not been fetched yet.
+    fn first_visit(&self, url: &str) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.insert(url.to_string())
+    }
+
+    fn remaining(&self) -> MutexGuard<'_, usize> {
+        self.remaining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take up to `wanted` bytes of what is left: how many were.
+    fn take(&self, wanted: usize) -> usize {
+        let mut remaining = self.remaining();
+        let taken = wanted.min(*remaining);
+        *remaining -= taken;
+        taken
+    }
+
+    fn give_back(&self, bytes: usize) {
+        *self.remaining() += bytes;
+    }
+
+    fn is_exhausted(&self) -> bool {
+        *self.remaining() == 0
+    }
+}
+
+/// The body of one sitemap as it is read, decoded: bounded by the size of a
+/// sitemap and by what the discovery has left.
+struct Body<'a> {
+    bytes: Vec<u8>,
+    max_size: usize,
+    run: &'a Run,
+    /// The discovery's limit was reached: `bytes` is the start of the file.
+    cut: bool,
+}
+
+impl<'a> Body<'a> {
+    fn new(max_size: usize, run: &'a Run) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_size,
+            run,
+            cut: false,
+        }
+    }
+
+    /// Add what was read next. An error past the size of a sitemap.
+    fn push(&mut self, chunk: &[u8]) -> Result<()> {
+        if chunk.len() > self.max_size - self.bytes.len() {
+            return Err(ScrapixError::Crawl(format!(
+                "Sitemap too large (max {} bytes once decompressed)",
+                self.max_size
+            )));
+        }
+        let taken = self.run.take(chunk.len());
+        self.bytes.extend_from_slice(&chunk[..taken]);
+        self.cut = taken < chunk.len();
+        Ok(())
+    }
+}
 
 /// Whether two hosts name the same site, ignoring case and a leading
 /// `www.` (`example.com` and `www.example.com`).
@@ -108,6 +202,41 @@ pub struct SitemapDiscovery {
     /// Origin the sitemaps were looked up on: the start URL's, or the one
     /// its robots.txt redirected to when it differs by `www.` or scheme.
     pub origin: String,
+    /// URLs may be missing: robots.txt or a sitemap could not be read (one
+    /// that answers 404 or 410 is just absent), or was read only in part.
+    pub incomplete: bool,
+}
+
+/// What [`SitemapParser::read`] got from one sitemap and its children.
+#[derive(Debug, Default)]
+pub struct SitemapRead {
+    pub urls: Vec<SitemapUrl>,
+    /// See [`SitemapDiscovery::incomplete`].
+    pub incomplete: bool,
+}
+
+/// Whether a sitemap that could not be read does not exist.
+fn is_missing(e: &ScrapixError) -> bool {
+    matches!(
+        e,
+        ScrapixError::Http {
+            status: 404 | 410,
+            ..
+        }
+    )
+}
+
+/// Whether a sitemap could not be read for a reason that may pass.
+fn may_pass(e: &ScrapixError) -> bool {
+    match e {
+        ScrapixError::Network(_) => true,
+        ScrapixError::Http { status, .. } => status_may_pass(*status),
+        _ => false,
+    }
+}
+
+fn status_may_pass(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429) || status >= 500
 }
 
 /// robots.txt as discovery reads it.
@@ -116,6 +245,8 @@ struct RobotsSitemaps {
     origin: Url,
     /// `Sitemap:` lines, resolved.
     declared: Vec<String>,
+    /// robots.txt could not be read this time: it may declare sitemaps.
+    unread: bool,
 }
 
 /// Configuration for sitemap parsing
@@ -126,7 +257,12 @@ pub struct SitemapConfig {
     /// Request timeout
     pub timeout: Duration,
     /// Maximum sitemap size in bytes (default 50MB)
+    ///
+    /// Counted once decompressed, whether by HTTP or as a `.gz` file.
     pub max_size: usize,
+    /// Maximum bytes read from all the sitemaps of one discovery (default
+    /// 200MB). What was read before the limit is kept.
+    pub max_total_size: usize,
     /// Maximum URLs to extract from a single sitemap
     pub max_urls: usize,
     /// Maximum depth for sitemap index recursion
@@ -144,7 +280,8 @@ impl Default for SitemapConfig {
         Self {
             user_agent: "Scrapix/1.0".to_string(),
             timeout: Duration::from_secs(30),
-            max_size: 50 * 1024 * 1024, // 50MB
+            max_size: 50 * 1024 * 1024,        // 50MB
+            max_total_size: 200 * 1024 * 1024, // 200MB
             max_urls: 100_000,
             max_depth: 3,
             follow_index: true,
@@ -324,6 +461,7 @@ impl SitemapParser {
             return RobotsSitemaps {
                 origin,
                 declared: Vec::new(),
+                unread: true,
             };
         };
 
@@ -340,8 +478,12 @@ impl SitemapParser {
         }
 
         let mut declared = Vec::new();
+        let mut unread = status_may_pass(response.status().as_u16());
         if response.status().is_success() {
-            let content = response.text().await.unwrap_or_default();
+            let announced = response.content_length().unwrap_or(0);
+            let content = crate::robots::read_capped_text(response).await;
+            // A body that broke off is given as empty.
+            unread = content.is_empty() && announced > 0;
             for line in content.lines() {
                 let line = line.trim();
                 // `get`: a multi-byte character can sit across byte 8.
@@ -365,14 +507,39 @@ impl SitemapParser {
             }
         }
         debug!(count = declared.len(), origin = %origin, "Sitemaps declared in robots.txt");
-        RobotsSitemaps { origin, declared }
+        RobotsSitemaps {
+            origin,
+            declared,
+            unread,
+        }
     }
 
     /// Fetch and parse a sitemap, following index files if configured
     #[instrument(skip(self))]
     pub async fn fetch_and_parse(&self, url: &str) -> Result<Vec<SitemapUrl>> {
-        let seen = SeenSitemaps::default();
-        self.fetch_and_parse_recursive(url, 0, &seen).await
+        let run = Run::new(&self.config);
+        self.fetch_and_parse_recursive(url, 0, &run).await
+    }
+
+    /// Like [`Self::fetch_and_parse`], and tells whether URLs may be
+    /// missing. Never fails: a sitemap that cannot be read gives none.
+    #[instrument(skip(self))]
+    pub async fn read(&self, url: &str) -> SitemapRead {
+        let run = Run::new(&self.config);
+        let urls = match self.fetch_and_parse_recursive(url, 0, &run).await {
+            Ok(urls) => urls,
+            Err(e) => {
+                warn!(url, error = %e, "Failed to read sitemap");
+                if !is_missing(&e) {
+                    run.mark_incomplete();
+                }
+                Vec::new()
+            }
+        };
+        SitemapRead {
+            urls,
+            incomplete: run.is_incomplete(),
+        }
     }
 
     /// Recursive sitemap parsing with depth limit
@@ -380,36 +547,45 @@ impl SitemapParser {
         &'a self,
         url: &'a str,
         depth: u32,
-        seen: &'a SeenSitemaps,
+        run: &'a Run,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<SitemapUrl>>> + Send + 'a>>
     {
         Box::pin(async move {
             if depth > self.config.max_depth {
                 warn!(url, depth, "Max sitemap depth exceeded");
+                run.mark_incomplete();
                 return Ok(Vec::new());
             }
 
-            if !seen.lock().unwrap().insert(url.to_string()) {
+            if !run.first_visit(url) {
+                return Ok(Vec::new());
+            }
+            if run.is_exhausted() {
+                run.mark_incomplete();
                 return Ok(Vec::new());
             }
             debug!(url, depth, "Fetching sitemap");
 
-            let (content, final_url) = self.fetch_sitemap(url).await?;
+            let (content, final_url) = self.fetch_sitemap(url, run).await?;
             // Two names for one file (a redirect): read it once.
-            if final_url != url && !seen.lock().unwrap().insert(final_url) {
+            if final_url != url && !run.first_visit(&final_url) {
                 return Ok(Vec::new());
             }
-            let parsed = self.parse_content(&content)?;
+            let parsed = self.parse_content(&content, run)?;
 
             match parsed {
                 SitemapContent::UrlSet(urls) => {
                     let count = urls.len().min(self.config.max_urls);
+                    if urls.len() > count {
+                        run.mark_incomplete();
+                    }
                     debug!(url, count, "Parsed URL sitemap");
                     Ok(urls.into_iter().take(self.config.max_urls).collect())
                 }
                 SitemapContent::Index(entries) => {
                     if !self.config.follow_index {
                         debug!(url, "Sitemap index found but follow_index is disabled");
+                        run.mark_incomplete();
                         return Ok(Vec::new());
                     }
 
@@ -433,13 +609,15 @@ impl SitemapParser {
                     let pending: Vec<Child<'_>> = entries
                         .iter()
                         .map(|entry| {
-                            let child = self.fetch_and_parse_recursive(&entry.loc, depth + 1, seen);
+                            let child = self.fetch_and_parse_recursive(&entry.loc, depth + 1, run);
                             Box::pin(async move { (entry, child.await) }) as Child<'_>
                         })
                         .collect();
                     let mut children = stream::iter(pending).buffered(SITEMAP_FETCH_CONCURRENCY);
                     let mut all_urls = Vec::new();
+                    let mut read = 0usize;
                     while let Some((entry, result)) = children.next().await {
+                        read += 1;
                         match result {
                             Ok(urls) => {
                                 all_urls.extend(urls);
@@ -449,8 +627,14 @@ impl SitemapParser {
                             }
                             Err(e) => {
                                 warn!(sitemap = entry.loc, error = %e, "Failed to parse sub-sitemap");
+                                if !is_missing(&e) {
+                                    run.mark_incomplete();
+                                }
                             }
                         }
+                    }
+                    if read < entries.len() || all_urls.len() > self.config.max_urls {
+                        run.mark_incomplete();
                     }
 
                     Ok(all_urls.into_iter().take(self.config.max_urls).collect())
@@ -460,7 +644,7 @@ impl SitemapParser {
     }
 
     /// Fetch a sitemap: its content and the URL it was served from.
-    async fn fetch_sitemap(&self, url: &str) -> Result<(String, String)> {
+    async fn fetch_sitemap(&self, url: &str, run: &Run) -> Result<(String, String)> {
         // Raw-IP hosts bypass `SafeResolver` entirely, so they must be
         // refused explicitly. This also covers sitemap-index entries, whose
         // `loc` values are attacker-controlled content from a fetched
@@ -468,18 +652,18 @@ impl SitemapParser {
         // internal address).
         crate::safe_client::reject_ip_host(&Url::parse(url)?)?;
 
-        let response = self
+        let mut response = self
             .client
             .get(url)
             .send()
             .await
-            .map_err(|e| ScrapixError::Crawl(format!("Failed to fetch sitemap: {}", e)))?;
+            .map_err(|e| ScrapixError::Network(format!("Failed to fetch sitemap: {}", e)))?;
 
         if !response.status().is_success() {
-            return Err(ScrapixError::Crawl(format!(
-                "Sitemap returned status {}",
-                response.status()
-            )));
+            return Err(ScrapixError::Http {
+                status: response.status().as_u16(),
+                url: url.to_string(),
+            });
         }
 
         // Check content length
@@ -492,51 +676,100 @@ impl SitemapParser {
             }
         }
 
+        // The length above is that of the compressed body, when there is one:
+        // the limits hold on what comes out of the decoder.
         let final_url = response.url().to_string();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ScrapixError::Crawl(format!("Failed to read sitemap: {}", e)))?;
+        let mut body = Body::new(self.config.max_size, run);
+        while !body.cut {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|e| ScrapixError::Network(format!("Failed to read sitemap: {}", e)))?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            body.push(&chunk)?;
+        }
 
-        // Check if gzipped (magic bytes: 1f 8b)
-        if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-            // Decompress gzip
-            // Read one byte past the limit to tell "too large" apart.
-            let limit = self.config.max_size as u64 + 1;
-            let mut decoder = std::io::Read::take(flate2::read::GzDecoder::new(&bytes[..]), limit);
-            let mut content = String::new();
-            std::io::Read::read_to_string(&mut decoder, &mut content)
-                .map_err(|e| ScrapixError::Crawl(format!("Failed to decompress sitemap: {}", e)))?;
-            if content.len() > self.config.max_size {
+        // A gzip file (magic bytes: 1f 8b)
+        if body.bytes.starts_with(&[0x1f, 0x8b]) {
+            // Only what it holds counts.
+            run.give_back(body.bytes.len());
+            body = self.decompress(&body, run)?;
+        }
+        if body.cut {
+            run.mark_incomplete();
+            warn!(
+                url,
+                kept_bytes = body.bytes.len(),
+                max_total_size = self.config.max_total_size,
+                "Sitemaps are over the total size limit; the rest is ignored"
+            );
+        }
+        let cut = body.cut;
+        let mut content = match String::from_utf8(body.bytes) {
+            Ok(content) => content,
+            Err(e) if cut => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            Err(e) => {
                 return Err(ScrapixError::Crawl(format!(
-                    "Sitemap too large once decompressed (max {} bytes)",
-                    self.config.max_size
+                    "Invalid UTF-8 in sitemap: {}",
+                    e
                 )));
             }
-            Ok((content, final_url))
-        } else {
-            String::from_utf8(bytes.to_vec())
-                .map(|content| (content, final_url))
-                .map_err(|e| ScrapixError::Crawl(format!("Invalid UTF-8 in sitemap: {}", e)))
+        };
+        if cut
+            && !content
+                .trim_start_matches('\u{feff}')
+                .trim_start()
+                .starts_with('<')
+        {
+            // Plain text: the last line may be half a URL. (Half an XML
+            // entry is never read.)
+            content.truncate(content.rfind('\n').unwrap_or(0));
         }
+        Ok((content, final_url))
+    }
+
+    /// What a `.gz` sitemap holds, within the same limits.
+    fn decompress<'r>(&self, file: &Body<'_>, run: &'r Run) -> Result<Body<'r>> {
+        let mut decoder = flate2::read::GzDecoder::new(&file.bytes[..]);
+        let mut body = Body::new(self.config.max_size, run);
+        let mut chunk = vec![0u8; 64 * 1024];
+        while !body.cut {
+            match decoder.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => body.push(&chunk[..read])?,
+                // The file itself was cut: keep what it gave.
+                Err(_) if file.cut => body.cut = true,
+                Err(e) => {
+                    return Err(ScrapixError::Crawl(format!(
+                        "Failed to decompress sitemap: {}",
+                        e
+                    )));
+                }
+            }
+        }
+        body.cut |= file.cut;
+        Ok(body)
     }
 
     /// Parse what a sitemap URL served: XML (urlset, sitemap index, RSS or
     /// Atom feed) or plain text, one URL per line. Anything else, such as
     /// an HTML page served for a missing sitemap, is an error.
-    fn parse_content(&self, content: &str) -> Result<SitemapContent> {
+    fn parse_content(&self, content: &str, run: &Run) -> Result<SitemapContent> {
         let content = content.trim_start_matches('\u{feff}').trim_start();
         if content.starts_with('<') {
-            self.parse_xml(content)
+            self.parse_xml(content, run)
         } else {
             parse_text_sitemap(content)
         }
     }
 
-    /// Parse sitemap XML content
-    fn parse_xml(&self, content: &str) -> Result<SitemapContent> {
+    /// Parse sitemap XML content. One that ends early, or stops being XML,
+    /// gives what comes before and marks `run` incomplete.
+    fn parse_xml(&self, content: &str, run: &Run) -> Result<SitemapContent> {
         let mut reader = Reader::from_str(content);
-        reader.config_mut().trim_text(true);
+        reader.config_mut().allow_dangling_amp = true;
 
         // Detect sitemap type by looking for root element
         let mut buf = Vec::new();
@@ -560,12 +793,12 @@ impl SitemapParser {
 
         // Reset reader
         let mut reader = Reader::from_str(content);
-        reader.config_mut().trim_text(true);
+        reader.config_mut().allow_dangling_amp = true;
 
         match root.as_str() {
-            "sitemapindex" => self.parse_sitemap_index(&mut reader),
-            "urlset" => self.parse_urlset(&mut reader),
-            "rss" | "feed" | "rdf" => Ok(parse_feed(&mut reader)),
+            "sitemapindex" => self.parse_sitemap_index(&mut reader, run),
+            "urlset" => self.parse_urlset(&mut reader, run),
+            "rss" | "feed" | "rdf" => Ok(parse_feed(&mut reader, run)),
             "" => Err(ScrapixError::Crawl("Not a sitemap: empty document".into())),
             other => Err(ScrapixError::Crawl(format!(
                 "Not a sitemap: root element <{other}>"
@@ -574,7 +807,11 @@ impl SitemapParser {
     }
 
     /// Parse a urlset sitemap
-    fn parse_urlset<B: BufRead>(&self, reader: &mut Reader<B>) -> Result<SitemapContent> {
+    fn parse_urlset<B: BufRead>(
+        &self,
+        reader: &mut Reader<B>,
+        run: &Run,
+    ) -> Result<SitemapContent> {
         let mut urls = Vec::new();
         let mut buf = Vec::new();
 
@@ -586,8 +823,22 @@ impl SitemapParser {
         let mut depth = 0usize;
         let mut url_depth = None;
 
+        let mut text = TextRun::default();
         loop {
-            match reader.read_event_into(&mut buf) {
+            let event = reader.read_event_into(&mut buf);
+            if event.as_ref().is_ok_and(|event| text.push(event)) {
+                continue;
+            }
+            if let (Some(text), Some(url)) = (text.take(), current_url.as_mut()) {
+                match current_tag.as_str() {
+                    "loc" => url.loc = text,
+                    "lastmod" => url.lastmod = parse_datetime(&text),
+                    "changefreq" => url.changefreq = ChangeFrequency::parse(&text),
+                    "priority" => url.priority = text.parse().ok(),
+                    _ => {}
+                }
+            }
+            match event {
                 Ok(Event::Start(e)) => {
                     depth += 1;
                     let name = e.name();
@@ -595,28 +846,14 @@ impl SitemapParser {
                     current_tag = local.clone();
 
                     if local == "url" && url_depth.is_none() {
+                        if urls.len() >= self.config.max_urls {
+                            run.mark_incomplete();
+                            break;
+                        }
                         current_url = Some(SitemapUrl::new(""));
                         url_depth = Some(depth);
                     } else if url_depth.is_some_and(|d| depth != d + 1) {
                         current_tag.clear();
-                    }
-                }
-                Ok(Event::Text(e)) => {
-                    if let Some(ref mut url) = current_url {
-                        let text = e.unescape().unwrap_or_default().to_string();
-                        match current_tag.as_str() {
-                            "loc" => url.loc = text,
-                            "lastmod" => {
-                                url.lastmod = parse_datetime(&text);
-                            }
-                            "changefreq" => {
-                                url.changefreq = ChangeFrequency::parse(&text);
-                            }
-                            "priority" => {
-                                url.priority = text.parse().ok();
-                            }
-                            _ => {}
-                        }
                     }
                 }
                 Ok(Event::End(e)) => {
@@ -633,8 +870,14 @@ impl SitemapParser {
                     depth = depth.saturating_sub(1);
                     current_tag.clear();
                 }
-                Ok(Event::Eof) => break,
+                Ok(Event::Eof) => {
+                    if depth > 0 {
+                        run.mark_incomplete();
+                    }
+                    break;
+                }
                 Err(e) => {
+                    run.mark_incomplete();
                     warn!(error = %e, "XML parse error, returning partial results");
                     break;
                 }
@@ -647,7 +890,11 @@ impl SitemapParser {
     }
 
     /// Parse a sitemap index
-    fn parse_sitemap_index<B: BufRead>(&self, reader: &mut Reader<B>) -> Result<SitemapContent> {
+    fn parse_sitemap_index<B: BufRead>(
+        &self,
+        reader: &mut Reader<B>,
+        run: &Run,
+    ) -> Result<SitemapContent> {
         let mut entries = Vec::new();
         let mut buf = Vec::new();
 
@@ -657,8 +904,20 @@ impl SitemapParser {
         let mut depth = 0usize;
         let mut entry_depth = None;
 
+        let mut text = TextRun::default();
         loop {
-            match reader.read_event_into(&mut buf) {
+            let event = reader.read_event_into(&mut buf);
+            if event.as_ref().is_ok_and(|event| text.push(event)) {
+                continue;
+            }
+            if let (Some(text), Some(entry)) = (text.take(), current_entry.as_mut()) {
+                match current_tag.as_str() {
+                    "loc" => entry.loc = text,
+                    "lastmod" => entry.lastmod = parse_datetime(&text),
+                    _ => {}
+                }
+            }
+            match event {
                 Ok(Event::Start(e)) => {
                     depth += 1;
                     let name = e.name();
@@ -666,6 +925,10 @@ impl SitemapParser {
                     current_tag = local.clone();
 
                     if local == "sitemap" && entry_depth.is_none() {
+                        if entries.len() >= MAX_INDEX_ENTRIES {
+                            run.mark_incomplete();
+                            break;
+                        }
                         current_entry = Some(SitemapEntry {
                             loc: String::new(),
                             lastmod: None,
@@ -673,18 +936,6 @@ impl SitemapParser {
                         entry_depth = Some(depth);
                     } else if entry_depth.is_some_and(|d| depth != d + 1) {
                         current_tag.clear();
-                    }
-                }
-                Ok(Event::Text(e)) => {
-                    if let Some(ref mut entry) = current_entry {
-                        let text = e.unescape().unwrap_or_default().to_string();
-                        match current_tag.as_str() {
-                            "loc" => entry.loc = text,
-                            "lastmod" => {
-                                entry.lastmod = parse_datetime(&text);
-                            }
-                            _ => {}
-                        }
                     }
                 }
                 Ok(Event::End(e)) => {
@@ -701,8 +952,14 @@ impl SitemapParser {
                     depth = depth.saturating_sub(1);
                     current_tag.clear();
                 }
-                Ok(Event::Eof) => break,
+                Ok(Event::Eof) => {
+                    if depth > 0 {
+                        run.mark_incomplete();
+                    }
+                    break;
+                }
                 Err(e) => {
+                    run.mark_incomplete();
                     warn!(error = %e, "XML parse error, returning partial results");
                     break;
                 }
@@ -757,17 +1014,23 @@ impl SitemapParser {
             }
         }
 
-        let seen = SeenSitemaps::default();
+        let run = Run::new(&self.config);
         let mut found = SitemapDiscovery {
             origin: robots.origin.origin().ascii_serialization(),
             ..Default::default()
         };
+        if robots.unread {
+            run.mark_incomplete();
+        }
+        let declared = &robots.declared;
         let mut locs = HashSet::new();
-        self.read_roots(&first, &seen, &mut locs, &mut found).await;
-        if found.urls.is_empty() && !robots.declared.is_empty() {
-            self.read_roots(&defaults, &seen, &mut locs, &mut found)
+        self.read_roots(&first, declared, &run, &mut locs, &mut found)
+            .await;
+        if found.urls.is_empty() && !declared.is_empty() {
+            self.read_roots(&defaults, declared, &run, &mut locs, &mut found)
                 .await;
         }
+        found.incomplete = run.is_incomplete();
 
         // Highest priority first; the sort is stable, so sitemap order is
         // kept among equals.
@@ -787,10 +1050,15 @@ impl SitemapParser {
 
     /// Read `roots` a few at a time, merged in order, into `found`; `locs`
     /// holds the URLs already found. Stops once `max_urls` are found.
+    ///
+    /// A root not in `declared` is only tried on the off chance: it counts
+    /// as unread when the failure may pass, not when it is refused or serves
+    /// something else, as many sites do for a file they do not have.
     async fn read_roots(
         &self,
         roots: &[String],
-        seen: &SeenSitemaps,
+        declared: &[String],
+        run: &Run,
         locs: &mut HashSet<String>,
         found: &mut SitemapDiscovery,
     ) {
@@ -804,12 +1072,14 @@ impl SitemapParser {
         let pending: Vec<Fetch<'_>> = roots
             .iter()
             .map(|sitemap| {
-                let fetch = self.fetch_and_parse_recursive(sitemap, 0, seen);
+                let fetch = self.fetch_and_parse_recursive(sitemap, 0, run);
                 Box::pin(async move { (sitemap, fetch.await) }) as Fetch<'_>
             })
             .collect();
         let mut fetches = stream::iter(pending).buffered(SITEMAP_FETCH_CONCURRENCY);
+        let mut read = 0usize;
         while let Some((sitemap, result)) = fetches.next().await {
+            read += 1;
             match result {
                 Ok(urls) => {
                     let before = found.urls.len();
@@ -826,8 +1096,16 @@ impl SitemapParser {
                     }
                 }
                 // Expected for the locations tried on the off chance.
-                Err(e) => debug!(sitemap, error = %e, "No sitemap read at this location"),
+                Err(e) => {
+                    debug!(sitemap, error = %e, "No sitemap read at this location");
+                    if may_pass(&e) || (declared.contains(sitemap) && !is_missing(&e)) {
+                        run.mark_incomplete();
+                    }
+                }
             }
+        }
+        if read < roots.len() || found.urls.len() > self.config.max_urls {
+            run.mark_incomplete();
         }
     }
 }
@@ -887,9 +1165,38 @@ fn parse_text_sitemap(content: &str) -> Result<SitemapContent> {
     Ok(SitemapContent::UrlSet(urls))
 }
 
+/// Character data as it is read. The reader stops at every reference
+/// (`&amp;`), so one `<loc>` comes in several events.
+#[derive(Default)]
+struct TextRun(String);
+
+impl TextRun {
+    /// Add `event` when it is character data.
+    fn push(&mut self, event: &Event<'_>) -> bool {
+        match event {
+            Event::Text(text) => self.0.push_str(&String::from_utf8_lossy(text)),
+            Event::GeneralRef(name) => {
+                self.0.push('&');
+                self.0.push_str(&String::from_utf8_lossy(name));
+                self.0.push(';');
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The text up to here, unescaped and without the whitespace around it.
+    /// `None` when there was none; empty when it is not valid XML text.
+    fn take(&mut self) -> Option<String> {
+        let raw = std::mem::take(&mut self.0);
+        let text = raw.trim_matches([' ', '\t', '\r', '\n']);
+        (!text.is_empty()).then(|| unescape(text).unwrap_or_default().into_owned())
+    }
+}
+
 /// The entries of an RSS (`<item><link>url</link>`) or Atom
 /// (`<entry><link href="url"/>`) feed, with their date as `lastmod`.
-fn parse_feed<B: BufRead>(reader: &mut Reader<B>) -> SitemapContent {
+fn parse_feed<B: BufRead>(reader: &mut Reader<B>, run: &Run) -> SitemapContent {
     fn local_name(e: &quick_xml::events::BytesStart<'_>) -> String {
         String::from_utf8_lossy(e.name().local_name().as_ref()).to_ascii_lowercase()
     }
@@ -897,7 +1204,9 @@ fn parse_feed<B: BufRead>(reader: &mut Reader<B>) -> SitemapContent {
     fn atom_href(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
         let mut href = None;
         for attr in e.attributes().flatten() {
-            let value = attr.unescape_value().ok()?.to_string();
+            let value = unescape(std::str::from_utf8(&attr.value).ok()?)
+                .ok()?
+                .into_owned();
             match attr.key.local_name().as_ref() {
                 b"href" => href = Some(value),
                 b"rel" if value != "alternate" => return None,
@@ -924,9 +1233,19 @@ fn parse_feed<B: BufRead>(reader: &mut Reader<B>) -> SitemapContent {
     let mut buf = Vec::new();
     let mut current: Option<SitemapUrl> = None;
     let mut current_tag = String::new();
+    let mut text = TextRun::default();
+    let mut depth = 0usize;
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        if event.as_ref().is_ok_and(|event| text.push(event)) {
+            continue;
+        }
+        if let (Some(text), Some(entry)) = (text.take(), current.as_mut()) {
+            set_field(entry, &current_tag, &text);
+        }
+        match event {
             Ok(Event::Start(e)) => {
+                depth += 1;
                 let local = local_name(&e);
                 if local == "item" || local == "entry" {
                     current = Some(SitemapUrl::new(""));
@@ -948,17 +1267,13 @@ fn parse_feed<B: BufRead>(reader: &mut Reader<B>) -> SitemapContent {
                     }
                 }
             }
-            Ok(Event::Text(e)) => {
-                if let Some(entry) = current.as_mut() {
-                    set_field(entry, &current_tag, &e.unescape().unwrap_or_default());
-                }
-            }
             Ok(Event::CData(e)) => {
                 if let Some(entry) = current.as_mut() {
                     set_field(entry, &current_tag, &String::from_utf8_lossy(&e));
                 }
             }
             Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
                 let local =
                     String::from_utf8_lossy(e.name().local_name().as_ref()).to_ascii_lowercase();
                 if local == "item" || local == "entry" {
@@ -970,8 +1285,14 @@ fn parse_feed<B: BufRead>(reader: &mut Reader<B>) -> SitemapContent {
                 }
                 current_tag.clear();
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if depth > 0 {
+                    run.mark_incomplete();
+                }
+                break;
+            }
             Err(e) => {
+                run.mark_incomplete();
                 warn!(error = %e, "XML parse error in feed, returning partial results");
                 break;
             }
@@ -1006,6 +1327,10 @@ fn parse_datetime(s: &str) -> Option<DateTime<Utc>> {
 mod tests {
     use super::*;
 
+    fn run() -> Run {
+        Run::new(&SitemapConfig::default())
+    }
+
     #[test]
     fn test_parse_urlset() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1023,7 +1348,7 @@ mod tests {
         </urlset>"#;
 
         let parser = SitemapParser::with_defaults();
-        let result = parser.parse_xml(xml).unwrap();
+        let result = parser.parse_xml(xml, &run()).unwrap();
 
         match result {
             SitemapContent::UrlSet(urls) => {
@@ -1063,7 +1388,7 @@ mod tests {
         </urlset>"#;
 
         let parser = SitemapParser::with_defaults();
-        let result = parser.parse_xml(xml).unwrap();
+        let result = parser.parse_xml(xml, &run()).unwrap();
         let SitemapContent::UrlSet(urls) = result else {
             panic!("Expected UrlSet");
         };
@@ -1085,7 +1410,9 @@ mod tests {
         <sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
             <sm:url><sm:loc>https://example.com/a</sm:loc></sm:url>
         </sm:urlset>"#;
-        let SitemapContent::UrlSet(urls) = SitemapParser::with_defaults().parse_xml(xml).unwrap()
+        let SitemapContent::UrlSet(urls) = SitemapParser::with_defaults()
+            .parse_xml(xml, &run())
+            .unwrap()
         else {
             panic!("Expected UrlSet");
         };
@@ -1106,7 +1433,7 @@ mod tests {
         </sitemapindex>"#;
 
         let parser = SitemapParser::with_defaults();
-        let result = parser.parse_xml(xml).unwrap();
+        let result = parser.parse_xml(xml, &run()).unwrap();
 
         match result {
             SitemapContent::Index(entries) => {
@@ -1172,14 +1499,14 @@ mod tests {
     fn content_that_is_not_a_sitemap_is_refused() {
         let parser = SitemapParser::with_defaults();
         assert!(parser
-            .parse_content("<html><body>404</body></html>")
+            .parse_content("<html><body>404</body></html>", &run())
             .is_err());
-        assert!(parser.parse_content("Not found").is_err());
-        assert!(parser.parse_content("").is_err());
+        assert!(parser.parse_content("Not found", &run()).is_err());
+        assert!(parser.parse_content("", &run()).is_err());
         // A byte-order mark and blank lines before the XML are fine.
         let xml = "\u{feff}\n<urlset><url><loc>https://example.com/a</loc></url></urlset>";
         assert!(matches!(
-            parser.parse_content(xml),
+            parser.parse_content(xml, &run()),
             Ok(SitemapContent::UrlSet(urls)) if urls.len() == 1
         ));
     }

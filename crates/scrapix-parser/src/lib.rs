@@ -52,6 +52,7 @@ pub mod html;
 pub mod language;
 pub mod markdown;
 pub mod minihtml;
+mod nesting;
 pub mod office;
 pub mod pdf;
 pub mod readability;

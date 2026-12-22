@@ -10,6 +10,7 @@
 //! nested tables, so its cells are rendered as blocks and the tables inside
 //! them stay tables.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -20,12 +21,14 @@ use html2md::{
 };
 
 use crate::dom::MAX_DOM_DEPTH;
+use crate::nesting::bound_nesting;
 
 /// Tables that contain another table, by node address. Filled once per page,
 /// from the root, before any table is reached.
 type LayoutTables = Rc<RefCell<HashSet<usize>>>;
 
-/// `html2md::parse_html`, safe on any page.
+/// `html2md::parse_html`, safe on any page. The `<` and `>` of the page's own
+/// text are stand-ins in the result, for [`restore_angle_brackets`].
 pub(super) fn parse_html(html: &str) -> String {
     let layout_tables = LayoutTables::default();
     let mut handlers: HashMap<String, Box<dyn TagHandlerFactory>> = HashMap::new();
@@ -49,7 +52,142 @@ pub(super) fn parse_html(html: &str) -> String {
         handlers.insert(quote.to_string(), Box::new(QuoteHandler::default));
     }
     handlers.insert("li".to_string(), Box::new(ListItemHandler::default));
-    parse_html_custom(html, &handlers)
+    parse_html_custom(&bound_nesting(html), &handlers)
+}
+
+// Stand-ins for the `<` and `>` of the page's own text and attributes, so
+// that the Markdown still tells them apart from the tags html2md writes.
+// They are noncharacters: Unicode reserves them for internal use.
+
+/// A `<` or a `>` in the text.
+const LT: char = '\u{FDD0}';
+const GT: char = '\u{FDD1}';
+/// The `\` that escapes the next one outside code.
+const ESCAPE: char = '\u{FDD2}';
+/// A `<` or a `>` in a link's target.
+const URL_LT: char = '\u{FDD3}';
+const URL_GT: char = '\u{FDD4}';
+
+fn is_stand_in(c: char) -> bool {
+    (LT..=URL_GT).contains(&c)
+}
+
+/// Put the page's own `<` and `>` back in the Markdown [`parse_html`] gave,
+/// once the tags left in it are gone.
+pub(super) fn restore_angle_brackets(markdown: Cow<'_, str>) -> Cow<'_, str> {
+    if !markdown.contains(is_stand_in) {
+        return markdown;
+    }
+    let mut restored = String::with_capacity(markdown.len());
+    for c in markdown.chars() {
+        match c {
+            LT => restored.push('<'),
+            GT => restored.push('>'),
+            ESCAPE => restored.push('\\'),
+            URL_LT => restored.push_str("%3C"),
+            URL_GT => restored.push_str("%3E"),
+            _ => restored.push(c),
+        }
+    }
+    Cow::Owned(restored)
+}
+
+/// Replace the `<` and `>` of the page's text and attributes with their
+/// stand-ins, escaped as html2md does: not in code.
+fn hide_angle_brackets(root: &Handle) {
+    #[derive(Clone, Copy, Default)]
+    struct Around {
+        pre: bool,
+        code: bool,
+        /// html2md writes the element as HTML, its text escaped (`&lt;`).
+        serialized: bool,
+        /// The text is markup the parser did not read.
+        markup: bool,
+    }
+
+    let mut stack = vec![(root.clone(), Around::default())];
+    while let Some((node, mut around)) = stack.pop() {
+        match &node.data {
+            NodeData::Text { contents } => {
+                let mut contents = contents.borrow_mut();
+                let (lt, gt) = if around.markup || (around.serialized && !around.pre) {
+                    ("<", ">")
+                } else if around.pre || around.code {
+                    ("\u{FDD0}", "\u{FDD1}")
+                } else {
+                    ("\u{FDD2}\u{FDD0}", "\u{FDD2}\u{FDD1}")
+                };
+                if let Some(text) = replace_angle_brackets(&contents, lt, gt) {
+                    *contents = text.into();
+                }
+            }
+            NodeData::Element { name, attrs, .. } => {
+                // Written as HTML, their attributes escaped.
+                let tag = &*name.local;
+                let serialized = !around.pre
+                    && (around.serialized
+                        || matches!(tag, "sub" | "sup" | "iframe")
+                        || (tag == "img"
+                            && ["height", "width", "align"]
+                                .iter()
+                                .any(|a| attribute(&node, a).is_some())));
+                let mut attrs = attrs.borrow_mut();
+                for attr in attrs.iter_mut().filter(|_| !serialized) {
+                    let value = match &*attr.name.local {
+                        // html2md percent-decodes it. A `>` alone closes no tag.
+                        "href" => {
+                            let mut value = attr.value.to_string();
+                            for (encoded, c) in
+                                [("%3C", "<"), ("%3c", "<"), ("%3E", ">"), ("%3e", ">")]
+                            {
+                                value = value.replace(encoded, c);
+                            }
+                            let opens = value.contains('<');
+                            replace_angle_brackets(&value, "\u{FDD3}", "\u{FDD4}").filter(|_| opens)
+                        }
+                        "src" if !attr.value.contains('<') => None,
+                        "src" => replace_angle_brackets(&attr.value, "%3C", "%3E"),
+                        _ => {
+                            let (lt, gt) = ("\u{FDD2}\u{FDD0}", "\u{FDD2}\u{FDD1}");
+                            replace_angle_brackets(&attr.value, lt, gt)
+                        }
+                    };
+                    if let Some(value) = value {
+                        attr.value = value.into();
+                    }
+                }
+                match tag {
+                    "pre" => around.pre = true,
+                    "code" => around.code = true,
+                    "sub" | "sup" => around.serialized = true,
+                    "iframe" | "noembed" | "noframes" | "noscript" | "script" | "style" => {
+                        around.markup = true
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        stack.extend(node.children.borrow().iter().map(|c| (c.clone(), around)));
+    }
+}
+
+/// `text` with its `<` and `>` replaced, `None` when it has none. A
+/// stand-in that was already in the page is not one: it is dropped.
+fn replace_angle_brackets(text: &str, lt: &str, gt: &str) -> Option<String> {
+    if !text.contains(|c| matches!(c, '<' | '>') || is_stand_in(c)) {
+        return None;
+    }
+    let mut replaced = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        match c {
+            '<' => replaced.push_str(lt),
+            '>' => replaced.push_str(gt),
+            c if is_stand_in(c) => replaced.push('\u{FFFD}'),
+            c => replaced.push(c),
+        }
+    }
+    Some(replaced)
 }
 
 /// How many quotes or lists around a line still prefix it. Each level adds
@@ -145,6 +283,7 @@ struct RootHandler(LayoutTables);
 impl TagHandler for RootHandler {
     fn handle(&mut self, tag: &Handle, _printer: &mut StructuredPrinter) {
         bound_depth(tag);
+        hide_angle_brackets(tag);
         *self.0.borrow_mut() = find_layout_tables(tag);
     }
 
@@ -469,6 +608,80 @@ mod tests {
                 "{page}"
             );
         }
+    }
+
+    #[test]
+    fn code_keeps_its_angle_brackets() {
+        let cases = [
+            (
+                "<pre><code>let v: Vec&lt;String&gt; = f::&lt;T&gt;();</code></pre>",
+                "```\nlet v: Vec<String> = f::<T>();\n```",
+            ),
+            (
+                "<pre><code class=\"language-jsx\">return &lt;Card title=\"x\"&gt;\n  \
+                 &lt;img src=\"/a.png\" alt=\"A\"/&gt;\n&lt;/Card&gt;;</code></pre>",
+                "```jsx\nreturn <Card title=\"x\">\n  <img src=\"/a.png\" alt=\"A\"/>\n</Card>;\n```",
+            ),
+            (
+                "<pre>&lt;div class=\"x\"&gt;<b>hi</b>&lt;/div&gt;</pre>",
+                "```\n<div class=\"x\">hi</div>\n```",
+            ),
+            (
+                "<pre><code>if a &lt; b {\n  x();\n}\nif c &gt; d {}</code></pre>",
+                "```\nif a < b {\n  x();\n}\nif c > d {}\n```",
+            ),
+            (
+                "<p>Call <code>parse::&lt;u8&gt;()</code> or <code>&lt;br&gt;</code>.</p>",
+                "Call `parse::<u8>()` or `<br>`.",
+            ),
+            (
+                "<table><tr><th>Type</th></tr><tr><td><code>Option&lt;T&gt;</code></td></tr></table>",
+                "| Type |\n|-----------|\n|`Option<T>`|",
+            ),
+        ];
+        for (html, expected) in cases {
+            assert_eq!(html_to_markdown(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn prose_keeps_its_angle_brackets_escaped() {
+        let cases = [
+            ("<p>Use Vec&lt;T&gt; here.</p>", "Use Vec\\<T\\> here."),
+            (
+                "<p>1 &lt; 2</p><p>and 4 &gt; 3</p>",
+                "1 \\< 2\n\nand 4 \\> 3",
+            ),
+            (
+                "<h2>The &lt;head&gt; tag</h2>",
+                "The \\<head\\> tag\n----------",
+            ),
+            (
+                "<p><a href=\"/tags?q=%3Cdiv%3E\">&lt;div&gt;</a></p>",
+                "[\\<div\\>](/tags?q=%3Cdiv%3E)",
+            ),
+            (
+                "<p><img src=\"/a.png\" alt=\"a &lt;b&gt; c\"></p>",
+                "![a \\<b\\> c](/a.png)",
+            ),
+        ];
+        for (html, expected) in cases {
+            assert_eq!(html_to_markdown(html), expected, "{html}");
+        }
+    }
+
+    /// The tags html2md leaves in the Markdown are still removed.
+    #[test]
+    fn leftover_tags_are_still_removed() {
+        let markdown = html_to_markdown(
+            "<details open><summary>More</summary><p>H<sub>2</sub>O and x &lt; y</p></details>\
+             <p>one\u{FDD0}two</p>",
+        );
+        for tag in ["<details", "<summary", "</", "<sub"] {
+            assert!(!markdown.contains(tag), "{tag}: {markdown}");
+        }
+        assert!(markdown.contains("H2O and x \\< y"), "{markdown}");
+        assert!(markdown.contains("one\u{FFFD}two"), "{markdown}");
     }
 
     #[test]

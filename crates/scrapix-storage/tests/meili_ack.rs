@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use scrapix_core::{Ack, Document};
-use scrapix_storage::MeilisearchStorageBuilder;
+use scrapix_storage::{JsonDocument, MeilisearchStorageBuilder};
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -267,11 +267,56 @@ async fn backpressure_wait_is_time_boxed() {
         Some("meilisearch backpressure timeout")
     );
     assert_eq!(acked.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        storage.pending_count(),
-        4,
-        "earlier documents stay buffered"
-    );
+    // The next attempt gives the buffered ones up too.
+    assert!(storage.flush().await.is_err());
+    assert_eq!(storage.pending_count(), 0);
+    assert_eq!(acked.load(Ordering::SeqCst), 0);
+}
+
+/// A Meilisearch that answers its index lookups and refuses every write (a
+/// full disk) is not answering: the documents are given up in the end.
+#[tokio::test]
+async fn answered_lookups_do_not_hide_refused_writes() {
+    let ms = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "uid": "i", "primaryKey": "uid",
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"})))
+        .mount(&ms)
+        .await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+            "message": "No space left on device", "code": "no_space_left_on_device",
+            "type": "system", "link": "https://docs.meilisearch.com"})))
+        .with_priority(6)
+        .mount(&ms)
+        .await;
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "i")
+        .stalled_after(std::time::Duration::from_millis(500))
+        .backpressure_timeout(std::time::Duration::from_secs(1))
+        .connect()
+        .unwrap();
+    storage
+        .ensure_configured("i", "job", &markdown(true), None)
+        .await;
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let r = rejected.clone();
+    let ack = scrapix_storage::DocAck::new(Ack::noop()).on_reject(move |_| {
+        r.fetch_add(1, Ordering::SeqCst);
+    });
+    storage
+        .add_document_to_index(doc(1), "i", ack)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut stalled = false;
+    while storage.pending_count() > 0 && started.elapsed() < std::time::Duration::from_secs(5) {
+        assert!(storage.flush().await.is_err());
+        stalled |= storage.is_stalled();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(stalled);
+    assert_eq!(rejected.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -397,10 +442,15 @@ async fn settings_fingerprint_is_independent_of_map_order() {
     }
 
     storage
-        .ensure_configured("syn", &features, Some(&first))
+        .ensure_configured("syn", "job", &features, Some(&first))
         .await;
     storage
-        .ensure_configured("syn", &features, Some(&spec_with_synonyms(&reversed)))
+        .ensure_configured(
+            "syn",
+            "job",
+            &features,
+            Some(&spec_with_synonyms(&reversed)),
+        )
         .await;
     // PATCH expect(1) is verified when the mock server drops.
 }
@@ -645,4 +695,297 @@ async fn retryable_failure_after_a_split_keeps_the_unsent_documents_in_order() {
         .map(|d| d["url"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(urls, vec!["https://a.test/2", "https://a.test/3"]);
+}
+
+/// While Meilisearch does not answer, the pages of a job wait for one
+/// attempt at its settings, not for one each; the settings are sent before
+/// the documents once it is back.
+#[tokio::test]
+async fn a_failed_configuration_is_tried_once_and_sent_before_the_documents() {
+    let ms = MockServer::start().await;
+    // Down: the index lookup hangs past the client's timeout.
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/indexes/[^/]+$"))
+        .respond_with(ResponseTemplate::new(500).set_delay(std::time::Duration::from_secs(5)))
+        .up_to_n_times(1)
+        .mount(&ms)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "message": "not found", "code": "index_not_found",
+            "type": "invalid_request", "link": "https://docs.meilisearch.com"})))
+        .mount(&ms)
+        .await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(task_accepted())
+        .with_priority(6)
+        .mount(&ms)
+        .await;
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "i")
+        .timeout(std::time::Duration::from_millis(400))
+        .stalled_after(std::time::Duration::ZERO)
+        .connect()
+        .unwrap();
+    let features = scrapix_core::FeaturesConfig::default();
+
+    let started = std::time::Instant::now();
+    let page = || storage.ensure_configured("i", "job", &features, None);
+    tokio::join!(page(), page(), page(), page(), page());
+    assert!(started.elapsed() < std::time::Duration::from_millis(1200));
+    assert_eq!(ms.received_requests().await.unwrap().len(), 1, "one try");
+    assert!(storage.is_stalled());
+
+    storage
+        .add_document_to_index(doc(1), "i", Ack::noop())
+        .await
+        .unwrap();
+    assert_eq!(storage.flush().await.unwrap(), 1);
+    assert!(!storage.is_stalled());
+    let paths: Vec<String> = ms
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    let at = |suffix: &str| paths.iter().position(|p| p.ends_with(suffix));
+    assert!(
+        at("/settings").unwrap() < at("/documents").unwrap(),
+        "{paths:?}"
+    );
+}
+
+/// The documents of a page share one backpressure deadline.
+#[tokio::test]
+async fn a_page_waits_for_buffer_space_once() {
+    let ms = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&ms)
+        .await;
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "i")
+        .batch_size(1)
+        .backpressure_timeout(std::time::Duration::from_millis(500))
+        .connect()
+        .unwrap();
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let docs = (0..12)
+        .map(|n| {
+            let rejected = rejected.clone();
+            let ack = scrapix_storage::DocAck::new(Ack::noop()).on_reject(move |_| {
+                rejected.fetch_add(1, Ordering::SeqCst);
+            });
+            (JsonDocument::new(&doc(n)).unwrap(), ack)
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    storage.add_page_to_index(docs, "i").await;
+    // Eight documents past the buffer: 4 s if each had its own deadline.
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(rejected.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test]
+async fn holds_job_documents_needs_every_document_of_the_job() {
+    let ms = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/indexes/i/documents/fetch$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{"_crawl_job_id": "j1"}, {"_crawl_job_id": "j1"}],
+            "offset": 0, "limit": 2, "total": 2})))
+        .mount(&ms)
+        .await;
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "i")
+        .connect()
+        .unwrap();
+    let ids = |n: usize| (0..n).map(|i| format!("d{i}")).collect::<Vec<_>>();
+    let holds = |n, job| {
+        let (storage, ids) = (&storage, ids(n));
+        async move { storage.holds_job_documents("i", &ids, job).await.unwrap() }
+    };
+    assert!(holds(2, "j1").await);
+    assert!(!holds(3, "j1").await, "one is gone");
+    assert!(!holds(2, "j2").await, "written by another job");
+    let body: serde_json::Value =
+        serde_json::from_slice(&ms.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(body["ids"], serde_json::json!(["d0", "d1"]));
+}
+
+/// Features whose settings make `markdown` searchable, or not.
+fn markdown(enabled: bool) -> scrapix_core::FeaturesConfig {
+    scrapix_core::FeaturesConfig {
+        markdown: Some(scrapix_core::FeatureToggle {
+            enabled,
+            include_pages: vec![],
+            exclude_pages: vec![],
+        }),
+        ..Default::default()
+    }
+}
+
+/// Whether each settings request received so far made `markdown` searchable.
+async fn settings_sent(ms: &MockServer) -> Vec<bool> {
+    ms.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "PATCH")
+        .map(|r| {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            body["searchableAttributes"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("markdown"))
+        })
+        .collect()
+}
+
+/// A Meilisearch whose first `failures` settings requests answer 503.
+async fn settings_failing(failures: u64) -> MockServer {
+    let ms = MockServer::start().await;
+    if failures > 0 {
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(failures)
+            .mount(&ms)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "message": "not found", "code": "index_not_found",
+            "type": "invalid_request", "link": "https://docs.meilisearch.com"})))
+        .mount(&ms)
+        .await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(task_accepted())
+        .with_priority(6)
+        .mount(&ms)
+        .await;
+    ms
+}
+
+/// The settings of a job that failed are not sent over a newer job's, by a
+/// flush or by a late page of the older job, whichever storage it uses.
+#[tokio::test]
+async fn an_older_jobs_failed_settings_never_replace_a_newer_jobs() {
+    // The second round gives the newer job another batch size, so a storage
+    // of its own.
+    for same_storage in [true, false] {
+        let ms = settings_failing(2).await;
+        let shared = Arc::new(scrapix_storage::meilisearch::IndexConfigurations::default());
+        let connect = || {
+            MeilisearchStorageBuilder::new(ms.uri(), "i")
+                .configurations(shared.clone())
+                .connect()
+                .unwrap()
+        };
+        let older = connect();
+        let other = connect();
+        let newer = if same_storage { &older } else { &other };
+
+        older
+            .ensure_configured("i", "a", &markdown(false), None)
+            .await;
+        older
+            .add_document_to_index(doc(1), "i", Ack::noop())
+            .await
+            .unwrap();
+        assert_eq!(older.flush().await.unwrap(), 1);
+        assert_eq!(settings_sent(&ms).await, vec![false, false], "both failed");
+
+        newer
+            .ensure_configured("i", "b", &markdown(true), None)
+            .await;
+        for (n, storage) in [(2, newer), (3, &older)] {
+            storage
+                .add_document_to_index(doc(n), "i", Ack::noop())
+                .await
+                .unwrap();
+            assert_eq!(storage.flush().await.unwrap(), 1);
+        }
+        older
+            .ensure_configured("i", "a", &markdown(false), None)
+            .await;
+        assert_eq!(settings_sent(&ms).await, vec![false, false, true]);
+    }
+}
+
+/// When several jobs failed to configure an index, only the newest one's
+/// settings are sent once Meilisearch is back.
+#[tokio::test]
+async fn after_an_outage_only_the_newest_settings_are_sent() {
+    let ms = settings_failing(8).await;
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "i")
+        .connect()
+        .unwrap();
+    for n in 0..8 {
+        storage
+            .ensure_configured("i", &format!("job-{n}"), &markdown(n == 7), None)
+            .await;
+    }
+    storage
+        .add_document_to_index(doc(1), "i", Ack::noop())
+        .await
+        .unwrap();
+    assert_eq!(storage.flush().await.unwrap(), 1);
+    assert_eq!(settings_sent(&ms).await[8..], [true]);
+}
+
+/// A job asking again for settings an earlier job applied gets them, even
+/// when another job changed them in between.
+#[tokio::test]
+async fn a_new_job_gets_its_settings_back() {
+    let ms = settings_failing(0).await;
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "i")
+        .connect()
+        .unwrap();
+    for (job, enabled) in [("a", false), ("b", true), ("a", false), ("c", false)] {
+        storage
+            .ensure_configured("i", job, &markdown(enabled), None)
+            .await;
+    }
+    assert_eq!(settings_sent(&ms).await, vec![false, true, false]);
+}
+
+/// Documents waiting for buffer space make one attempt together, and are
+/// indexed when Meilisearch is back before the timeout.
+#[tokio::test]
+async fn documents_waiting_for_a_full_buffer_share_their_attempts() {
+    let ms = MockServer::start().await;
+    let down = Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount_as_scoped(&ms)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(task_accepted())
+        .mount(&ms)
+        .await;
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "i")
+        .batch_size(1)
+        .backpressure_timeout(std::time::Duration::from_secs(20))
+        .connect()
+        .unwrap();
+    let storage = Arc::new(storage);
+    let acked = Arc::new(AtomicUsize::new(0));
+    for n in 0..4 {
+        storage
+            .add_document_to_index(doc(n), "i", counting_ack(&acked))
+            .await
+            .unwrap();
+    }
+    let mut waiting = tokio::task::JoinSet::new();
+    for n in 4..60 {
+        let (storage, ack) = (storage.clone(), counting_ack(&acked));
+        waiting.spawn(async move { storage.add_document_to_index(doc(n), "i", ack).await });
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let attempts = down.received_requests().await.len();
+    assert!(attempts < 12, "{attempts} attempts");
+    drop(down);
+    while let Some(added) = waiting.join_next().await {
+        added.unwrap().unwrap();
+    }
+    storage.flush().await.unwrap();
+    assert_eq!(acked.load(Ordering::SeqCst), 60);
 }

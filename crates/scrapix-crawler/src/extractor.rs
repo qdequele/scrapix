@@ -161,7 +161,7 @@ impl UrlExtractor {
         let page_domain = page_url.host_str().unwrap_or("").to_lowercase();
         let follow = parent_depth < self.config.max_depth;
 
-        let document = Html::parse_document(&page.html);
+        let document = scrapix_parser::parse_html_document(&page.html);
         let join_base = document_base_url(&document, &page_url);
         let mut seen = HashSet::new();
         let mut outlinks = Vec::new();
@@ -214,7 +214,7 @@ impl UrlExtractor {
             Err(_) => return vec![],
         };
         let page_domain = page_url.host_str().unwrap_or("").to_lowercase();
-        let document = Html::parse_document(&page.html);
+        let document = scrapix_parser::parse_html_document(&page.html);
         let join_base = document_base_url(&document, &page_url);
         let mut seen = HashSet::new();
         let mut urls = Vec::new();
@@ -578,6 +578,32 @@ mod tests {
             fetched_at: chrono::Utc::now(),
             fetch_duration_ms: 100,
         }
+    }
+
+    /// Parsing costs the tags times their nesting unless the nesting is
+    /// bounded first. Compared with a bounded parse of the same page, so that
+    /// a busy machine does not change the result: a raw one takes 40 times as
+    /// long.
+    #[test]
+    fn a_deeply_nested_page_does_not_hold_the_worker() {
+        let html = format!("{}<a href=/deep>Deep</a>", "<div>".repeat(40_000));
+        let page = make_page("https://example.com/", &html);
+        let start = std::time::Instant::now();
+        scrapix_parser::parse_html_document(&page.html);
+        let bounded = start.elapsed();
+
+        let extractor = UrlExtractor::with_defaults();
+        let start = std::time::Instant::now();
+        let (urls, outlinks) = extractor.extract_with_outlinks(&page, 0);
+        let first = start.elapsed();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(outlinks, ["https://example.com/deep"]);
+        assert!(first < 10 * bounded, "{first:?} against {bounded:?}");
+
+        let start = std::time::Instant::now();
+        assert_eq!(extractor.extract_urls(&page), outlinks);
+        let second = start.elapsed();
+        assert!(second < 10 * bounded, "{second:?} against {bounded:?}");
     }
 
     #[test]

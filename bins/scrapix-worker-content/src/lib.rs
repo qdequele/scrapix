@@ -21,9 +21,26 @@
 //! once Meilisearch accepted the batch containing all of the page's
 //! documents, `DocumentIndexed` is published and only then is the message
 //! acked. A failed publish or a rejected Meilisearch write leaves the
-//! message un-acked (redelivered).
+//! message un-acked (redelivered). A page whose processing panics is
+//! reported `DocumentFailed` and acked: redelivered, it would panic again.
+//!
+//! ## One tenant's Meilisearch
+//!
+//! A page waits for its own Meilisearch (index configuration, buffer space)
+//! in a task of its own, so a slow or hanging one does not hold the
+//! `CONCURRENCY` permits every tenant shares. What waits in memory is bounded
+//! for the whole worker ([`MAX_WAITING_BYTES`], shared by the destinations);
+//! the pages past it wait on disk (`spool`), un-acked, and are indexed when
+//! Meilisearch is back. Without disk space left they wait on a topic of their
+//! own ([`PAGES_WAITING`]), which this worker reads too, slowly. A page is
+//! processed once: its room is reserved before (`room`), and `in_hand` keeps
+//! its copies from being processed too. Pages fail only when Meilisearch has
+//! not taken a document for [`outage_timeout`].
 
 mod features;
+mod in_hand;
+mod room;
+mod spool;
 
 pub use features::feature_applies;
 
@@ -61,7 +78,16 @@ use scrapix_queue::{
     control_group_id, topic_names, AnyConsumer, AnyProducer, CancelledJobs, ConsumerBuilder,
     CrawlEvent, CrawlHistoryMessage, DocumentMessage, ProducerBuilder, RawPageMessage,
 };
-use scrapix_storage::{DocAck, MeilisearchStorage, MeilisearchStorageBuilder};
+use scrapix_storage::accepted_pages::{page_key, MAX_ACCEPTED_DOCUMENTS};
+use scrapix_storage::meilisearch::{json_len, IndexConfigurations};
+use scrapix_storage::{
+    AcceptedPage, AcceptedPages, DocAck, JsonDocument, MeilisearchStorage,
+    MeilisearchStorageBuilder, RedisStorage,
+};
+
+use in_hand::PagesInHand;
+use room::{Reserved, Share, Space};
+use spool::{Spool, SpoolSpace};
 
 /// `JobWarning` when a job asks for AI enrichment on a worker without an
 /// AI provider.
@@ -116,6 +142,83 @@ const DEFAULT_FLUSH_INTERVAL_MS: u64 = 1000;
 /// (the flush interval before it became configurable).
 const FLUSH_RETRY_DELAY: Duration = Duration::from_secs(5);
 
+/// How long a page's handler waits for its documents to be buffered before
+/// it frees its `CONCURRENCY` permit and leaves them to their own task.
+const HANDOFF_AFTER: Duration = Duration::from_secs(1);
+
+/// Processed pages held in memory until their Meilisearch accepted them, all
+/// destinations together (see [`Share::reserve`] for what one may take). They
+/// are held as JSON text, so this is the memory they really take.
+const MAX_WAITING_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Memory a destination may always use, however many others are stuck.
+const MIN_WAITING_BYTES: u64 = 256 * 1024;
+
+/// Counted for a page in memory, and for each of its documents, besides their
+/// JSON.
+const PAGE_OVERHEAD_BYTES: u64 = 4 * 1024;
+const DOCUMENT_OVERHEAD_BYTES: u64 = 256;
+
+/// Least disk space counted for a page, which bounds what stays in memory
+/// for the pages on disk.
+const MIN_SPOOLED_BYTES: u64 = 64 * 1024;
+
+/// How long the disk is left alone after a failed write.
+const DISK_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// Default of [`outage_timeout`], under the API's `JOB_STALL_TIMEOUT_SECS`
+/// (30 min): the job of a Meilisearch that is gone still ends.
+const DEFAULT_OUTAGE_TIMEOUT_SECS: u64 = 900;
+
+/// Default disk space for the pages waiting for a Meilisearch
+/// (`SPOOL_MAX_MB`), all destinations together.
+const DEFAULT_SPOOL_MAX_MB: u64 = 2048;
+
+/// The pages whose Meilisearch has no room for them, neither in memory nor on
+/// disk. A topic of their own, so that the other pages of the raw topic never
+/// wait behind them.
+const PAGES_WAITING: &str = "scrapix.pages.waiting";
+
+/// Pages of [`PAGES_WAITING`] handled at once, besides `CONCURRENCY`.
+const WAITING_HANDLERS: usize = 4;
+
+/// How long a page stays on [`PAGES_WAITING`] before it may be sent to its
+/// end again, to let the next ones through.
+const WAITING_ROUND: Duration = Duration::from_secs(30);
+
+/// Handlers of [`PAGES_WAITING`] that may keep a page for the whole of
+/// [`WAITING_ROUND`]. The others send theirs around after a tenth of it, so
+/// that stuck destinations never hold every handler.
+const WAITING_SEATS: usize = WAITING_HANDLERS / 2;
+
+/// Bytes a worker sends to the end of [`PAGES_WAITING`] again per second:
+/// what an outage adds to the topic does not depend on its backlog.
+const WAITING_BYTES_PER_SEC: f64 = 2.0 * 1024.0 * 1024.0;
+
+/// How often a handler looks again for room, or tries to send its page again.
+const RETRY_EVERY: Duration = Duration::from_millis(250);
+
+/// Longest a page takes to be put back. Past the producer's own timeouts, so
+/// that only a full in-process queue reaches it; well under the Kafka poll
+/// interval (5 min).
+const PUT_BACK_TIMEOUT: Duration = Duration::from_secs(70);
+
+/// Longest the flush of a shutdown takes, within the shutdown deadline.
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `DocumentFailed` error of a page whose Meilisearch is gone.
+const NOT_RESPONDING: &str = "Meilisearch is not responding";
+
+/// Longest a page's acknowledgement waits for its `AcceptedPage` record.
+const RECORD_ACCEPTED_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Most memory (as JSON) for the copies a page's blocks hold of what was
+/// extracted from the whole page: its schema, custom values and metadata.
+const MAX_BLOCK_COPIES_BYTES: usize = 32 * 1024 * 1024;
+
+/// `DocumentFailed` error of a page whose processing panicked.
+const PAGE_PANICKED: &str = "internal error while processing the page";
+
 /// A per-job storage unused for this long, with nothing buffered or in
 /// flight, is dropped from the cache.
 const STORAGE_IDLE_EVICT_AFTER: Duration = Duration::from_secs(600);
@@ -140,6 +243,29 @@ fn flush_interval(raw: Option<&str>) -> Duration {
     Duration::from_millis(ms.max(50))
 }
 
+/// How long a Meilisearch may not answer before the pages waiting for it
+/// fail: `MEILISEARCH_OUTAGE_TIMEOUT_SECS` (default 900).
+fn outage_timeout(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_OUTAGE_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Where pages wait on disk: `SPOOL_DIR` (default the system's temporary
+/// directory), at most `SPOOL_MAX_MB` (default 2048, 0 = never on disk).
+fn spool_space_from_env() -> SpoolSpace {
+    let dir = std::env::var_os("SPOOL_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(std::env::temp_dir, Into::into);
+    let max_mb = std::env::var("SPOOL_MAX_MB")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_SPOOL_MAX_MB);
+    SpoolSpace::new(dir, max_mb.saturating_mul(1024 * 1024))
+}
+
 /// Content processing worker for parsing HTML and creating documents
 #[derive(Parser, Debug)]
 #[command(name = "scrapix-worker-content")]
@@ -154,10 +280,14 @@ pub struct Args {
     pub group_id: String,
 
     /// Number of raw pages processed at once (parse, enrich, buffer).
-    /// A page's handler returns once its documents are buffered; the page
-    /// stays un-acked (offset uncommitted) until Meilisearch accepts their
-    /// batch. Un-acked work is therefore bounded by the Meilisearch buffers
-    /// (at most 4 x batch size per index), not by this value.
+    /// A page's handler returns once its documents are buffered, or after a
+    /// second when its Meilisearch is slow (they then wait apart, in memory
+    /// then on disk). Without room for it there, a page waits on the
+    /// scrapix.pages.waiting topic before it is processed (up to 4 more pages
+    /// are read from it); the page stays un-acked (offset
+    /// uncommitted) until Meilisearch accepts their batch. Un-acked work is
+    /// therefore bounded by the Meilisearch buffers (at most 4 x batch size
+    /// per index) and the documents waiting for them, not by this value.
     #[arg(short, long, env = "CONCURRENCY", default_value = "8")]
     pub concurrency: usize,
 
@@ -486,6 +616,32 @@ struct IndexedNotice {
     /// Held by skipped/failed pages until published (see
     /// [`MAX_QUEUED_OUTCOMES`]).
     slot: Option<OwnedSemaphorePermit>,
+    /// Recorded once the page's `DocumentIndexed` is published.
+    accepted: Option<AcceptedRecord>,
+}
+
+/// What an incremental crawl needs to know a page is indexed.
+struct AcceptedRecord {
+    pages: Arc<AcceptedPages>,
+    key: String,
+    page: AcceptedPage,
+}
+
+impl AcceptedRecord {
+    /// Best effort: without the record the page is fetched in full by the
+    /// next crawl.
+    async fn save(self) {
+        match tokio::time::timeout(
+            RECORD_ACCEPTED_TIMEOUT,
+            self.pages.save(&self.key, &self.page),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => debug!(error = %e, "Failed to record an accepted page"),
+            Err(_) => debug!("Timed out recording an accepted page"),
+        }
+    }
 }
 
 /// What the publisher counts once a notice's event is published.
@@ -517,10 +673,22 @@ impl PageTracker {
         if self.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
+        let error = self.error.lock().take();
+        self.settle(error);
+    }
+
+    /// Fail the page now, unless its notice was already sent.
+    fn fail(&self, error: &str) {
+        self.settle(Some(error.to_string()));
+    }
+
+    /// Send the page's notice: indexed, or failed with `error`.
+    fn settle(&self, error: Option<String>) {
         let Some(mut notice) = self.notice.lock().take() else {
             return;
         };
-        if let Some(error) = self.error.lock().take() {
+        if let Some(error) = error {
+            notice.accepted = None;
             if let CrawlEvent::DocumentIndexed {
                 job_id,
                 url,
@@ -543,6 +711,248 @@ impl PageTracker {
             self.pending.fetch_sub(1, Ordering::AcqRel);
         }
     }
+
+    /// Take the page's ack back, to finish it with another event.
+    fn take_ack(&self) -> Option<Ack> {
+        self.notice.lock().take().map(|notice| notice.ack)
+    }
+}
+
+/// Counts a page as being processed until dropped (also on panic).
+struct ActivePage(Arc<WorkerMetrics>);
+
+impl ActivePage {
+    fn new(metrics: &Arc<WorkerMetrics>) -> Self {
+        metrics.active_processors.fetch_add(1, Ordering::AcqRel);
+        Self(metrics.clone())
+    }
+}
+
+impl Drop for ActivePage {
+    fn drop(&mut self) {
+        self.0.active_processors.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Run `work`; `Err` when it panics (the panic hook logged it).
+async fn catch_panic<T>(work: impl Future<Output = T>) -> Result<T, ()> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(move |cx| {
+        let polled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx)));
+        match polled {
+            Ok(poll) => poll.map(Ok),
+            Err(_) => std::task::Poll::Ready(Err(())),
+        }
+    })
+    .await
+}
+
+/// Memory the documents of one page take, all their fields included.
+fn waiting_bytes(docs: &[JsonDocument]) -> u64 {
+    docs.iter().fold(PAGE_OVERHEAD_BYTES, |bytes, doc| {
+        bytes + doc.json().len() as u64 + DOCUMENT_OVERHEAD_BYTES
+    })
+}
+
+/// The pages of one storage waiting for its Meilisearch.
+struct WaitingPages {
+    /// Of [`MAX_WAITING_BYTES`].
+    memory: Arc<Share>,
+    /// The last page took longer than [`HANDOFF_AFTER`] to buffer: handlers
+    /// do not wait for the next ones.
+    slow: AtomicBool,
+    /// The pages that found no memory left, on disk.
+    spool: Spool<SpooledPage>,
+}
+
+impl WaitingPages {
+    fn new(memory: Arc<Space>, disk: Arc<SpoolSpace>) -> Self {
+        Self {
+            memory: Share::new(memory),
+            slow: AtomicBool::new(false),
+            spool: Spool::new(disk),
+        }
+    }
+
+    fn is_slow(&self) -> bool {
+        self.slow.load(Ordering::Relaxed)
+    }
+}
+
+/// Where a page about to be processed will wait for its Meilisearch.
+enum Room {
+    Memory(Reserved),
+    Disk(Reserved),
+    /// Indexing is disabled: it will not wait.
+    Unneeded,
+    /// Nowhere, and its Meilisearch is gone: the page fails.
+    Gone,
+}
+
+/// The storage a page goes to, and the pages already waiting for it.
+type Target = (Arc<MeilisearchStorage>, Arc<WaitingPages>);
+
+/// Whether `storage`'s Meilisearch has not taken a document for so long that
+/// its pages fail.
+fn is_gone(storage: &MeilisearchStorage, outage_timeout: Duration) -> bool {
+    storage
+        .failing_for()
+        .is_some_and(|failing| failing >= outage_timeout)
+}
+
+/// What stays in memory of a page whose documents are on disk.
+struct SpooledPage {
+    tracker: Arc<PageTracker>,
+    job_id: String,
+    /// What it takes in memory, see [`waiting_bytes`].
+    bytes: u64,
+}
+
+/// Where the documents of a page go, and what stops them from waiting.
+#[derive(Clone)]
+struct Destination {
+    index_uid: String,
+    storage: Arc<MeilisearchStorage>,
+    waiting: Arc<WaitingPages>,
+    metrics: Arc<WorkerMetrics>,
+    cancelled: Arc<CancelledJobs>,
+    shutdown: Arc<AtomicBool>,
+    outage_timeout: Duration,
+}
+
+impl Destination {
+    fn is_gone(&self) -> bool {
+        is_gone(&self.storage, self.outage_timeout)
+    }
+
+    /// Returns once the worker stops while Meilisearch does not answer:
+    /// nothing is worth waiting for then, un-acked pages are redelivered.
+    async fn stopped_while_stalled(&self) {
+        while !(self.shutdown.load(Ordering::Relaxed) && self.storage.is_stalled()) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Hand a page's documents to the storage, however long it takes. Their
+    /// memory is given back once Meilisearch accepted or refused them all.
+    async fn buffer(&self, docs: Vec<JsonDocument>, tracker: Arc<PageTracker>, memory: Reserved) {
+        let started = Instant::now();
+        let memory = Arc::new(memory);
+        let acks = docs
+            .into_iter()
+            .map(|doc| {
+                let (on_accept, on_reject) = (tracker.clone(), tracker.clone());
+                let memory = memory.clone();
+                let ack = DocAck::new(Ack::from_fn(move || {
+                    drop(memory);
+                    on_accept.done(None);
+                }))
+                .on_reject(move |reason| on_reject.done(Some(reason)));
+                (doc, ack)
+            })
+            .collect::<Vec<_>>();
+        drop(memory);
+        let buffering = catch_panic(async {
+            #[cfg(test)]
+            tests::panic_if_asked(acks[0].0.json(), "panic-indexing");
+            // Once per job; concurrent pages of the same job wait here so
+            // settings go out before their documents.
+            self.storage.apply_configuration(&self.index_uid).await;
+            self.storage.add_page_to_index(acks, &self.index_uid).await;
+        });
+        let buffered = tokio::select! {
+            buffered = buffering => buffered,
+            () = self.stopped_while_stalled() => return,
+        };
+        self.waiting
+            .slow
+            .store(started.elapsed() >= HANDOFF_AFTER, Ordering::Relaxed);
+        if buffered.is_err() {
+            tracker.fail(PAGE_PANICKED);
+        }
+    }
+
+    /// Put a page's documents on disk until there is memory for them, and
+    /// start indexing them back if nobody does.
+    async fn spool(
+        &self,
+        docs: &[JsonDocument],
+        page: SpooledPage,
+        room: Reserved,
+    ) -> Result<(), String> {
+        let bytes = serde_json::to_vec(docs).map_err(|e| e.to_string())?;
+        let waiting = self.waiting.clone();
+        let drain = tokio::task::spawn_blocking(move || waiting.spool.push(&bytes, page, room))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if drain {
+            warn!(index = %self.index_uid, "Meilisearch does not keep up: pages wait on disk");
+            let destination = self.clone();
+            tokio::spawn(async move { destination.drain_spool().await });
+        }
+        Ok(())
+    }
+
+    /// Index the pages on disk as room frees up. When Meilisearch is gone
+    /// they all fail; when the worker stops they are left un-acked.
+    async fn drain_spool(self) {
+        loop {
+            let Some(bytes) = self.waiting.spool.peek(|page| page.bytes) else {
+                if self.waiting.spool.finish() {
+                    return;
+                }
+                continue;
+            };
+            let memory = loop {
+                if self.shutdown.load(Ordering::Relaxed) {
+                    drop(self.waiting.spool.take_all());
+                    return;
+                }
+                if self.is_gone() {
+                    let pages = self.waiting.spool.take_all();
+                    error!(index = %self.index_uid, pages = pages.len(), "Meilisearch has not answered for too long: the pages waiting on disk fail");
+                    for page in pages {
+                        page.tracker.fail(NOT_RESPONDING);
+                    }
+                    return;
+                }
+                if let Some(memory) = self.waiting.memory.reserve(bytes) {
+                    break memory;
+                }
+                tokio::time::sleep(RETRY_EVERY).await;
+            };
+            let waiting = self.waiting.clone();
+            let popped = tokio::task::spawn_blocking(move || waiting.spool.pop()).await;
+            let Ok(Some((bytes, page))) = popped else {
+                continue;
+            };
+            if self.cancelled.contains(&page.job_id) {
+                if let Some(ack) = page.tracker.take_ack() {
+                    ack.ack();
+                }
+                continue;
+            }
+            let docs = bytes
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+            let docs: Vec<JsonDocument> = match docs {
+                Ok(docs) => docs,
+                Err(e) => {
+                    error!(index = %self.index_uid, error = %e, "Cannot read back a page from disk");
+                    page.tracker.fail("internal error while the page waited");
+                    continue;
+                }
+            };
+            let destination = self.clone();
+            let active = ActivePage::new(&self.metrics);
+            tokio::spawn(async move {
+                let _active = active;
+                destination.buffer(docs, page.tracker, memory).await;
+            });
+        }
+    }
 }
 
 /// Per-job Meilisearch target: `(url, api key, index uid, primary key,
@@ -559,6 +969,7 @@ struct StorageKey {
 /// A per-job buffered storage and what the periodic flush tracks about it.
 struct CachedStorage {
     storage: Arc<MeilisearchStorage>,
+    waiting: Arc<WaitingPages>,
     /// Last time a page asked for this storage.
     last_used: Instant,
     /// A periodic flush of this storage is running (the next tick skips it,
@@ -744,8 +1155,30 @@ struct ContentWorker {
     /// Per-job buffered storages. A storage's index is configured (created,
     /// settings applied unless `keep_settings`) when it is first created.
     storage_cache: tokio::sync::Mutex<HashMap<StorageKey, CachedStorage>>,
+    /// Records the pages Meilisearch accepted, for the crawlers' incremental
+    /// crawls (`REDIS_URL`); `None` without Redis.
+    accepted_pages: Option<Arc<AcceptedPages>>,
     /// Interval between periodic flushes (`FLUSH_INTERVAL_MS`).
     flush_interval: Duration,
+    /// What each index should be configured with, for all the storages.
+    configurations: Arc<IndexConfigurations>,
+    /// See [`outage_timeout`].
+    outage_timeout: Duration,
+    /// Memory for the pages waiting for a Meilisearch.
+    waiting_space: Arc<Space>,
+    /// Disk space for them.
+    spool_space: Arc<SpoolSpace>,
+    /// Reads [`PAGES_WAITING`]. `None` = pages without room go back to the
+    /// end of the raw topic (`scrapix all`, whose queue is in memory).
+    waiting_consumer: Option<Arc<AnyConsumer>>,
+    /// [`PAGES_WAITING`] could not be written: reported once.
+    waiting_refused: AtomicBool,
+    /// See [`WAITING_ROUND`].
+    waiting_round: Duration,
+    /// See [`WAITING_SEATS`].
+    waiting_seats: Semaphore,
+    /// Held by the page about to go around, see [`WAITING_BYTES_PER_SEC`].
+    waiting_turn: tokio::sync::Mutex<()>,
     /// Standalone: the env AI provider (`None` without one, and always in
     /// hosted mode).
     ai_service: Option<Arc<AiService>>,
@@ -774,6 +1207,10 @@ struct ContentWorker {
     /// See [`MAX_QUEUED_OUTCOMES`].
     outcome_slots: Arc<Semaphore>,
     metrics: Arc<WorkerMetrics>,
+    /// Pages neither acked nor given up yet, wherever they wait.
+    in_hand: Arc<PagesInHand>,
+    /// See [`Self::activity`].
+    held_samples: AtomicU64,
     shutdown: Arc<AtomicBool>,
     worker_id: String,
     concurrency: usize,
@@ -830,6 +1267,13 @@ impl ContentWorker {
         control.subscribe(&[topic_names::JOB_STATUS])?;
         info!(topic = topic_names::JOB_STATUS, group = %control_group, "Subscribed to job control topic");
 
+        let waiting = ConsumerBuilder::new(&args.brokers, format!("{}-waiting", args.group_id))
+            .client_id(format!("scrapix-content-{}-waiting", worker_id))
+            .auto_offset_reset("earliest")
+            .drain_timeout(consumer_drain_timeout(shutdown_timeout_from_env()))
+            .build()?;
+        waiting.subscribe(&[PAGES_WAITING])?;
+
         startup_check(args).await;
         let mut worker = Self::build(
             args,
@@ -839,7 +1283,9 @@ impl ContentWorker {
             !args.skip_meilisearch,
         )?;
         worker.control_consumer = Some(Arc::new(control.into()));
+        worker.waiting_consumer = Some(Arc::new(waiting.into()));
         worker.init_ocr().await;
+        worker.init_accepted_pages().await;
         Ok(worker)
     }
 
@@ -860,6 +1306,7 @@ impl ContentWorker {
         let mut worker = Self::build(args, worker_id, consumer, producer, !args.skip_meilisearch)?;
         worker.control_consumer = control;
         worker.init_ocr().await;
+        worker.init_accepted_pages().await;
         Ok(worker)
     }
 
@@ -871,6 +1318,26 @@ impl ContentWorker {
     async fn init_ocr(&mut self) {
         let client = self.ai_service.as_ref().map(|s| s.client().clone());
         self.ocr = OcrEngine::from_env(client).await.map(Arc::new);
+    }
+
+    /// Connect to the crawlers' Redis (`REDIS_URL`, read from the
+    /// environment like `FLUSH_INTERVAL_MS`).
+    async fn init_accepted_pages(&mut self) {
+        let Some(url) = std::env::var("REDIS_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+        else {
+            info!("REDIS_URL is not set: incremental crawls fetch every page in full");
+            return;
+        };
+        match RedisStorage::with_url(url.trim()).await {
+            Ok(redis) => {
+                self.accepted_pages = Some(Arc::new(AcceptedPages::redis(Arc::new(redis))));
+            }
+            Err(e) => {
+                warn!(error = %e, "Failed to connect to Redis: incremental crawls fetch every page in full");
+            }
+        }
     }
 
     /// Shared construction once the bus exists. Fails on an invalid mode or
@@ -999,7 +1466,25 @@ impl ContentWorker {
             default_meilisearch_url: args.meilisearch_url.clone(),
             default_meilisearch_key: args.meilisearch_key.clone().unwrap_or_default(),
             storage_cache: tokio::sync::Mutex::new(HashMap::new()),
+            accepted_pages: None,
             flush_interval: flush_interval_from_env(),
+            configurations: Arc::default(),
+            outage_timeout: outage_timeout(
+                std::env::var("MEILISEARCH_OUTAGE_TIMEOUT_SECS")
+                    .ok()
+                    .as_deref(),
+            ),
+            waiting_space: Space::new(MAX_WAITING_BYTES, MIN_WAITING_BYTES),
+            spool_space: Arc::new(if indexing_enabled {
+                spool_space_from_env().checked()
+            } else {
+                spool_space_from_env()
+            }),
+            waiting_consumer: None,
+            waiting_refused: AtomicBool::new(false),
+            waiting_round: WAITING_ROUND,
+            waiting_seats: Semaphore::new(WAITING_SEATS),
+            waiting_turn: tokio::sync::Mutex::new(()),
             ai_service,
             hosted_ai,
             ocr: None,
@@ -1015,6 +1500,8 @@ impl ContentWorker {
             pending_notices: Arc::new(AtomicU64::new(0)),
             outcome_slots: Arc::new(Semaphore::new(MAX_QUEUED_OUTCOMES)),
             metrics: Arc::new(WorkerMetrics::default()),
+            in_hand: Arc::default(),
+            held_samples: AtomicU64::new(0),
             shutdown: Arc::new(AtomicBool::new(false)),
             worker_id,
             concurrency: args.concurrency.max(1),
@@ -1060,67 +1547,64 @@ impl ContentWorker {
         }
     }
 
-    /// Get (or create) the buffered storage for a message and make sure
-    /// the job's index configuration is applied.
+    /// Get (or create) the buffered storage for a message, without calling
+    /// Meilisearch.
     ///
     /// `Ok(None)` = indexing disabled on this worker. `Err` = the job's
     /// Meilisearch target is unusable (never falls back to another
     /// Meilisearch, which could leak a tenant's documents).
-    async fn storage_for(
-        &self,
-        msg: &RawPageMessage,
-        features: &FeaturesConfig,
-    ) -> Result<Option<Arc<MeilisearchStorage>>, String> {
+    async fn storage_for(&self, msg: &RawPageMessage) -> Result<Option<Target>, String> {
         if !self.indexing_enabled {
             return Ok(None);
         }
         let key = self.storage_key(msg);
         // The map lock covers only the lookup and the (network-free)
         // client construction, never Meilisearch I/O.
-        let storage = {
-            let mut cache = self.storage_cache.lock().await;
-            match cache.get_mut(&key) {
-                Some(cached) => {
-                    cached.last_used = Instant::now();
-                    cached.storage.clone()
+        let mut cache = self.storage_cache.lock().await;
+        let handle = match cache.get_mut(&key) {
+            Some(cached) => {
+                cached.last_used = Instant::now();
+                (cached.storage.clone(), cached.waiting.clone())
+            }
+            None => {
+                let mut builder = MeilisearchStorageBuilder::new(&key.url, &key.index_uid)
+                    .primary_key(&key.primary_key)
+                    .batch_size(key.batch_size)
+                    .configurations(self.configurations.clone())
+                    // A page waits for as long as an outage may last.
+                    .backpressure_timeout(self.outage_timeout);
+                if !key.api_key.is_empty() {
+                    builder = builder.api_key(&key.api_key);
                 }
-                None => {
-                    let mut builder = MeilisearchStorageBuilder::new(&key.url, &key.index_uid)
-                        .primary_key(&key.primary_key)
-                        .batch_size(key.batch_size);
-                    if !key.api_key.is_empty() {
-                        builder = builder.api_key(&key.api_key);
-                    }
-                    let storage = Arc::new(
-                        builder
-                            .connect()
-                            .map_err(|e| format!("Invalid Meilisearch target: {e}"))?,
-                    );
-                    info!(
-                        url = %key.url,
-                        index = %key.index_uid,
-                        primary_key = %key.primary_key,
-                        batch_size = key.batch_size,
-                        "Created per-job Meilisearch storage"
-                    );
-                    cache.insert(
-                        key.clone(),
-                        CachedStorage {
-                            storage: storage.clone(),
-                            last_used: Instant::now(),
-                            flushing: Arc::new(AtomicBool::new(false)),
-                        },
-                    );
-                    storage
-                }
+                let storage = Arc::new(
+                    builder
+                        .connect()
+                        .map_err(|e| format!("Invalid Meilisearch target: {e}"))?,
+                );
+                info!(
+                    url = %key.url,
+                    index = %key.index_uid,
+                    primary_key = %key.primary_key,
+                    batch_size = key.batch_size,
+                    "Created per-job Meilisearch storage"
+                );
+                let waiting = Arc::new(WaitingPages::new(
+                    self.waiting_space.clone(),
+                    self.spool_space.clone(),
+                ));
+                cache.insert(
+                    key.clone(),
+                    CachedStorage {
+                        storage: storage.clone(),
+                        waiting: waiting.clone(),
+                        last_used: Instant::now(),
+                        flushing: Arc::new(AtomicBool::new(false)),
+                    },
+                );
+                (storage, waiting)
             }
         };
-        // Once per distinct job configuration; concurrent pages of the same
-        // job wait here so settings go out before their documents.
-        storage
-            .ensure_configured(&key.index_uid, features, msg.job.as_ref())
-            .await;
-        Ok(Some(storage))
+        Ok(Some(handle))
     }
 
     /// Flush all buffered storages, concurrently, and wait for them (acks
@@ -1243,7 +1727,12 @@ impl ContentWorker {
             self.metrics.active_processors.load(Ordering::Acquire) == 0
         })
         .await;
-        self.flush_all_storages().await;
+        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, self.flush_all_storages())
+            .await
+            .is_err()
+        {
+            warn!("Timed out flushing to Meilisearch during drain; what is left is redelivered");
+        }
         if !Self::wait_until(Duration::from_secs(10), || {
             self.pending_notices.load(Ordering::Acquire) == 0
         })
@@ -1334,13 +1823,24 @@ impl ContentWorker {
             let worker = self.clone();
             let (stop, done) = (consumer_stop.clone(), consumer_done.clone());
             async move {
-                let result = worker.process_messages(stop).await;
+                let result = worker.clone().process_messages(stop).await;
                 done.store(true, Ordering::Relaxed);
+                // Ends the wait of the pages of the other topic too.
+                worker.shutdown.store(true, Ordering::Relaxed);
                 result
             }
         };
 
-        let (result, ()) = tokio::join!(processing, coordinator);
+        let waiting = {
+            let (worker, stop) = (self.clone(), consumer_stop.clone());
+            async move {
+                if let Err(e) = worker.process_waiting(stop).await {
+                    error!(topic = PAGES_WAITING, error = %e, "Cannot read the waiting pages");
+                }
+            }
+        };
+
+        let (result, (), ()) = tokio::join!(processing, coordinator, waiting);
 
         // Cleanup
         self.shutdown.store(true, Ordering::Relaxed);
@@ -1394,28 +1894,48 @@ impl ContentWorker {
         Ok(())
     }
 
+    /// Process the pages of [`PAGES_WAITING`], each once its Meilisearch has
+    /// room for it.
+    async fn process_waiting(self: Arc<Self>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+        let Some(consumer) = self.waiting_consumer.clone() else {
+            return Ok(());
+        };
+        consumer
+            .process_with_ack::<RawPageMessage, _, _>(
+                move |msg, metadata, ack| {
+                    let worker = self.clone();
+                    let sent_at = metadata.timestamp.unwrap_or_else(now_ms);
+                    async move { worker.handle_page(msg, ack, Some(sent_at)).await }
+                },
+                WAITING_HANDLERS,
+                stop,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Process one raw page and finish it with exactly one outcome event.
     async fn handle_message(&self, msg: RawPageMessage, ack: Ack) {
-        if self.shutdown.load(Ordering::Relaxed) {
-            // Not processed: left un-acked for redelivery.
+        self.handle_page(msg, ack, None).await;
+    }
+
+    /// [`handle_message`](Self::handle_message), also for a page read from
+    /// [`PAGES_WAITING`], sent there at `waiting_since` (epoch millis).
+    async fn handle_page(&self, msg: RawPageMessage, ack: Ack, waiting_since: Option<i64>) {
+        let active = ActivePage::new(&self.metrics);
+        let Some(taken) = self.take_in_hand(&msg, ack, waiting_since).await else {
             return;
-        }
-        if self.cancelled.contains(&msg.job_id) {
-            // R5: a cancelled/finished job is not indexed. (Documents
-            // already buffered for it still flush with their batch.)
-            debug!(url = %msg.url, job_id = %msg.job_id, "Skipping page of a cancelled job");
-            ack.ack();
-            return;
-        }
-        self.metrics
-            .active_processors
-            .fetch_add(1, Ordering::AcqRel);
+        };
+        let (ack, target, room) = match taken {
+            (ack, Ok((target, room))) => (ack, target, room),
+            (ack, Err(error)) => return self.fail_page(&msg, error, ack).await,
+        };
         // Every LLM call made for the page (AI enrichment, OCR) is tallied
         // and reported on its `DocumentIndexed`.
         let tally = AiUsageTally::new();
-        let outcome = AI_USAGE_TALLY
-            .scope(tally.clone(), self.process_page(&msg))
-            .await;
+        let outcome = catch_panic(AI_USAGE_TALLY.scope(tally.clone(), self.process_page(&msg)))
+            .await
+            .unwrap_or_else(|()| PageOutcome::Failed(PAGE_PANICKED.to_string()));
         let ai_usage = tally.totals();
         match outcome {
             PageOutcome::Skipped(reason) => {
@@ -1429,18 +1949,7 @@ impl ContentWorker {
                 };
                 self.finish(&msg, event, ack).await;
             }
-            PageOutcome::Failed(error) => {
-                warn!(url = %msg.url, job_id = %msg.job_id, error = %error, "Failed to process page");
-                self.metrics.record_failure();
-                let event = CrawlEvent::DocumentFailed {
-                    job_id: msg.job_id.clone(),
-                    url: msg.url.clone(),
-                    url_message_id: msg.url_message_id.clone(),
-                    error,
-                    timestamp: now_ms(),
-                };
-                self.finish(&msg, event, ack).await;
-            }
+            PageOutcome::Failed(error) => self.fail_page(&msg, error, ack).await,
             PageOutcome::Index {
                 docs,
                 document_id,
@@ -1453,12 +1962,274 @@ impl ContentWorker {
                     ocr_pages,
                     ai_usage,
                 };
-                self.index_page(&msg, docs, page, ack).await;
+                let tracker = self.page_tracker(&msg, &docs, page, ack);
+                if catch_panic(self.index_page(&msg, docs, &tracker, active, target, room))
+                    .await
+                    .is_err()
+                {
+                    tracker.fail(PAGE_PANICKED);
+                }
             }
         }
+    }
+
+    /// Report a page as failed, then ack it.
+    async fn fail_page(&self, msg: &RawPageMessage, error: String, ack: Ack) {
+        warn!(url = %msg.url, job_id = %msg.job_id, error = %error, "Failed to process page");
+        self.metrics.record_failure();
+        let event = CrawlEvent::DocumentFailed {
+            job_id: msg.job_id.clone(),
+            url: msg.url.clone(),
+            url_message_id: msg.url_message_id.clone(),
+            error,
+            timestamp: now_ms(),
+        };
+        self.finish(msg, event, ack).await;
+    }
+
+    /// What the idle watchdog looks at: changes as pages are processed, and
+    /// between any two calls while the worker holds pages, so that waiting
+    /// for a Meilisearch is not being idle.
+    fn activity(&self) -> u64 {
+        if !self.in_hand.is_empty() || self.metrics.active_processors.load(Ordering::Relaxed) > 0 {
+            self.held_samples.fetch_add(1, Ordering::Relaxed);
+        }
         self.metrics
-            .active_processors
-            .fetch_sub(1, Ordering::AcqRel);
+            .pages_processed
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.held_samples.load(Ordering::Relaxed))
+    }
+
+    /// Take a page to process it: its ack, where it goes and its room there,
+    /// or why it fails without being processed. While its destination has no
+    /// room left, or another copy of the page is in hand, it waits on
+    /// [`PAGES_WAITING`] instead, before anything is spent on it: a page of
+    /// the raw topic goes there at once, a page already there is kept until
+    /// there is room or its turn to go around comes. `None` = nothing is left
+    /// to do for this message, or the worker stops (it is then left un-acked).
+    async fn take_in_hand(
+        &self,
+        msg: &RawPageMessage,
+        mut ack: Ack,
+        waiting_since: Option<i64>,
+    ) -> Option<(Ack, Result<(Option<Target>, Room), String>)> {
+        let mut target = None;
+        let started = Instant::now();
+        let mut turn = std::pin::pin!(self.turn_to_go_around(msg, waiting_since));
+        let mut may_go = false;
+        loop {
+            if self.shutdown.load(Ordering::Relaxed) {
+                return None;
+            }
+            if self.cancelled.contains(&msg.job_id) {
+                // R5: a cancelled/finished job is not indexed. (Documents
+                // already buffered for it still flush with their batch.)
+                debug!(url = %msg.url, job_id = %msg.job_id, "Skipping page of a cancelled job");
+                ack.ack();
+                return None;
+            }
+            if self.in_hand.is_finished(&msg.message_id) {
+                ack.ack();
+                return None;
+            }
+            if target.is_none() {
+                target = match self.storage_for(msg).await {
+                    Ok(found) => Some(found),
+                    Err(error) => return Some((ack, Err(error))),
+                };
+            }
+            if !self.in_hand.is_held(&msg.message_id) {
+                let destination = target.as_ref().and_then(Option::as_ref);
+                // A page of the raw topic gives memory a moment to free up.
+                let patient = waiting_since.is_none() && started.elapsed() < HANDOFF_AFTER;
+                match self.reserve_room(msg, destination, patient) {
+                    Some(room) => {
+                        ack = match self.in_hand.take(&msg.message_id, ack) {
+                            Ok(ack) if matches!(room, Room::Gone) => {
+                                return Some((ack, Err(NOT_RESPONDING.to_string())))
+                            }
+                            Ok(ack) => return Some((ack, Ok((target.flatten(), room)))),
+                            Err(ack) => ack,
+                        };
+                    }
+                    None if patient && destination.is_some_and(|(_, w)| !w.is_slow()) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            if may_go {
+                if self.put_back(msg).await {
+                    ack.ack();
+                    return None;
+                }
+                tokio::time::sleep(RETRY_EVERY).await;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = &mut turn => may_go = true,
+                () = tokio::time::sleep(RETRY_EVERY) => {}
+            }
+        }
+    }
+
+    /// Reserve room for a page before it is processed, about the size of what
+    /// was downloaded: in memory, or on disk once its destination does not
+    /// keep up. A `patient` page would rather wait for memory. `None` = there
+    /// is none for now.
+    fn reserve_room(
+        &self,
+        msg: &RawPageMessage,
+        target: Option<&Target>,
+        patient: bool,
+    ) -> Option<Room> {
+        let Some((storage, waiting)) = target else {
+            return Some(Room::Unneeded);
+        };
+        let bytes = PAGE_OVERHEAD_BYTES + msg.html.len() as u64;
+        // The pages on disk go first.
+        let idle = waiting.spool.is_idle();
+        if idle {
+            if let Some(memory) = waiting.memory.reserve(bytes) {
+                return Some(Room::Memory(memory));
+            }
+        }
+        if is_gone(storage, self.outage_timeout) {
+            return Some(Room::Gone);
+        }
+        if patient && idle && !waiting.is_slow() {
+            return None;
+        }
+        waiting.slow.store(true, Ordering::Relaxed);
+        let disk = waiting.spool.reserve(bytes.max(MIN_SPOOLED_BYTES))?;
+        Some(Room::Disk(disk))
+    }
+
+    /// Returns once a page may be sent to the end of [`PAGES_WAITING`]: at
+    /// once from the raw topic, slowly when it is already there.
+    async fn turn_to_go_around(&self, msg: &RawPageMessage, waiting_since: Option<i64>) {
+        let Some(since) = waiting_since else {
+            return;
+        };
+        let waited = u64::try_from(now_ms().saturating_sub(since)).unwrap_or(0);
+        let left = |round: Duration| round.saturating_sub(Duration::from_millis(waited));
+        if !left(self.waiting_round).is_zero() {
+            let seat = self.waiting_seats.try_acquire().ok();
+            let round = if seat.is_some() {
+                self.waiting_round
+            } else {
+                self.waiting_round / 10
+            };
+            tokio::time::sleep(left(round)).await;
+        }
+        let _turn = self.waiting_turn.lock().await;
+        let secs = json_len(msg) as f64 / WAITING_BYTES_PER_SEC;
+        tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+    }
+
+    /// Send a page to the end of [`PAGES_WAITING`]. Without it, the page goes
+    /// around on the raw topic. Returns whether it is on a topic: its first
+    /// copy can then be acked.
+    async fn put_back(&self, msg: &RawPageMessage) -> bool {
+        if self.waiting_consumer.is_some() {
+            match self.send_page(PAGES_WAITING, msg).await {
+                Ok(()) => return true,
+                Err(e) if !self.waiting_refused.swap(true, Ordering::Relaxed) => {
+                    warn!(topic = PAGES_WAITING, error = %e, "Cannot write to the topic of the waiting pages (does it exist?): they go around on the raw pages topic");
+                }
+                Err(_) => {}
+            }
+        }
+        tokio::time::sleep(RETRY_EVERY).await;
+        match self.send_page(topic_names::PAGES_RAW, msg).await {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(url = %msg.url, error = %e, "Failed to put a page back on its topic");
+                false
+            }
+        }
+    }
+
+    async fn send_page(&self, topic: &str, msg: &RawPageMessage) -> Result<(), String> {
+        let send = self.producer.send(topic, Some(&msg.job_id), msg);
+        match tokio::time::timeout(PUT_BACK_TIMEOUT, send).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("timed out".to_string()),
+        }
+    }
+
+    /// The tracker of a page about to be indexed: it holds the page's ack
+    /// and `DocumentIndexed` until its documents are settled.
+    fn page_tracker(
+        &self,
+        msg: &RawPageMessage,
+        docs: &[Document],
+        page: IndexedPage,
+        ack: Ack,
+    ) -> Arc<PageTracker> {
+        let IndexedPage {
+            document_id,
+            ai_enriched,
+            ocr_pages,
+            ai_usage,
+        } = page;
+        Arc::new(PageTracker {
+            remaining: std::sync::atomic::AtomicUsize::new(docs.len()),
+            error: parking_lot::Mutex::new(None),
+            notice: parking_lot::Mutex::new(Some(IndexedNotice {
+                job_id: msg.job_id.clone(),
+                event: CrawlEvent::DocumentIndexed {
+                    job_id: msg.job_id.clone(),
+                    account_id: msg.account_id.clone(),
+                    url: msg.url.clone(),
+                    document_id,
+                    timestamp: now_ms(),
+                    url_message_id: msg.url_message_id.clone(),
+                    ai_enriched,
+                    ocr_pages,
+                    ai_usage,
+                    documents: docs.len() as u64,
+                },
+                metric: NoticeMetric::Indexed(docs.len() as u64),
+                ack,
+                slot: None,
+                accepted: self.accepted_record(msg, docs),
+            })),
+            tx: self.indexed_tx.clone(),
+            pending: self.pending_notices.clone(),
+        })
+    }
+
+    /// What to record about a page once it is accepted: nothing without
+    /// Redis, or for a page a crawler could not ask for conditionally.
+    fn accepted_record(&self, msg: &RawPageMessage, docs: &[Document]) -> Option<AcceptedRecord> {
+        let pages = self.accepted_pages.clone()?;
+        if (msg.etag.is_none() && msg.last_modified.is_none())
+            || docs.len() > MAX_ACCEPTED_DOCUMENTS
+        {
+            return None;
+        }
+        let primary_key = self.storage_key(msg).primary_key;
+        let document_ids = docs
+            .iter()
+            .map(|doc| document_id(doc, &primary_key))
+            .collect::<Option<Vec<_>>>()?;
+        Some(AcceptedRecord {
+            pages,
+            key: page_key(
+                msg.account_id.as_deref(),
+                msg.meilisearch_url.as_deref(),
+                &msg.index_uid,
+                &msg.url,
+            ),
+            page: AcceptedPage {
+                page_message_id: msg.message_id.clone(),
+                document_ids,
+            },
+        })
     }
 
     /// Hand a terminal event to the publisher, which publishes it and then
@@ -1474,6 +2245,7 @@ impl ContentWorker {
             metric: NoticeMetric::Counted,
             ack,
             slot,
+            accepted: None,
         };
         if self.indexed_tx.send(notice).is_err() {
             self.pending_notices.fetch_sub(1, Ordering::AcqRel);
@@ -1487,35 +2259,11 @@ impl ContentWorker {
         &self,
         msg: &RawPageMessage,
         docs: Vec<Document>,
-        page: IndexedPage,
-        ack: Ack,
+        tracker: &Arc<PageTracker>,
+        active: ActivePage,
+        target: Option<Target>,
+        room: Room,
     ) {
-        let IndexedPage {
-            document_id,
-            ai_enriched,
-            ocr_pages,
-            ai_usage,
-        } = page;
-        // Resolve the target first: a page that cannot be indexed must not
-        // be published to the documents topic or crawl history.
-        let features = self.resolve_features(msg);
-        let storage = match self.storage_for(msg, &features).await {
-            Ok(storage) => storage,
-            Err(error) => {
-                warn!(url = %msg.url, error = %error, "Cannot index page");
-                self.metrics.record_failure();
-                let failed = CrawlEvent::DocumentFailed {
-                    job_id: msg.job_id.clone(),
-                    url: msg.url.clone(),
-                    url_message_id: msg.url_message_id.clone(),
-                    error,
-                    timestamp: now_ms(),
-                };
-                self.finish(msg, failed, ack).await;
-                return;
-            }
-        };
-
         // Publish documents to Kafka if enabled (a failure leaves the page
         // un-acked; redelivery re-publishes).
         if self.publish_to_kafka {
@@ -1547,7 +2295,7 @@ impl ContentWorker {
 
         self.publish_history(msg).await;
 
-        let Some(storage) = storage else {
+        let Some((storage, waiting)) = target else {
             // Indexing explicitly disabled (SKIP_MEILISEARCH): nothing was
             // indexed, so the page is reported as skipped.
             let skipped = CrawlEvent::DocumentSkipped {
@@ -1557,44 +2305,71 @@ impl ContentWorker {
                 reason: "indexing disabled".to_string(),
                 timestamp: now_ms(),
             };
-            self.finish(msg, skipped, ack).await;
+            if let Some(ack) = tracker.take_ack() {
+                self.finish(msg, skipped, ack).await;
+            }
             return;
         };
 
-        let tracker = Arc::new(PageTracker {
-            remaining: std::sync::atomic::AtomicUsize::new(docs.len()),
-            error: parking_lot::Mutex::new(None),
-            notice: parking_lot::Mutex::new(Some(IndexedNotice {
-                job_id: msg.job_id.clone(),
-                event: CrawlEvent::DocumentIndexed {
+        // Before any wait: the order in which jobs ask for their settings is
+        // the order of their pages here.
+        storage.request_configuration(
+            &msg.index_uid,
+            &msg.job_id,
+            &self.resolve_features(msg),
+            msg.job.as_ref(),
+        );
+        let destination = Destination {
+            index_uid: msg.index_uid.clone(),
+            storage,
+            waiting,
+            metrics: self.metrics.clone(),
+            cancelled: self.cancelled.clone(),
+            shutdown: self.shutdown.clone(),
+            outage_timeout: self.outage_timeout,
+        };
+        // As JSON from here on: the parsed page may take many times its size.
+        let json = docs.iter().map(JsonDocument::new).collect();
+        drop(docs);
+        let docs: Vec<JsonDocument> = match json {
+            Ok(docs) => docs,
+            Err(e) => return tracker.fail(&e.to_string()),
+        };
+        let bytes = waiting_bytes(&docs);
+        let waiting = destination.waiting.clone();
+        let memory = match room {
+            Room::Memory(mut memory) => {
+                memory.resize(bytes);
+                memory
+            }
+            Room::Disk(mut disk) => {
+                disk.resize(bytes.max(MIN_SPOOLED_BYTES));
+                let page = SpooledPage {
+                    tracker: tracker.clone(),
                     job_id: msg.job_id.clone(),
-                    account_id: msg.account_id.clone(),
-                    url: msg.url.clone(),
-                    document_id,
-                    timestamp: now_ms(),
-                    url_message_id: msg.url_message_id.clone(),
-                    ai_enriched,
-                    ocr_pages,
-                    ai_usage,
-                    documents: docs.len() as u64,
-                },
-                metric: NoticeMetric::Indexed(docs.len() as u64),
-                ack,
-                slot: None,
-            })),
-            tx: self.indexed_tx.clone(),
-            pending: self.pending_notices.clone(),
+                    bytes,
+                };
+                match destination.spool(&docs, page, disk).await {
+                    Ok(()) => return,
+                    Err(e) => {
+                        warn!(error = %e, "Cannot write a waiting page to SPOOL_DIR: it stays in memory");
+                        waiting.spool.close_for(DISK_RETRY_DELAY);
+                        waiting.memory.count(bytes)
+                    }
+                }
+            }
+            Room::Unneeded | Room::Gone => waiting.memory.count(bytes),
+        };
+        let handed_off = waiting.is_slow();
+        let tracker = tracker.clone();
+        let task = tokio::spawn(async move {
+            let _active = active;
+            destination.buffer(docs, tracker, memory).await;
         });
-
-        for doc in docs {
-            let (on_accept, on_reject) = (tracker.clone(), tracker.clone());
-            let doc_ack = DocAck::new(Ack::from_fn(move || on_accept.done(None)))
-                .on_reject(move |reason| on_reject.done(Some(reason)));
-            if let Err(e) = storage
-                .add_document_to_index(doc, &msg.index_uid, doc_ack)
-                .await
-            {
-                warn!(url = %msg.url, error = %e, "Failed to buffer document for Meilisearch");
+        if !handed_off {
+            // Dropping the handle on timeout leaves the task running.
+            if tokio::time::timeout(HANDOFF_AFTER, task).await.is_err() {
+                waiting.slow.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -1663,6 +2438,8 @@ impl ContentWorker {
 
     /// Process a single raw page into an outcome.
     async fn process_page(&self, msg: &RawPageMessage) -> PageOutcome {
+        #[cfg(test)]
+        tests::panic_if_asked(&msg.url, "panic-processing");
         // Defense in depth (R1): current crawlers only forward 2xx pages.
         if !(200..300).contains(&msg.status) {
             self.metrics.record_skipped();
@@ -1774,15 +2551,12 @@ impl ContentWorker {
                     info!(url = %msg.url, block_count = extracted.count, "Split page into content blocks");
                     self.metrics
                         .record_success(page_size, extracted.count as u64);
-                    let mut used_ids = HashSet::new();
-                    let docs = extracted
-                        .blocks
-                        .iter()
-                        .map(|block| Self::create_block_document(&document, block, &mut used_ids))
-                        .collect();
+                    let page_uid = document.uid.clone();
+                    let docs = Self::block_documents(document, &extracted.blocks);
+                    let document_id = format!("{page_uid}-blocks");
                     return PageOutcome::Index {
                         docs,
-                        document_id: format!("{}-blocks", document.uid),
+                        document_id,
                         ai_enriched: false,
                         ocr_pages: 0,
                     };
@@ -2043,6 +2817,23 @@ impl ContentWorker {
                 .or_insert_with_key(|k| Arc::new(features::schema_extractor(k)))
                 .clone(),
         )
+    }
+
+    /// The documents of a page's blocks. Each carries what was extracted
+    /// from the whole page, unless the copies would take too much memory:
+    /// then the first block alone does.
+    fn block_documents(mut page: Document, blocks: &[ContentBlock]) -> Vec<Document> {
+        let extracted = json_len(&(&page.schema, &page.custom, &page.metadata));
+        let shared = extracted.saturating_mul(blocks.len()) <= MAX_BLOCK_COPIES_BYTES;
+        let mut used_ids = HashSet::new();
+        let mut docs = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            docs.push(Self::create_block_document(&page, block, &mut used_ids));
+            if !shared {
+                (page.schema, page.custom, page.metadata) = (None, None, None);
+            }
+        }
+        docs
     }
 
     /// Create a document from a content block. `used_ids` holds the id
@@ -2569,6 +3360,18 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// `doc`'s value of the index's primary key.
+fn document_id(doc: &Document, primary_key: &str) -> Option<String> {
+    if primary_key == "uid" {
+        return Some(doc.uid.clone());
+    }
+    match serde_json::to_value(doc).ok()?.get(primary_key)? {
+        serde_json::Value::String(id) => Some(id.clone()),
+        serde_json::Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
 fn single(document: Document, ai_enriched: bool) -> PageOutcome {
     PageOutcome::Index {
         document_id: document.uid.clone(),
@@ -2636,13 +3439,16 @@ async fn run_notice_publisher<F, Fut>(
         tokio::select! {
             notice = rx.recv(), if in_flight.len() < max_in_flight.max(1) => {
                 let Some(notice) = notice else { break };
-                let IndexedNotice { job_id, event, metric, ack, slot } = notice;
+                let IndexedNotice { job_id, event, metric, ack, slot, accepted } = notice;
                 let published = publish(job_id, event);
                 let settled = Settled(pending.clone());
                 let metrics = metrics.clone();
                 in_flight.spawn(async move {
                     let (_settled, _slot) = (settled, slot);
                     if published.await {
+                        if let Some(accepted) = accepted {
+                            accepted.save().await;
+                        }
                         ack.ack();
                         match metric {
                             NoticeMetric::Indexed(docs) => metrics.record_indexed(docs),
@@ -2723,10 +3529,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     // Wake listener on WAKE_PORT: /metrics, /health and the API's wake pings.
     let wake_handle = spawn_wake_listener(wake_port_from_env(), worker.shutdown.clone());
 
-    // Idle watchdog: exit cleanly after IDLE_EXIT_MINUTES of no processed pages.
-    let idle_metrics = worker.metrics.clone();
+    // Idle watchdog: exit cleanly after IDLE_EXIT_MINUTES without a page
+    // processed or waiting.
+    let idle_worker = worker.clone();
     let idle_handle = spawn_idle_watchdog(
-        move || idle_metrics.pages_processed.load(Ordering::Relaxed),
+        move || idle_worker.activity(),
         idle_minutes_from_env(10.0),
         worker.shutdown.clone(),
     );
@@ -2796,6 +3603,11 @@ mod tests {
         cooperate to index documents into Meilisearch with at-least-once delivery.</p>\
         <p>Every raw page ends in exactly one outcome event, and offsets commit only after \
         Meilisearch accepted the batch containing the page's documents.</p></main></body></html>";
+
+    /// Panic for a page whose URL names this `stage`.
+    pub(super) fn panic_if_asked(url: &str, stage: &str) {
+        assert!(!url.contains(stage), "asked by the test page");
+    }
 
     fn task_accepted() -> ResponseTemplate {
         ResponseTemplate::new(202).set_body_json(serde_json::json!({
@@ -4641,6 +5453,29 @@ mod tests {
         matrix
     }
 
+    /// What was extracted from the whole page is copied to its blocks within
+    /// a limit; past it, only the first block has it.
+    #[test]
+    fn page_values_are_not_copied_to_blocks_without_a_limit() {
+        let html: String = (0..100)
+            .map(|i| format!("<h2>Part {i}</h2><p>{}</p>", "Some text. ".repeat(20)))
+            .collect();
+        let extracted = BlockSplitter::new(BlockConfig::default())
+            .split(&format!("<main>{html}</main>"))
+            .unwrap();
+        assert!(extracted.count >= 100);
+        let carrying = |bytes: usize| {
+            let mut page = Document::new("https://a.test/a", "a.test");
+            page.schema = Some(serde_json::json!({ "v": "x".repeat(bytes) }));
+            let docs = ContentWorker::block_documents(page, &extracted.blocks);
+            assert_eq!(docs.len(), extracted.count);
+            assert!(docs[0].schema.is_some());
+            docs.iter().filter(|doc| doc.schema.is_some()).count()
+        };
+        assert_eq!(carrying(1_000), extracted.count);
+        assert_eq!(carrying(MAX_BLOCK_COPIES_BYTES / 50), 1);
+    }
+
     /// Without schema options the parser reads the JSON-LD; the Microdata
     /// items of another type are added to it, and none when schema is off.
     #[test]
@@ -4905,6 +5740,7 @@ mod tests {
             metric: NoticeMetric::Indexed(2),
             ack,
             slot: None,
+            accepted: None,
         };
         (notice, acked)
     }
@@ -5101,6 +5937,885 @@ mod tests {
         w.handle_message(page("https://a.test/2", 200, None), ack)
             .await;
         assert_eq!(cached_storages(&w).await, 1);
+        w.flush_all_storages().await;
+        assert!(wait_for(&acked).await);
+    }
+
+    // ---- Accepted pages, slow destinations and panics
+
+    /// `page` with a validator, as a crawler sends it for a page it can ask
+    /// for conditionally later.
+    fn page_with_etag(url: &str, status: u16) -> RawPageMessage {
+        let mut msg = page(url, status, None);
+        msg.etag = Some("\"v1\"".into());
+        msg
+    }
+
+    fn accepted_key(msg: &RawPageMessage) -> String {
+        page_key(
+            msg.account_id.as_deref(),
+            msg.meilisearch_url.as_deref(),
+            &msg.index_uid,
+            &msg.url,
+        )
+    }
+
+    fn failed_urls(events: &[CrawlEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                CrawlEvent::DocumentFailed { url, .. } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Meilisearch that accepts connections and never answers.
+    async fn hanging_meilisearch() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        uri
+    }
+
+    /// A page is recorded as accepted only once Meilisearch took its
+    /// document, never when it was skipped or refused.
+    #[tokio::test]
+    async fn only_indexed_pages_are_recorded_as_accepted() {
+        let ms = meilisearch(task_accepted()).await;
+        let refusing = meilisearch(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "message": "bad document", "code": "invalid_document_id",
+            "type": "invalid_request", "link": "https://docs.meilisearch.com"})))
+        .await;
+        let bus = ChannelBus::new();
+        let mut w = build_worker(&bus, &ms, &[]);
+        let accepted = Arc::new(AcceptedPages::memory());
+        w.accepted_pages = Some(accepted.clone());
+        let w = started(w);
+
+        let indexed = page_with_etag("https://a.test/1", 200);
+        let skipped = page_with_etag("https://a.test/2", 404);
+        let mut refused = page_with_etag("https://a.test/3", 200);
+        refused.meilisearch_url = Some(refusing.uri());
+        let mut acks = Vec::new();
+        for msg in [&indexed, &skipped, &refused] {
+            let (ack, acked) = tracked_ack();
+            w.handle_message(msg.clone(), ack).await;
+            acks.push(acked);
+        }
+        assert_eq!(accepted.get(&accepted_key(&indexed)).await.unwrap(), None);
+        w.flush_all_storages().await;
+        for acked in &acks {
+            assert!(wait_for(acked).await);
+        }
+
+        let record = accepted
+            .get(&accepted_key(&indexed))
+            .await
+            .unwrap()
+            .expect("recorded before the ack");
+        assert_eq!(record.page_message_id, indexed.message_id);
+        let sent = ms.received_requests().await.unwrap();
+        let sent = sent
+            .iter()
+            .find(|r| r.url.path().ends_with("/documents"))
+            .unwrap();
+        let docs: Vec<serde_json::Value> = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(
+            record.document_ids,
+            vec![docs[0]["uid"].as_str().unwrap().to_string()]
+        );
+        for msg in [&skipped, &refused] {
+            assert_eq!(accepted.get(&accepted_key(msg)).await.unwrap(), None);
+        }
+    }
+
+    /// A tenant whose Meilisearch never answers does not keep the worker's
+    /// `CONCURRENCY` slots from the other tenants' pages.
+    #[tokio::test]
+    async fn a_hanging_meilisearch_does_not_hold_the_other_tenants_pages() {
+        let fast = meilisearch(task_accepted()).await;
+        let hanging = hanging_meilisearch().await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let w = started(build_worker(&bus, &fast, &["--concurrency", "2"]));
+        w.consumer.subscribe(&[topic_names::PAGES_RAW]).unwrap();
+        let producer = AnyProducer::from(bus.producer());
+        for n in 0..6 {
+            let mut msg = page(&format!("https://hanging.test/{n}"), 200, None);
+            msg.meilisearch_url = Some(hanging.clone());
+            producer
+                .send(topic_names::PAGES_RAW, None, &msg)
+                .await
+                .unwrap();
+        }
+        let last = page("https://fast.test/1", 200, None);
+        producer
+            .send(topic_names::PAGES_RAW, None, &last)
+            .await
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = tokio::spawn(w.clone().process_messages(stop.clone()));
+
+        // Well under one Meilisearch request timeout (30 s).
+        let mut indexed = false;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !indexed && Instant::now() < deadline {
+            w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+            indexed = drain::<CrawlEvent>(&events)
+                .await
+                .iter()
+                .any(|e| matches!(e, CrawlEvent::DocumentIndexed { url, .. } if *url == last.url));
+        }
+        stop.store(true, Ordering::Relaxed);
+        running.abort();
+        assert!(indexed, "the other tenant's page is indexed");
+    }
+
+    /// Put a storage for `msg` in the worker's cache with no room left in
+    /// memory; what is returned takes it.
+    async fn full_storage(
+        w: &ContentWorker,
+        msg: &RawPageMessage,
+        ms: &MockServer,
+    ) -> (Arc<MeilisearchStorage>, Reserved) {
+        let storage = Arc::new(
+            MeilisearchStorageBuilder::new(ms.uri(), "idx")
+                .batch_size(1)
+                .stalled_after(Duration::ZERO)
+                .configurations(w.configurations.clone())
+                .backpressure_timeout(w.outage_timeout)
+                .connect()
+                .unwrap(),
+        );
+        let waiting = Arc::new(WaitingPages::new(
+            w.waiting_space.clone(),
+            w.spool_space.clone(),
+        ));
+        let room = waiting.memory.count(MAX_WAITING_BYTES / 2);
+        w.storage_cache.lock().await.insert(
+            w.storage_key(msg),
+            CachedStorage {
+                storage: storage.clone(),
+                waiting,
+                last_used: Instant::now(),
+                flushing: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        // Meilisearch does not answer.
+        assert!(storage.flush().await.is_ok(), "nothing to send");
+        storage
+            .add_document_to_index(
+                Document::new("https://a.test/x", "a.test"),
+                "idx",
+                Ack::noop(),
+            )
+            .await
+            .unwrap();
+        assert!(storage.is_stalled());
+        (storage, room)
+    }
+
+    /// While a Meilisearch is down, the pages that do not fit in memory wait
+    /// on disk, un-acked, without holding the handlers; they are all indexed
+    /// when it is back.
+    #[tokio::test]
+    async fn an_outage_keeps_the_backlog_and_frees_the_handlers() {
+        let ms = MockServer::start().await;
+        let down = Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount_as_scoped(&ms)
+            .await;
+        mount_meilisearch(&ms, task_accepted()).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let w = started(build_worker(&bus, &ms, &["--concurrency", "2"]));
+        let first = page("https://a.test/0", 200, None);
+        let (_storage, room) = full_storage(&w, &first, &ms).await;
+        w.consumer.subscribe(&[topic_names::PAGES_RAW]).unwrap();
+        let producer = AnyProducer::from(bus.producer());
+        for n in 0..40 {
+            producer
+                .send(
+                    topic_names::PAGES_RAW,
+                    None,
+                    &page(&format!("https://a.test/{n}"), 200, None),
+                )
+                .await
+                .unwrap();
+        }
+        let other = meilisearch(task_accepted()).await;
+        let mut last = page("https://other.test/1", 200, None);
+        last.meilisearch_url = Some(other.uri());
+        producer
+            .send(topic_names::PAGES_RAW, None, &last)
+            .await
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = tokio::spawn(w.clone().process_messages(stop.clone()));
+
+        // The other tenant's page, behind the whole backlog, is indexed
+        // during the outage, and no page fails.
+        let mut seen: Vec<CrawlEvent> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while indexed_count(&seen) == 0 && Instant::now() < deadline {
+            w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+            seen.extend(drain::<CrawlEvent>(&events).await);
+        }
+        assert_eq!(indexed_count(&seen), 1, "{seen:?}");
+        assert!(failed_urls(&seen).is_empty(), "{seen:?}");
+        let used = ContentWorker::wait_until(Duration::from_secs(5), || {
+            w.metrics.active_processors.load(Ordering::Acquire) == 0
+        })
+        .await;
+        assert!(used, "no handler waits for the stalled Meilisearch");
+
+        // Meilisearch is back.
+        drop(down);
+        drop(room);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while indexed_count(&seen) < 41 && Instant::now() < deadline {
+            w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+            seen.extend(drain::<CrawlEvent>(&events).await);
+        }
+        stop.store(true, Ordering::Relaxed);
+        running.abort();
+        assert_eq!(indexed_count(&seen), 41);
+        assert!(failed_urls(&seen).is_empty(), "{seen:?}");
+    }
+
+    fn no_disk() -> Arc<SpoolSpace> {
+        Arc::new(SpoolSpace::new(std::env::temp_dir(), 0))
+    }
+
+    /// Give the worker a reader of [`PAGES_WAITING`].
+    fn with_waiting_topic(w: &mut ContentWorker, bus: &ChannelBus) {
+        let consumer = AnyConsumer::from(bus.consumer());
+        consumer.subscribe(&[PAGES_WAITING]).unwrap();
+        w.waiting_consumer = Some(Arc::new(consumer));
+    }
+
+    /// How many messages were sent to `topic`.
+    async fn sent_to(bus: &ChannelBus, topic: &str) -> i64 {
+        let producer = AnyProducer::from(bus.producer());
+        producer.send(topic, None, &()).await.unwrap().1
+    }
+
+    /// With no disk space either, the pages for a Meilisearch that does not
+    /// answer wait on a topic of their own, or go around on the raw one
+    /// without it: none fails, the other tenants' pages get through, and all
+    /// are indexed when it is back. Each page is processed (AI, OCR) once.
+    #[tokio::test]
+    async fn without_disk_space_pages_wait_on_a_topic() {
+        for (concurrency, own_topic) in [("1", true), ("4", true), ("4", false)] {
+            let ms = MockServer::start().await;
+            let down = Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .mount_as_scoped(&ms)
+                .await;
+            mount_meilisearch(&ms, task_accepted()).await;
+            let bus = ChannelBus::new();
+            let events = events_reader(&bus);
+            let mut w = build_worker(&bus, &ms, &["--concurrency", concurrency]);
+            w.spool_space = no_disk();
+            if own_topic {
+                with_waiting_topic(&mut w, &bus);
+            }
+            let w = started(w);
+            let first = page("https://a.test/0", 200, None);
+            let (_storage, room) = full_storage(&w, &first, &ms).await;
+            w.consumer.subscribe(&[topic_names::PAGES_RAW]).unwrap();
+            let producer = AnyProducer::from(bus.producer());
+            let other = meilisearch(task_accepted()).await;
+            for n in 0..11 {
+                let mut msg = page(&format!("https://a.test/{n}"), 200, None);
+                if n == 10 {
+                    msg.meilisearch_url = Some(other.uri());
+                }
+                producer
+                    .send(topic_names::PAGES_RAW, None, &msg)
+                    .await
+                    .unwrap();
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let running = tokio::spawn(w.clone().process_messages(stop.clone()));
+            let waiting = tokio::spawn(w.clone().process_waiting(stop.clone()));
+
+            let mut seen: Vec<CrawlEvent> = Vec::new();
+            // Long enough to go around more than once after the other
+            // tenant's page went through.
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+                seen.extend(drain::<CrawlEvent>(&events).await);
+            }
+            assert_eq!(indexed_count(&seen), 1, "{seen:?}");
+            assert!(failed_urls(&seen).is_empty(), "{seen:?}");
+
+            drop(down);
+            drop(room);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while indexed_count(&seen) < 11 && Instant::now() < deadline {
+                w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+                seen.extend(drain::<CrawlEvent>(&events).await);
+            }
+            stop.store(true, Ordering::Relaxed);
+            running.abort();
+            waiting.abort();
+            assert_eq!(indexed_count(&seen), 11, "once each");
+            if own_topic {
+                assert_eq!(sent_to(&bus, topic_names::PAGES_RAW).await, 11);
+                // Those that do not keep a handler go around every 3 s.
+                let sent = sent_to(&bus, PAGES_WAITING).await;
+                assert!((10..=60).contains(&sent), "{sent} sent for 10 pages");
+            }
+            assert!(failed_urls(&seen).is_empty(), "{seen:?}");
+            let processed = w.metrics.pages_succeeded.load(Ordering::Relaxed);
+            assert_eq!(processed, 11, "each page is processed once");
+        }
+    }
+
+    /// The pages of one destination do not keep the others on the waiting
+    /// topic: they go around, no faster than [`WAITING_BYTES_PER_SEC`].
+    #[tokio::test]
+    async fn waiting_pages_let_the_next_ones_through() {
+        let down = meilisearch(ResponseTemplate::new(503)).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let mut w = build_worker(&bus, &down, &[]);
+        w.spool_space = no_disk();
+        w.waiting_round = Duration::from_millis(500);
+        with_waiting_topic(&mut w, &bus);
+        let w = started(w);
+        let first = page("https://a.test/0", 200, None);
+        let (_storage, _room) = full_storage(&w, &first, &down).await;
+        let (ack, acked) = tracked_ack();
+        w.handle_message(first, ack).await;
+        assert!(acked.load(Ordering::SeqCst), "it is on the topic");
+        assert_eq!(w.metrics.pages_succeeded.load(Ordering::Relaxed), 0);
+
+        let up = meilisearch(task_accepted()).await;
+        let producer = AnyProducer::from(bus.producer());
+        for n in 1..=(2 * WAITING_HANDLERS) {
+            let msg = page(&format!("https://a.test/{n}"), 200, None);
+            producer.send(PAGES_WAITING, None, &msg).await.unwrap();
+        }
+        let mut last = page("https://other.test/1", 200, None);
+        last.meilisearch_url = Some(up.uri());
+        producer.send(PAGES_WAITING, None, &last).await.unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiting = tokio::spawn(w.clone().process_waiting(stop.clone()));
+
+        let mut seen: Vec<CrawlEvent> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while seen.is_empty() && Instant::now() < deadline {
+            w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+            seen.extend(drain::<CrawlEvent>(&events).await);
+        }
+        stop.store(true, Ordering::Relaxed);
+        waiting.abort();
+        assert_eq!(indexed_count(&seen), 1, "{seen:?}");
+        assert_eq!(w.metrics.pages_succeeded.load(Ordering::Relaxed), 1);
+
+        // Two pages of half a second each, one after the other.
+        let mut big = page("https://a.test/big", 200, None);
+        big.html = "x".repeat(WAITING_BYTES_PER_SEC as usize / 2);
+        let started = Instant::now();
+        let long_ago = Some(now_ms() - 60_000);
+        tokio::join!(
+            w.turn_to_go_around(&big, long_ago),
+            w.turn_to_go_around(&big, long_ago)
+        );
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        // From the raw topic, at once.
+        let started = Instant::now();
+        w.turn_to_go_around(&big, None).await;
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    /// The whole worker reads both topics, and stops while pages wait.
+    #[tokio::test]
+    async fn a_running_worker_indexes_the_waiting_pages() {
+        let ms = meilisearch(task_accepted()).await;
+        let down = meilisearch(ResponseTemplate::new(503)).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let mut w = build_worker(&bus, &ms, &[]);
+        w.spool_space = no_disk();
+        with_waiting_topic(&mut w, &bus);
+        let w = Arc::new(w);
+        w.consumer.subscribe(&[topic_names::PAGES_RAW]).unwrap();
+        let mut stuck = page("https://down.test/1", 200, None);
+        stuck.meilisearch_url = Some(down.uri());
+        let (_storage, _room) = full_storage(&w, &stuck, &down).await;
+        let producer = AnyProducer::from(bus.producer());
+        let waiting = page("https://a.test/1", 200, None);
+        producer.send(PAGES_WAITING, None, &waiting).await.unwrap();
+        producer
+            .send(topic_names::PAGES_RAW, None, &stuck)
+            .await
+            .unwrap();
+        let running = {
+            let w = w.clone();
+            tokio::spawn(async move { w.run().await })
+        };
+        let mut seen: Vec<CrawlEvent> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seen.is_empty() && Instant::now() < deadline {
+            seen.extend(drain::<CrawlEvent>(&events).await);
+        }
+        assert_eq!(indexed_count(&seen), 1, "{seen:?}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Nothing but a page read from the waiting topic: still not idle.
+        assert!(w.in_hand.is_empty());
+        assert_ne!(w.activity(), w.activity());
+        w.shutdown.store(true, Ordering::Relaxed);
+        let stopped = tokio::time::timeout(Duration::from_secs(20), running).await;
+        assert!(stopped.is_ok(), "a waiting page does not hold the shutdown");
+        seen.extend(drain::<CrawlEvent>(&events).await);
+        assert!(failed_urls(&seen).is_empty(), "{seen:?}");
+    }
+
+    /// One stuck destination leaves handlers to the others: their pages do
+    /// not wait for a whole round.
+    #[tokio::test]
+    async fn a_stuck_destination_does_not_hold_every_waiting_handler() {
+        let down = meilisearch(ResponseTemplate::new(503)).await;
+        let up = meilisearch(task_accepted()).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let mut w = build_worker(&bus, &down, &[]);
+        w.spool_space = no_disk();
+        w.waiting_round = Duration::from_secs(20);
+        with_waiting_topic(&mut w, &bus);
+        let w = started(w);
+        let first = page("https://a.test/0", 200, None);
+        let (_storage, _room) = full_storage(&w, &first, &down).await;
+        let producer = AnyProducer::from(bus.producer());
+        for n in 0..(3 * WAITING_HANDLERS) {
+            let msg = page(&format!("https://a.test/{n}"), 200, None);
+            producer.send(PAGES_WAITING, None, &msg).await.unwrap();
+        }
+        let mut last = page("https://other.test/1", 200, None);
+        last.meilisearch_url = Some(up.uri());
+        producer.send(PAGES_WAITING, None, &last).await.unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiting = tokio::spawn(w.clone().process_waiting(stop.clone()));
+
+        let mut seen: Vec<CrawlEvent> = Vec::new();
+        let started = Instant::now();
+        while seen.is_empty() && started.elapsed() < Duration::from_secs(12) {
+            w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+            seen.extend(drain::<CrawlEvent>(&events).await);
+        }
+        stop.store(true, Ordering::Relaxed);
+        waiting.abort();
+        assert_eq!(indexed_count(&seen), 1, "well before the round is over");
+    }
+
+    /// The memory a waiting page takes is that of all its fields, as JSON
+    /// text, until Meilisearch accepts it: pages with little text and much
+    /// structured data (many small values) go to disk like the others, and
+    /// the destinations share one limit.
+    #[tokio::test]
+    async fn structured_data_counts_in_the_memory_of_waiting_pages() {
+        let bus = ChannelBus::new();
+        let ms = meilisearch(ResponseTemplate::new(503)).await;
+        let others = [
+            meilisearch(ResponseTemplate::new(503)).await,
+            meilisearch(ResponseTemplate::new(503)).await,
+        ];
+        let mut w = build_worker(&bus, &ms, &[]);
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        w.waiting_space = Space::new(LIMIT, MIN_WAITING_BYTES);
+        let w = started(w);
+        let values = vec!["1"; 512 * 1024].join(",");
+        let data = format!(
+            r#"<script type="application/ld+json">{{"@type":"Product","sizes":[{values}]}}</script></head>"#
+        );
+        let msg = |n: usize, target: &MockServer| {
+            let mut msg = page(&format!("https://a.test/{n}"), 200, None);
+            assert!(msg.html.contains("</head>"));
+            msg.html = msg.html.replacen("</head>", &data, 1);
+            msg.meilisearch_url = Some(target.uri());
+            msg
+        };
+        let PageOutcome::Index { docs, .. } = w.process_page(&msg(0, &ms)).await else {
+            panic!("indexed");
+        };
+        let docs: Vec<_> = docs.iter().map(|d| JsonDocument::new(d).unwrap()).collect();
+        let bytes = waiting_bytes(&docs);
+        assert!(bytes >= values.len() as u64);
+
+        let mut left = LIMIT;
+        for target in [&ms, &others[0], &others[1]] {
+            for n in 0..12 {
+                w.handle_message(msg(n, target), tracked_ack().0).await;
+            }
+            let waiting = w.storage_cache.lock().await[&w.storage_key(&msg(0, target))]
+                .waiting
+                .clone();
+            assert!(!waiting.spool.is_idle(), "the others are on disk");
+            let used = w.waiting_space.used();
+            let taken = used - (LIMIT - left);
+            assert!(taken >= bytes, "each destination gets some");
+            assert!(taken <= left / 2 + bytes, "{taken} of {left}");
+            assert!(used <= LIMIT);
+            left = LIMIT - used;
+        }
+    }
+
+    /// Nothing is held any more once Meilisearch accepted the pages.
+    #[tokio::test]
+    async fn accepted_pages_give_their_memory_back() {
+        let ms = meilisearch(task_accepted()).await;
+        let bus = ChannelBus::new();
+        let w = worker(&bus, &ms);
+        let (ack, acked) = tracked_ack();
+        w.handle_message(page("https://a.test/1", 200, None), ack)
+            .await;
+        assert!(w.waiting_space.used() > PAGE_OVERHEAD_BYTES);
+        w.flush_all_storages().await;
+        assert!(wait_for(&acked).await);
+        assert_eq!(w.waiting_space.used(), 0);
+    }
+
+    /// A page that cannot be written to disk is not processed again: it stays
+    /// in memory, and the next ones do not count on the disk.
+    #[tokio::test]
+    async fn a_failed_disk_write_keeps_the_page_in_memory() {
+        let ms = meilisearch(task_accepted()).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let mut w = build_worker(&bus, &ms, &[]);
+        w.spool_space = Arc::new(SpoolSpace::new("/dev/null/spool".into(), 1 << 30));
+        with_waiting_topic(&mut w, &bus);
+        let w = started(w);
+        let first = page("https://a.test/0", 200, None);
+        let waiting = w.storage_for(&first).await.unwrap().unwrap().1;
+        let room = waiting.memory.count(MAX_WAITING_BYTES / 2);
+        for n in 0..2 {
+            w.handle_message(page(&format!("https://a.test/{n}"), 200, None), Ack::noop())
+                .await;
+        }
+        assert_eq!(w.metrics.pages_succeeded.load(Ordering::Relaxed), 1);
+        assert_eq!(sent_to(&bus, PAGES_WAITING).await, 1);
+        drop(room);
+        let started = Instant::now();
+        while w.waiting_space.used() > 0 && started.elapsed() < Duration::from_secs(5) {
+            w.flush_all_storages().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(w.waiting_space.used(), 0);
+        assert!(
+            ContentWorker::wait_until(Duration::from_secs(5), || {
+                w.pending_notices.load(Ordering::Acquire) == 0
+            })
+            .await
+        );
+        let seen = drain::<CrawlEvent>(&events).await;
+        assert_eq!(indexed_count(&seen), 1, "{seen:?}");
+    }
+
+    /// A worker restarted during an outage loses no page, with or without
+    /// disk space: each is redelivered, or on a topic.
+    #[tokio::test]
+    async fn a_restart_during_an_outage_loses_no_page() {
+        for (disk, topic_name) in [
+            (true, PAGES_WAITING),
+            (false, PAGES_WAITING),
+            (false, topic_names::PAGES_RAW),
+        ] {
+            let ms = meilisearch(ResponseTemplate::new(503)).await;
+            let bus = ChannelBus::new();
+            let events = events_reader(&bus);
+            let topic = AnyConsumer::from(bus.consumer());
+            topic.subscribe(&[topic_name]).unwrap();
+            let mut w = build_worker(&bus, &ms, &["--concurrency", "4"]);
+            if topic_name == PAGES_WAITING {
+                with_waiting_topic(&mut w, &bus);
+            }
+            if !disk {
+                w.spool_space = no_disk();
+            }
+            let w = started(w);
+            let first = page("https://a.test/0", 200, None);
+            let (_storage, _room) = full_storage(&w, &first, &ms).await;
+            let mut handlers = JoinSet::new();
+            let mut deliveries = Vec::new();
+            for n in 0..8 {
+                let msg = page(&format!("https://a.test/{n}"), 200, None);
+                let (ack, acked) = tracked_ack();
+                deliveries.push((msg.clone(), acked));
+                let w = w.clone();
+                handlers.spawn(async move { w.handle_message(msg, ack).await });
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            w.shutdown.store(true, Ordering::Relaxed);
+            w.drain().await;
+            while handlers.join_next().await.is_some() {}
+            assert!(failed_urls(&drain(&events).await).is_empty());
+
+            let mut left: Vec<RawPageMessage> = drain(&topic).await;
+            assert_eq!(left.is_empty(), disk, "put back only without disk");
+            left.extend(
+                deliveries
+                    .into_iter()
+                    .filter(|(_, acked)| !acked.load(Ordering::SeqCst))
+                    .map(|(msg, _)| msg),
+            );
+            let back = meilisearch(task_accepted()).await;
+            let w = worker(&bus, &back);
+            for msg in left {
+                w.handle_message(msg, Ack::noop()).await;
+            }
+            w.flush_all_storages().await;
+            let indexed: HashSet<String> = drain::<CrawlEvent>(&events)
+                .await
+                .into_iter()
+                .filter_map(|e| match e {
+                    CrawlEvent::DocumentIndexed { url, .. } => Some(url),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(indexed.len(), 8, "disk: {disk}, {indexed:?}");
+        }
+    }
+
+    /// The copies of a page that was put back, delivered again after a
+    /// restart, are not processed again: they go around while the page is in
+    /// hand, and are only acked once it is indexed.
+    #[tokio::test]
+    async fn the_copies_of_a_page_are_processed_once() {
+        let ms = meilisearch(task_accepted()).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let topic = AnyConsumer::from(bus.consumer());
+        topic.subscribe(&[topic_names::PAGES_RAW]).unwrap();
+        let w = worker(&bus, &ms);
+        let msg = page("https://a.test/0", 200, None);
+        let (ack, acked) = tracked_ack();
+        w.handle_message(msg.clone(), ack).await;
+        let (copy_ack, copy_acked) = tracked_ack();
+        w.handle_message(msg, copy_ack).await;
+        assert!(copy_acked.load(Ordering::SeqCst));
+        assert!(!acked.load(Ordering::SeqCst), "the page still waits");
+        let mut around: Vec<RawPageMessage> = drain(&topic).await;
+        assert_eq!(around.len(), 1, "the copy is on the topic again");
+
+        w.flush_all_storages().await;
+        assert!(wait_for(&acked).await);
+        let (copy_ack, copy_acked) = tracked_ack();
+        w.handle_message(around.remove(0), copy_ack).await;
+        assert!(copy_acked.load(Ordering::SeqCst));
+        assert!(drain::<RawPageMessage>(&topic).await.is_empty());
+        assert_eq!(indexed_count(&drain(&events).await), 1);
+        assert_eq!(w.metrics.pages_succeeded.load(Ordering::Relaxed), 1);
+    }
+
+    /// A worker whose pages all wait for a Meilisearch is not idle; one that
+    /// holds none is.
+    #[tokio::test]
+    async fn the_idle_watchdog_leaves_waiting_pages_alone() {
+        let ms = meilisearch(ResponseTemplate::new(503)).await;
+        let bus = ChannelBus::new();
+        let (waiting, idle) = (worker(&bus, &ms), worker(&bus, &ms));
+        let first = page("https://a.test/0", 200, None);
+        let (_storage, _room) = full_storage(&waiting, &first, &ms).await;
+        let (ack, acked) = tracked_ack();
+        waiting.handle_message(first, ack).await;
+        assert_eq!(waiting.metrics.active_processors.load(Ordering::Acquire), 0);
+
+        for w in [&waiting, &idle] {
+            let watched = w.clone();
+            spawn_idle_watchdog(move || watched.activity(), 0.01, w.shutdown.clone());
+        }
+        // The watchdog samples every 10 s at most.
+        let stopped = ContentWorker::wait_until(Duration::from_secs(15), || {
+            idle.shutdown.load(Ordering::Relaxed)
+        })
+        .await;
+        assert!(stopped, "nothing to wait for");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!waiting.shutdown.load(Ordering::Relaxed));
+        assert!(!acked.load(Ordering::SeqCst), "the page still waits");
+    }
+
+    /// Past the outage timeout, the pages waiting on disk fail and are acked,
+    /// so that the job's accounting still balances; so do the next ones. The
+    /// same goes for a Meilisearch that answers its index lookups only.
+    #[tokio::test]
+    async fn a_meilisearch_gone_for_good_fails_the_waiting_pages() {
+        for lookups in [false, true] {
+            let ms = MockServer::start().await;
+            if lookups {
+                Mock::given(method("GET"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "uid": "idx", "primaryKey": "uid",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z"})))
+                    .mount(&ms)
+                    .await;
+            }
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(503))
+                .mount(&ms)
+                .await;
+            let bus = ChannelBus::new();
+            let events = events_reader(&bus);
+            let mut w = build_worker(&bus, &ms, &[]);
+            // Longer than the time between two flush attempts.
+            w.outage_timeout = Duration::from_secs(7);
+            let w = started(w);
+            let first = page("https://a.test/0", 200, None);
+            let (_storage, _room) = full_storage(&w, &first, &ms).await;
+            let mut acks = Vec::new();
+            for n in 0..3 {
+                let (ack, acked) = tracked_ack();
+                w.handle_message(page(&format!("https://a.test/{n}"), 200, None), ack)
+                    .await;
+                acks.push(acked);
+            }
+            assert!(acks.iter().all(|a| !a.load(Ordering::SeqCst)));
+            let deadline = Instant::now() + Duration::from_secs(14);
+            while Instant::now() < deadline && acks.iter().any(|a| !a.load(Ordering::SeqCst)) {
+                w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // Not waited for: without flushes the clock would run out anyway.
+            assert!(
+                acks.iter().all(|a| a.load(Ordering::SeqCst)),
+                "acked once reported"
+            );
+            let (ack, acked) = tracked_ack();
+            w.handle_message(page("https://a.test/3", 200, None), ack)
+                .await;
+            assert!(wait_for(&acked).await);
+            let events: Vec<CrawlEvent> = drain(&events).await;
+            assert_eq!(failed_urls(&events).len(), 4, "{events:?}");
+            assert_eq!(w.metrics.active_processors.load(Ordering::Acquire), 0);
+        }
+    }
+
+    /// A worker that stops during an outage does not wait for it, and leaves
+    /// the waiting pages un-acked and unreported: they are redelivered.
+    #[tokio::test]
+    async fn a_shutdown_during_an_outage_leaves_the_pages_unacked() {
+        let ms = meilisearch(ResponseTemplate::new(503)).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let w = worker(&bus, &ms);
+        let first = page("https://a.test/0", 200, None);
+        let (storage, room) = full_storage(&w, &first, &ms).await;
+        let mut acks = Vec::new();
+        // Two wait on disk, the next ones there or in memory.
+        for n in 0..2 {
+            let (ack, acked) = tracked_ack();
+            w.handle_message(page(&format!("https://a.test/{n}"), 200, None), ack)
+                .await;
+            acks.push(acked);
+        }
+        drop(room);
+        for n in 2..10 {
+            let (ack, acked) = tracked_ack();
+            w.handle_message(page(&format!("https://a.test/{n}"), 200, None), ack)
+                .await;
+            acks.push(acked);
+        }
+        assert!(storage.is_stalled());
+        let waits = ContentWorker::wait_until(Duration::from_secs(5), || {
+            w.metrics.active_processors.load(Ordering::Acquire) > 0
+        });
+        assert!(waits.await, "some wait for buffer space");
+
+        w.shutdown.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        w.drain().await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(w.metrics.active_processors.load(Ordering::Acquire), 0);
+        assert!(acks.iter().all(|a| !a.load(Ordering::SeqCst)));
+        assert!(failed_urls(&drain(&events).await).is_empty());
+    }
+
+    /// A late page of an older job does not put its settings back, even with
+    /// another batch size (so another storage).
+    #[tokio::test]
+    async fn an_older_job_does_not_take_the_index_settings_back() {
+        let ms = meilisearch(task_accepted()).await;
+        let bus = ChannelBus::new();
+        let w = worker(&bus, &ms);
+        let send = |job_id: &str, url: &str, batch_size: Option<u32>| {
+            let spec = JobSpec {
+                batch_size,
+                index_settings: Some(scrapix_core::MeilisearchSettings {
+                    searchable_attributes: Some(vec![job_id.to_string()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut msg = page(url, 200, Some(spec));
+            msg.job_id = job_id.to_string();
+            let w = w.clone();
+            async move { w.handle_message(msg, tracked_ack().0).await }
+        };
+        send("old", "https://a.test/1", Some(10)).await;
+        send("new", "https://a.test/2", None).await;
+        // The older job's storage was dropped in the meantime.
+        w.storage_cache.lock().await.clear();
+        send("old", "https://a.test/3", Some(10)).await;
+        w.flush_all_storages().await;
+
+        let sent: Vec<serde_json::Value> = ms
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PATCH")
+            .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+            .map(|body| body["searchableAttributes"][0].clone())
+            .collect();
+        assert_eq!(sent, vec!["old", "new"]);
+    }
+
+    #[test]
+    fn the_outage_timeout_defaults_to_fifteen_minutes() {
+        let secs = |raw| outage_timeout(raw).as_secs();
+        assert_eq!(secs(None), 900);
+        assert_eq!(secs(Some(" 60 ")), 60);
+        assert_eq!(secs(Some("0")), 900);
+        assert_eq!(secs(Some("soon")), 900);
+    }
+
+    /// A panic while a page is processed or indexed ends in one
+    /// `DocumentFailed` and an ack, and the page is no longer counted as
+    /// being processed; the pages after it are indexed.
+    #[tokio::test]
+    async fn a_panicking_page_is_reported_and_acked() {
+        let ms = meilisearch(task_accepted()).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let w = worker(&bus, &ms);
+        for url in [
+            "https://a.test/panic-processing",
+            "https://a.test/panic-indexing",
+        ] {
+            let (ack, acked) = tracked_ack();
+            w.handle_message(page(url, 200, None), ack).await;
+            assert!(wait_for(&acked).await, "{url} acked");
+            let events: Vec<CrawlEvent> = drain(&events).await;
+            assert_eq!(failed_urls(&events), vec![url]);
+            assert_eq!(w.metrics.active_processors.load(Ordering::Acquire), 0);
+        }
+        let (ack, acked) = tracked_ack();
+        w.handle_message(page("https://a.test/ok", 200, None), ack)
+            .await;
         w.flush_all_storages().await;
         assert!(wait_for(&acked).await);
     }

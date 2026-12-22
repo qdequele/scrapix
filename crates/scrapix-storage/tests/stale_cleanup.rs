@@ -2,9 +2,12 @@
 //! writing to one index (a blog crawl and a docs crawl) must not delete each
 //! other's documents.
 
-use scrapix_core::CrawlScope;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use scrapix_core::{CrawlScope, StalePages};
 use scrapix_storage::meilisearch::MeilisearchStorage;
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const INDEX: &str = "my-crawl";
@@ -28,12 +31,18 @@ fn task_succeeded(uid: u32) -> serde_json::Value {
 /// documents (no `_crawl_scope`) are `unscoped`.
 async fn meilisearch(filterable: serde_json::Value, unscoped: serde_json::Value) -> MockServer {
     let ms = MockServer::start().await;
+    mount(&ms, filterable, unscoped).await;
+    ms
+}
+
+/// The mocks of [`meilisearch`]; those mounted before it come first.
+async fn mount(ms: &MockServer, filterable: serde_json::Value, unscoped: serde_json::Value) {
     Mock::given(method("GET"))
         .and(path("/tasks"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
             serde_json::json!({"results": [], "total": 0, "limit": 20, "from": null, "next": null}),
         ))
-        .mount(&ms)
+        .mount(ms)
         .await;
     Mock::given(method("GET"))
         .and(path_regex(r"^/tasks/\d+$"))
@@ -41,47 +50,46 @@ async fn meilisearch(filterable: serde_json::Value, unscoped: serde_json::Value)
             let uid: u32 = req.url.path().rsplit('/').next().unwrap().parse().unwrap();
             ResponseTemplate::new(200).set_body_json(task_succeeded(uid))
         })
-        .mount(&ms)
+        .mount(ms)
         .await;
     Mock::given(method("GET"))
         .and(path(format!(
             "/indexes/{INDEX}/settings/filterable-attributes"
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(filterable))
-        .mount(&ms)
+        .mount(ms)
         .await;
     Mock::given(method("PUT"))
         .and(path(format!(
             "/indexes/{INDEX}/settings/filterable-attributes"
         )))
         .respond_with(task_accepted(1))
-        .mount(&ms)
+        .mount(ms)
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/indexes/{INDEX}/documents/delete")))
         .respond_with(task_accepted(2))
-        .mount(&ms)
+        .mount(ms)
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/indexes/{INDEX}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "uid": INDEX, "primaryKey": "uid",
             "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"})))
-        .mount(&ms)
+        .mount(ms)
         .await;
     let total = unscoped.as_array().map_or(0, Vec::len);
     Mock::given(method("POST"))
         .and(path(format!("/indexes/{INDEX}/documents/fetch")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "results": unscoped, "limit": 1000, "offset": 0, "total": total})))
-        .mount(&ms)
+        .mount(ms)
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/indexes/{INDEX}/documents/delete-batch")))
         .respond_with(task_accepted(3))
-        .mount(&ms)
+        .mount(ms)
         .await;
-    ms
 }
 
 async fn bodies(ms: &MockServer, m: &str, p: &str) -> Vec<serde_json::Value> {
@@ -92,6 +100,136 @@ async fn bodies(ms: &MockServer, m: &str, p: &str) -> Vec<serde_json::Value> {
         .filter(|r| r.method.as_str() == m && r.url.path() == p)
         .map(|r| serde_json::from_slice(&r.body).unwrap())
         .collect()
+}
+
+async fn cleanup(ms: &MockServer, scope: &CrawlScope, stale: &StalePages) {
+    MeilisearchStorage::prepare_stale_cleanup(&ms.uri(), None, INDEX)
+        .await
+        .unwrap();
+    MeilisearchStorage::delete_stale_documents(&ms.uri(), None, INDEX, JOB, scope, stale)
+        .await
+        .unwrap();
+}
+
+/// When some pages could not be checked, the old documents are chosen one by
+/// one: nothing is deleted by filter.
+#[tokio::test]
+async fn keeps_the_documents_of_pages_that_could_not_be_checked() {
+    let site = CrawlScope::from_start_urls(&["https://a.test"]);
+    let ms = meilisearch(
+        serde_json::json!(["_crawl_job_id", "_crawl_scope"]),
+        serde_json::json!([]),
+    )
+    .await;
+    // Above the default mock: the scope's old documents.
+    Mock::given(method("POST"))
+        .and(path(format!("/indexes/{INDEX}/documents/fetch")))
+        .and(body_string_contains("_crawl_scope = "))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [
+                {"uid": "busy", "url": "https://a.test/busy"},
+                {"uid": "below-busy", "url": "https://a.test/busy/child"},
+                {"uid": "gone", "url": "https://a.test/busy/gone"},
+                {"uid": "unfound", "url": "https://a.test/unfound"},
+                {"uid": "no-url"},
+            ],
+            "limit": 1000, "offset": 0, "total": 5})))
+        .with_priority(1)
+        .mount(&ms)
+        .await;
+
+    let mut stale = StalePages::default();
+    stale.keep_unreached("https://a.test/busy");
+    stale.add_gone("https://a.test/busy/gone");
+    cleanup(&ms, &site, &stale).await;
+    stale.keep_unfound();
+    cleanup(&ms, &site, &stale).await;
+
+    assert!(
+        bodies(&ms, "POST", &format!("/indexes/{INDEX}/documents/delete"))
+            .await
+            .is_empty()
+    );
+    let batches = bodies(
+        &ms,
+        "POST",
+        &format!("/indexes/{INDEX}/documents/delete-batch"),
+    )
+    .await;
+    assert_eq!(
+        batches,
+        vec![
+            serde_json::json!(["gone", "unfound"]),
+            serde_json::json!(["gone"])
+        ]
+    );
+}
+
+/// Another crawl writing to the index takes over some of the old documents
+/// during a cleanup by id: they are not deleted, and no other is skipped.
+#[tokio::test]
+async fn a_document_indexed_again_during_the_cleanup_is_kept() {
+    let site = CrawlScope::from_start_urls(&["https://a.test"]);
+    let ms = MockServer::start().await;
+    // 2,500 old documents. "d0" cannot be checked, the others are stale.
+    let old: Arc<Mutex<Vec<String>>> =
+        Arc::new(Mutex::new((0..2500).map(|n| format!("d{n}")).collect()));
+    // Those the other crawl has indexed again, once two pages were listed.
+    let retaken: Arc<Mutex<Vec<&str>>> = Arc::default();
+    let lost: Arc<Mutex<Vec<String>>> = Arc::default();
+    let listings = AtomicUsize::new(0);
+    let (listed, taken) = (old.clone(), retaken.clone());
+    Mock::given(method("POST"))
+        .and(path(format!("/indexes/{INDEX}/documents/fetch")))
+        .and(body_string_contains("_crawl_scope = "))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let offset = body["offset"].as_u64().unwrap_or(0) as usize;
+            let mut docs = listed.lock().unwrap();
+            let results: Vec<_> = docs
+                .iter()
+                .skip(offset)
+                .take(1000)
+                .map(|id| serde_json::json!({"uid": id, "url": format!("https://a.test/{id}")}))
+                .collect();
+            let total = docs.len();
+            if listings.fetch_add(1, Ordering::SeqCst) == 1 {
+                *taken.lock().unwrap() = vec!["d5", "d2400"];
+                docs.retain(|id| id != "d5" && id != "d2400");
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": results, "limit": 1000, "offset": offset, "total": total}))
+        })
+        .with_priority(1)
+        .mount(&ms)
+        .await;
+    let (stored, wrong) = (old.clone(), lost.clone());
+    Mock::given(method("POST"))
+        .and(path(format!("/indexes/{INDEX}/documents/delete-batch")))
+        .respond_with(move |req: &Request| {
+            let ids: Vec<String> = serde_json::from_slice(&req.body).unwrap();
+            stored.lock().unwrap().retain(|id| !ids.contains(id));
+            let retaken = retaken.lock().unwrap();
+            let fresh = ids.into_iter().filter(|id| retaken.contains(&id.as_str()));
+            wrong.lock().unwrap().extend(fresh);
+            task_accepted(3)
+        })
+        .with_priority(1)
+        .mount(&ms)
+        .await;
+    mount(
+        &ms,
+        serde_json::json!(["_crawl_job_id", "_crawl_scope"]),
+        serde_json::json!([]),
+    )
+    .await;
+
+    let mut stale = StalePages::default();
+    stale.keep_unreached("https://a.test/d0");
+    cleanup(&ms, &site, &stale).await;
+
+    assert_eq!(*lost.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(*old.lock().unwrap(), vec!["d0"], "the others are deleted");
 }
 
 #[tokio::test]
@@ -107,9 +245,7 @@ async fn deletes_only_this_scopes_stale_documents() {
     ]);
     let ms = meilisearch(serde_json::json!(["_crawl_job_id"]), unscoped).await;
 
-    MeilisearchStorage::delete_stale_documents(&ms.uri(), None, INDEX, JOB, &blog)
-        .await
-        .unwrap();
+    cleanup(&ms, &blog, &StalePages::default()).await;
 
     // `_crawl_scope` was made filterable before filtering on it.
     let puts = bodies(
@@ -160,9 +296,7 @@ async fn already_filterable_and_nothing_unscoped_in_scope() {
     )
     .await;
 
-    MeilisearchStorage::delete_stale_documents(&ms.uri(), None, INDEX, JOB, &docs)
-        .await
-        .unwrap();
+    cleanup(&ms, &docs, &StalePages::default()).await;
 
     let requests = ms.received_requests().await.unwrap();
     assert!(

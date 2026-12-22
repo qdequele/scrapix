@@ -983,7 +983,7 @@ impl CrawlerWorker {
     ) -> usize {
         let job_id = parent.job_id.as_str();
 
-        let published = self.run_sitemap_discovery(domain, origin, parent).await;
+        let (published, incomplete) = self.run_sitemap_discovery(domain, origin, parent).await;
         let discovered_count = published.len();
 
         if discovered_count > 0 {
@@ -1016,6 +1016,7 @@ impl CrawlerWorker {
             count: discovered_count,
             url_message_id: parent.message_id.clone(),
             timestamp,
+            incomplete,
         };
         match self.publish_event(job_id, &sitemap_published).await {
             // The entries are sent and counted: pages linking to them need
@@ -1033,7 +1034,9 @@ impl CrawlerWorker {
 
     /// Fetch, filter and publish this domain's sitemap URLs to the
     /// frontier. Returns the [`PublishedLinks`] keys of the URLs actually
-    /// published to the frontier (their number is the published count).
+    /// published to the frontier (their number is the published count), and
+    /// whether entries may be missing from them because a sitemap was not
+    /// read whole or an entry could not be sent.
     ///
     /// Never fails outward: a missing parser, a fetch error, an empty
     /// result, or every entry being filtered out all collapse to `0`, so
@@ -1045,7 +1048,7 @@ impl CrawlerWorker {
         domain: &str,
         origin: &str,
         parent: &UrlMessage,
-    ) -> Vec<u64> {
+    ) -> (Vec<u64>, bool) {
         let explicit_urls: &[String] = match parent.job.as_ref() {
             Some(job) => job.sitemap.urls.as_slice(),
             None => &[],
@@ -1053,28 +1056,29 @@ impl CrawlerWorker {
 
         let sitemap_parser = match &self.sitemap_parser {
             Some(parser) => parser,
-            None => return Vec::new(),
+            None => return (Vec::new(), false),
         };
 
+        let mut incomplete = false;
         let sitemap_entries = if !explicit_urls.is_empty() {
             let mut all_urls = Vec::new();
             for url in explicit_urls {
-                match sitemap_parser.fetch_and_parse(url).await {
-                    Ok(urls) => all_urls.extend(urls),
-                    Err(e) => {
-                        debug!(domain, sitemap_url = %url, error = %e, "Failed to fetch job-specified sitemap");
-                    }
-                }
+                let sitemap = sitemap_parser.read(url).await;
+                incomplete |= sitemap.incomplete;
+                all_urls.extend(sitemap.urls);
             }
             all_urls
         } else {
             // Use the same full discovery as /map: fetch robots.txt, follow
             // all sub-sitemaps, on the page's own scheme and port.
-            match sitemap_parser.discover_all_urls(origin).await {
-                Ok(urls) => urls,
+            match sitemap_parser.discover(origin).await {
+                Ok(found) => {
+                    incomplete = found.incomplete;
+                    found.urls
+                }
                 Err(e) => {
                     debug!(domain, error = %e, "Sitemap discovery failed");
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
             }
         };
@@ -1135,10 +1139,13 @@ impl CrawlerWorker {
         for (loc, result) in locs.iter().zip(results) {
             match result {
                 Ok(()) => published.push(self.published_links.key(loc)),
-                Err(e) => warn!(url = %loc, error = %e, "Failed to publish sitemap URL"),
+                Err(e) => {
+                    warn!(url = %loc, error = %e, "Failed to publish sitemap URL");
+                    incomplete = true;
+                }
             }
         }
-        published
+        (published, incomplete)
     }
 
     /// Record links as published for `job_id` (see [`PublishedLinks`]):

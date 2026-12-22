@@ -88,7 +88,7 @@ probabilistic-collections = "0.7"
 robotstxt = "0.3"
 
 # XML parsing (for sitemaps)
-quick-xml = { version = "0.37", features = ["serialize"] }
+quick-xml = { version = "0.41", features = ["serialize"] }
 
 # Compression
 flate2 = "1.0"

@@ -22,6 +22,7 @@ use scrapix_crawler::{
 use scrapix_queue::{
     topic_names, CrawlEvent, DlqMessage, FetchFeedback, LinksMessage, RawPageMessage, UrlMessage,
 };
+use scrapix_storage::accepted_pages::stable_hash;
 use tracing::{debug, info, warn};
 
 use crate::job_fetch::{headers_allowed_for, is_proxy_failure};
@@ -102,6 +103,18 @@ fn extract_page_links(
             (Vec::new(), Vec::new())
         }
     }
+}
+
+/// Stable key of `msg`'s settings that decide which documents its pages
+/// become: the features, the pages to index, the documents' primary key and
+/// source, and how a page is requested (browser, headers).
+fn extraction_key(msg: &UrlMessage) -> String {
+    let job = msg.job.as_ref();
+    stable_hash(&(
+        &msg.features,
+        &msg.source,
+        job.map(|j| (&j.index_only, &j.primary_key, &j.crawler_type, &j.headers)),
+    ))
 }
 
 /// The `PageSkipped` event of `msg`.
@@ -494,14 +507,21 @@ impl CrawlerWorker {
         // No in-message headers: look up the page history. A record without
         // stored links, or stored under other link filters (another job, a
         // widened config, a record older than scope keys), is not used: a
-        // 304 would replay the wrong links. The full fetch rewrites it.
+        // 304 would replay the wrong links. Neither is a record written for
+        // other extraction settings, by this same job (a redelivered page
+        // was maybe never published), or whose documents are not in the
+        // index. The full fetch rewrites it.
         if !headers.has_headers() {
             if let Some(ref history) = self.crawl_history {
-                match history.get(&msg.index_uid, &url.url).await {
+                match history.get(msg).await {
                     Ok(Some(record))
                         if record.usable_for_conditional_request()
                             && record.link_scope.as_deref()
-                                == Some(self.link_scope_key(msg).as_str()) =>
+                                == Some(self.link_scope_key(msg).as_str())
+                            && record.extraction.as_deref()
+                                == Some(extraction_key(msg).as_str())
+                            && record.job_id.as_deref() != Some(msg.job_id.as_str())
+                            && history.is_indexed(msg, &record).await =>
                     {
                         if let Some(ref etag) = record.etag {
                             headers = headers.with_etag(etag);
@@ -636,7 +656,8 @@ impl CrawlerWorker {
         };
         // Save the page history for future incremental crawls (Update
         // strategy only), with the page's in-scope links and final URL so a
-        // later 304 can still follow them. Best effort.
+        // later 304 can still follow them. Best effort. Saved before the
+        // page is known to be indexed: the record is not used until it is.
         let history_saved = async {
             if !(msg.incremental && (etag.is_some() || last_modified.is_some())) {
                 return;
@@ -651,8 +672,11 @@ impl CrawlerWorker {
                 final_url: Some(page_final_url),
                 link_scope: Some(self.link_scope_key(msg)),
                 outlinks: Some(outlinks),
+                job_id: Some(msg.job_id.clone()),
+                page_message_id: Some(raw_page_msg.message_id.clone()),
+                extraction: Some(extraction_key(msg)),
             };
-            if let Err(e) = history.save(&msg.index_uid, &url.url, &record).await {
+            if let Err(e) = history.save(msg, &record).await {
                 debug!(url = %url.url, error = %e, "Failed to save crawl history to Redis");
             }
         };
@@ -862,7 +886,7 @@ impl CrawlerWorker {
     async fn on_not_modified(self: &Arc<Self>, msg: &UrlMessage) -> scrapix_core::Result<()> {
         self.metrics.record_not_modified();
         let record = match self.crawl_history {
-            Some(ref history) => match history.get(&msg.index_uid, &msg.url.url).await {
+            Some(ref history) => match history.get(msg).await {
                 Ok(record) => record,
                 Err(e) => {
                     warn!(url = %msg.url.url, error = %e, "Failed to read the stored links of a 304 page");
@@ -1216,6 +1240,188 @@ mod tests {
         Arc::new(w)
     }
 
+    /// A Meilisearch that answers a lookup of documents by id with one
+    /// document, written by `job` (`None`: no such document).
+    async fn index_holding(job: Option<&str>) -> MockServer {
+        let ms = MockServer::start().await;
+        let results: Vec<_> = job
+            .iter()
+            .map(|job| serde_json::json!({"_crawl_job_id": job}))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/indexes/idx/documents/fetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": results, "offset": 0, "limit": 1, "total": results.len()})))
+            .mount(&ms)
+            .await;
+        ms
+    }
+
+    /// What the content worker does once Meilisearch accepted the document
+    /// of the page fetched for `msg`.
+    async fn accept_page(w: &CrawlerWorker, msg: &UrlMessage) {
+        let history = w.crawl_history.as_ref().unwrap();
+        let record = history.get(msg).await.unwrap().unwrap();
+        let page = scrapix_storage::AcceptedPage {
+            page_message_id: record.page_message_id.unwrap(),
+            document_ids: vec!["doc-1".into()],
+        };
+        let key = crate::page_history::PageHistory::page_key(msg);
+        history.accepted().save(&key, &page).await.unwrap();
+    }
+
+    /// `target` crawled by `job` for `tenant` into `ms`.
+    fn incremental(target: &str, job: &str, tenant: &str, ms: &MockServer) -> UrlMessage {
+        let mut msg = UrlMessage::new(CrawlUrl::seed(target), job, "idx")
+            .account(tenant)
+            .with_meilisearch(Some(ms.uri()), None);
+        msg.incremental = true;
+        msg
+    }
+
+    /// A site whose `/` has an `ETag` and answers 304 to it.
+    async fn site_with_etag() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header("if-none-match", "\"v1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_raw("<p>hello</p>", "text/html"),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Crawl `msg` and return how many raw pages it sent to the content
+    /// worker: 1 for a full fetch, 0 when the page was answered from the
+    /// history.
+    async fn pages_sent(w: &Arc<CrawlerWorker>, pages: &AnyConsumer, msg: &UrlMessage) -> usize {
+        let (ack, acked) = tracked_ack();
+        w.handle_message(msg.clone(), ack).await;
+        assert!(acked.load(Ordering::SeqCst));
+        drain::<RawPageMessage>(pages).await.len()
+    }
+
+    /// Two tenants crawling one URL into indexes of the same name do not
+    /// share history, whatever Meilisearch they index into.
+    #[tokio::test]
+    async fn page_history_is_not_shared_between_tenants() {
+        let server = site_with_etag().await;
+        let target = url(&server, "/");
+        let ms = index_holding(Some("job-1")).await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let w = worker_with_history(&bus).await;
+
+        let first = incremental(&target, "job-1", "tenant-a", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &first).await, 1);
+        accept_page(&w, &first).await;
+
+        let other = incremental(&target, "job-2", "tenant-b", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &other).await, 1);
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests
+            .last()
+            .unwrap()
+            .headers
+            .contains_key("if-none-match"));
+
+        // The tenant that has the page still gets its 304.
+        let own = incremental(&target, "job-3", "tenant-a", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &own).await, 0);
+    }
+
+    /// The record is saved while the page is being published, before anyone
+    /// knows it will be indexed: until its documents are accepted, and for a
+    /// redelivery within the job, the page is fetched in full.
+    #[tokio::test]
+    async fn a_page_never_accepted_is_fetched_in_full() {
+        let server = site_with_etag().await;
+        let target = url(&server, "/");
+        let ms = index_holding(Some("job-1")).await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let w = worker_with_history(&bus).await;
+
+        let first = incremental(&target, "job-1", "a", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &first).await, 1);
+        let again = incremental(&target, "job-2", "a", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &again).await, 1);
+
+        // An acceptance of an older fetch says nothing about the last one.
+        accept_page(&w, &again).await;
+        let third = incremental(&target, "job-2", "a", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &third).await, 1, "same job");
+        let fourth = incremental(&target, "job-4", "a", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &fourth).await, 1, "older fetch");
+    }
+
+    /// An index that was deleted, recreated or emptied since no longer holds
+    /// the page's document: the page is fetched in full.
+    #[tokio::test]
+    async fn a_page_missing_from_its_index_is_fetched_in_full() {
+        let server = site_with_etag().await;
+        let target = url(&server, "/");
+        let emptied = index_holding(None).await;
+        // Another job's document under the same id.
+        let replaced = index_holding(Some("job-9")).await;
+        let deleted = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "message": "Index `idx` not found.", "code": "index_not_found",
+                "type": "invalid_request", "link": "https://docs.meilisearch.com"})))
+            .mount(&deleted)
+            .await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let w = worker_with_history(&bus).await;
+        for ms in [&emptied, &replaced, &deleted] {
+            let first = incremental(&target, "job-1", "a", ms);
+            assert_eq!(pages_sent(&w, &t.pages, &first).await, 1);
+            accept_page(&w, &first).await;
+            let again = incremental(&target, "job-2", "a", ms);
+            assert_eq!(pages_sent(&w, &t.pages, &again).await, 1);
+            assert_eq!(ms.received_requests().await.unwrap().len(), 1, "asked");
+        }
+    }
+
+    /// A job that extracts something else from the pages gets them in full.
+    #[tokio::test]
+    async fn changed_extraction_settings_fetch_in_full() {
+        let server = site_with_etag().await;
+        let target = url(&server, "/");
+        let ms = index_holding(Some("job-1")).await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let w = worker_with_history(&bus).await;
+
+        let first = incremental(&target, "job-1", "a", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &first).await, 1);
+        accept_page(&w, &first).await;
+        // Unchanged settings: answered from the history.
+        let same = incremental(&target, "job-2", "a", &ms);
+        assert_eq!(pages_sent(&w, &t.pages, &same).await, 0);
+
+        let mut other = incremental(&target, "job-3", "a", &ms);
+        other.features = Some(scrapix_core::FeaturesConfig {
+            markdown: Some(scrapix_core::FeatureToggle {
+                enabled: true,
+                include_pages: vec![],
+                exclude_pages: vec![],
+            }),
+            ..Default::default()
+        });
+        assert_eq!(pages_sent(&w, &t.pages, &other).await, 1);
+    }
+
     async fn worker_with_sitemaps(bus: &ChannelBus) -> Arc<CrawlerWorker> {
         let mut args = Args::parse_from(["scrapix-worker-crawler"]);
         args.allow_private_ips = true; // wiremock listens on 127.0.0.1
@@ -1350,18 +1556,19 @@ mod tests {
         let bus = ChannelBus::new();
         let t = topics(&bus);
         let w = worker_with_history(&bus).await;
+        let ms = index_holding(Some("job-1")).await;
+        let first = message(url(&server, "/"), None).with_meilisearch(Some(ms.uri()), None);
 
         // First crawl: full fetch, stores the validator, the final URL and
         // the in-scope links only (the external link is not stored).
         let (ack, _) = tracked_ack();
-        w.handle_message(message(url(&server, "/"), None), ack)
-            .await;
+        w.handle_message(first.clone(), ack).await;
         assert_eq!(drain::<RawPageMessage>(&t.pages).await.len(), 1);
         let record = w
             .crawl_history
             .as_ref()
             .unwrap()
-            .get("idx", &url(&server, "/"))
+            .get(&first)
             .await
             .unwrap()
             .unwrap();
@@ -1370,9 +1577,11 @@ mod tests {
         drain::<UrlMessage>(&t.frontier).await;
         drain::<CrawlEvent>(&t.events).await;
 
-        // Re-crawl (another job: within one job this worker publishes a
-        // link once): 304, no page, but the link is followed again.
-        let mut msg = message(url(&server, "/"), None);
+        // Re-crawl once the page is indexed (another job: within one job
+        // this worker publishes a link once): 304, no page, but the link is
+        // followed again.
+        accept_page(&w, &first).await;
+        let mut msg = first.clone();
         msg.job_id = "job-2".into();
         let (ack, acked) = tracked_ack();
         w.handle_message(msg.clone(), ack).await;
@@ -1430,6 +1639,7 @@ mod tests {
     async fn conditional_request_only_for_the_same_link_scope() {
         let bus = ChannelBus::new();
         let w = worker_with_history(&bus).await;
+        let ms = index_holding(Some("job-0")).await;
         let target = "https://a.test/docs".to_string();
         let scoped = |include: &str| {
             UrlMessage::with_patterns(
@@ -1442,6 +1652,7 @@ mod tests {
                     ..Default::default()
                 },
             )
+            .with_meilisearch(Some(ms.uri()), None)
         };
         let narrow = scoped("https://a.test/docs/*");
         let wide = scoped("https://a.test/*");
@@ -1449,14 +1660,18 @@ mod tests {
         let mut record = PageRecord {
             etag: Some("\"v1\"".into()),
             outlinks: Some(vec![]),
+            job_id: Some("job-0".into()),
+            page_message_id: Some("page-0".into()),
+            extraction: Some(extraction_key(&narrow)),
             ..Default::default()
         };
         // No scope key: a mismatch.
-        history.save("idx", &target, &record).await.unwrap();
+        history.save(&narrow, &record).await.unwrap();
+        accept_page(&w, &narrow).await;
         assert!(!w.conditional_headers(&narrow).await.has_headers());
 
         record.link_scope = Some(w.link_scope_key(&narrow));
-        history.save("idx", &target, &record).await.unwrap();
+        history.save(&narrow, &record).await.unwrap();
         assert!(w.conditional_headers(&narrow).await.has_headers());
         // Same filters, another max_depth: still the same scope.
         let deeper = scoped("https://a.test/docs/*").with_limits(Some(9), None);
@@ -1959,6 +2174,49 @@ mod tests {
                 .any(|e| matches!(e, CrawlEvent::SitemapPublished { .. })),
             "{events:?}"
         );
+    }
+
+    /// A sitemap that fails is reported apart from a site without one,
+    /// whether it was discovered or named by the job.
+    #[tokio::test]
+    async fn a_failed_sitemap_is_reported_as_incomplete() {
+        for (named, status, expected) in [
+            (false, 503, true),
+            (false, 404, false),
+            (true, 503, true),
+            (true, 404, false),
+        ] {
+            let server = MockServer::start().await;
+            mount_html(&server, "/", "<p>home</p>".to_string()).await;
+            Mock::given(method("GET"))
+                .and(path("/sitemap.xml"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let bus = ChannelBus::new();
+            let t = topics(&bus);
+            let w = worker_with_sitemaps(&bus).await;
+            let mut msg = message(url(&server, "/"), None);
+            if named {
+                let mut job = JobSpec::default();
+                job.sitemap.urls = vec![url(&server, "/sitemap.xml")];
+                msg.job = Some(job);
+            }
+            let (ack, _) = tracked_ack();
+            w.handle_message(msg.clone(), ack).await;
+            let events: Vec<CrawlEvent> = wait_for_event(&t.events, Duration::from_secs(10), |e| {
+                matches!(e, CrawlEvent::SitemapPublished { .. })
+            })
+            .await;
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    CrawlEvent::SitemapPublished { count: 0, incomplete, .. }
+                        if *incomplete == expected
+                )),
+                "named {named}, {status}: {events:?}"
+            );
+        }
     }
 
     /// R-18: even when the domain's sitemap discovery finds nothing (here,

@@ -319,7 +319,10 @@ rendering on by itself. If the server has no Chrome/Chromium, these requests fai
 `render_js_unavailable`.
 
 Every rendered `/scrape` runs in a fresh browser context that is discarded afterwards:
-cookies and storage never carry over between requests. Pages are rendered with the
+cookies and storage never carry over between requests. The response's `status_code` is
+the page's own: a rendered 404 or 503 is a failed scrape (`success: false`), as without
+the browser. A page whose script sends the browser to another page is returned as
+that other page once it has loaded, and the scrape fails if it never does. Pages are rendered with the
 usual automation fingerprints removed (`navigator.webdriver` is undefined, no
 `HeadlessChrome` in the user agent), so basic bot checks don't block them.
 

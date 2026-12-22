@@ -95,7 +95,9 @@ Fields without a value are omitted.
    a sitemap index, an RSS or Atom feed, or a text file with one URL per
    line; an HTML page served in its place is ignored. Sitemaps and the
    children of a sitemap index are fetched 8 at a time, and reading stops
-   once about twice `limit` URLs are found.
+   once about twice `limit` URLs are found. A sitemap over 50 MB once
+   decompressed is ignored, all of them together are read up to 200 MB, and
+   `robots.txt` up to 500 KB.
 
    `example.com` and `www.example.com` are one site: when `robots.txt`
    redirects from one to the other, the sitemaps are looked up on the host

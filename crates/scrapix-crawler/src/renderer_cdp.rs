@@ -28,11 +28,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::browser::CloseParams as CloseBrowserParams;
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, SetBlockedUrLsParams, SetBlockedUrLsReturns, SetCookiesParams,
+    CookieParam, EventResponseReceived, LoaderId, ResourceType, SetBlockedUrLsParams,
+    SetBlockedUrLsReturns, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, Viewport as ClipRect,
+    CaptureScreenshotFormat, CaptureScreenshotParams, Frame, FrameId, GetFrameTreeParams,
+    Viewport as ClipRect,
 };
 use chromiumoxide::cdp::browser_protocol::target::{
     CreateBrowserContextParams, CreateTargetParams,
@@ -43,21 +46,21 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::Semaphore;
-use tracing::{debug, instrument, warn};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tracing::{debug, instrument, warn, Instrument};
 
 use scrapix_core::{CrawlUrl, RawPage, Result, ScrapixError};
 
 use chromiumoxide::cdp::browser_protocol::network::{Headers, SetExtraHttpHeadersParams};
-use chromiumoxide::ArcHttpRequest;
 
 use scrapix_core::browser::Action;
 
 use scrapix_core::browser::RequestCookie;
 
 use crate::cdp_actions::{
-    execute_actions, install_request_interception, BlockedResources, ACTIONS_BUDGET,
+    eval_isolated, execute_actions, install_request_interception, BlockedResources, ACTIONS_BUDGET,
 };
+use crate::cdp_egress::{EgressProxy, Lookups};
 use crate::cdp_stealth::{
     chrome_major, emulate_desktop, emulate_mobile, stealth_script, BrowserIdentity, LAUNCH_ARGS,
 };
@@ -89,11 +92,15 @@ impl Default for ScreenshotOptions {
     }
 }
 
+/// Chrome's bypass list for a proxy that everything goes through: it
+/// connects to loopback names directly otherwise.
+const BYPASS_NOTHING: &str = "<-loopback>";
+
 /// Per-page options for one render. Everything here is applied to the
 /// single page opened for the render — the browser itself is shared (by
 /// every job on a worker, or every `/scrape` request on the API), so no
 /// per-request setting may be applied browser-wide.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PageOptions {
     /// User agent for this page (`None` keeps the browser's).
     pub user_agent: Option<String>,
@@ -112,8 +119,8 @@ pub struct PageOptions {
     /// Overrides [`ACTIONS_BUDGET`] for this render.
     pub actions_budget: Option<Duration>,
     /// Intercept every request the page makes and fail those to non-public
-    /// addresses (see `install_request_guard`). Recommended whenever the
-    /// page runs caller-supplied actions or scripts.
+    /// addresses (see `install_request_interception`). On by default: every
+    /// rendered page is untrusted.
     pub guard_requests: bool,
     /// Emulate a phone: mobile viewport and device metrics, touch, and an
     /// Android Chrome user agent (unless `user_agent` is set).
@@ -122,14 +129,11 @@ pub struct PageOptions {
     /// `RequestCookie::validate_for`). Host-only cookies are scoped to the
     /// target URL.
     pub cookies: Vec<RequestCookie>,
-    /// Render in a fresh browser context (own cookie jar, storage and
-    /// cache), disposed afterwards, so nothing this render sets or receives
-    /// is visible to any other render on the shared browser.
-    pub isolate: bool,
     /// Bound the whole render, from waiting for a browser slot (unless
     /// `timeout_after_slot`) to capturing the page (actions and screenshot
     /// included). On expiry the render fails with
-    /// [`ScrapixError::Timeout`]; the page and its context are still closed. `None` leaves only the renderer's own timeouts.
+    /// [`ScrapixError::Timeout`]; the page and its context are still closed.
+    /// `None` leaves only the renderer's own timeouts.
     pub timeout: Option<Duration>,
     /// Start `timeout` once the render holds its browser slot instead of
     /// when it starts waiting for one, so time queued behind other renders
@@ -143,21 +147,340 @@ pub struct PageOptions {
     pub load_all_resources: bool,
 }
 
-/// Whether a request is the page's own document, not one of its
-/// subresources.
-pub(crate) fn is_main_document(request: &chromiumoxide::handler::http::HttpRequest) -> bool {
-    request.is_navigation_request || request.resource_type.as_deref() == Some("Document")
+impl Default for PageOptions {
+    fn default() -> Self {
+        Self {
+            user_agent: None,
+            extra_headers: Vec::new(),
+            respect_robots: None,
+            screenshot: None,
+            actions: Vec::new(),
+            actions_budget: None,
+            guard_requests: true,
+            mobile: false,
+            cookies: Vec::new(),
+            timeout: None,
+            timeout_after_slot: false,
+            load_all_resources: false,
+        }
+    }
 }
 
-/// The document's MIME type as the page sees it (`document.contentType`),
-/// for when CDP gave no main-document response.
-pub(crate) async fn document_content_type(page: &Page) -> Option<String> {
-    page.evaluate("document.contentType")
+/// Aborts its task when dropped, so a page's event tasks never outlive the
+/// render that started them.
+pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl From<tokio::task::JoinHandle<()>> for AbortOnDrop {
+    fn from(task: tokio::task::JoinHandle<()>) -> Self {
+        Self(task)
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// HTTP response of a document the main frame loaded.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DocumentResponse {
+    loader_id: LoaderId,
+    url: String,
+    pub status: Option<u16>,
+    pub headers: HashMap<String, String>,
+    mime_type: String,
+}
+
+impl DocumentResponse {
+    /// Its `Content-Type` header, else the MIME type the browser gave it.
+    pub(crate) fn content_type(&self) -> Option<String> {
+        self.headers
+            .get("content-type")
+            .cloned()
+            .or_else(|| Some(self.mime_type.clone()).filter(|m| !m.is_empty()))
+    }
+}
+
+/// Main-frame document responses kept per render (a page can navigate many
+/// times; only the document that is returned matters).
+const MAX_DOCUMENT_RESPONSES: usize = 16;
+
+/// Longest wait for the response event of a document already captured (the
+/// event is normally delivered first).
+const DOCUMENT_RESPONSE_WAIT: Duration = Duration::from_secs(1);
+
+/// The responses of the documents the page's main frame loaded, from
+/// `Network.responseReceived`. (The request chromiumoxide 0.9 reports for a
+/// navigation carries neither its resource type nor whether it is a
+/// navigation, and can be one of the page's subresources.)
+pub(crate) struct DocumentResponses {
+    seen: tokio::sync::watch::Receiver<Vec<DocumentResponse>>,
+    _task: AbortOnDrop,
+}
+
+impl DocumentResponses {
+    /// Start recording. Call it before navigating.
+    pub(crate) async fn watch(
+        page: &Page,
+        main_frame: FrameId,
+    ) -> std::result::Result<Self, String> {
+        let mut events = page
+            .event_listener::<EventResponseReceived>()
+            .await
+            .map_err(|e| format!("document response listener: {e}"))?;
+        let (tx, seen) = tokio::sync::watch::channel(Vec::new());
+        let task = tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                if event.r#type != ResourceType::Document
+                    || event.frame_id.as_ref() != Some(&main_frame)
+                {
+                    continue;
+                }
+                let response = DocumentResponse {
+                    loader_id: event.loader_id.clone(),
+                    url: event.response.url.clone(),
+                    status: document_status(Some(event.response.status)),
+                    headers: response_headers(event.response.headers.inner()),
+                    mime_type: event.response.mime_type.clone(),
+                };
+                tx.send_modify(|seen: &mut Vec<DocumentResponse>| {
+                    if seen.len() == MAX_DOCUMENT_RESPONSES {
+                        seen.remove(0);
+                    }
+                    seen.push(response);
+                });
+            }
+        });
+        Ok(Self {
+            seen,
+            _task: task.into(),
+        })
+    }
+
+    /// The last document response seen so far.
+    pub(crate) fn last(&self) -> Option<DocumentResponse> {
+        self.seen.borrow().last().cloned()
+    }
+
+    /// The response of the document `loader_id` loaded, else the last one
+    /// seen (a document made by a script has none of its own).
+    async fn for_document(&self, loader_id: &LoaderId) -> Option<DocumentResponse> {
+        let mut seen = self.seen.clone();
+        let found = tokio::time::timeout(
+            DOCUMENT_RESPONSE_WAIT,
+            seen.wait_for(|seen| seen.iter().any(|r| r.loader_id == *loader_id)),
+        )
+        .await;
+        if let Ok(Ok(seen)) = found {
+            return seen
+                .iter()
+                .rev()
+                .find(|r| r.loader_id == *loader_id)
+                .cloned();
+        }
+        self.last()
+    }
+}
+
+/// The current document's URL, MIME type and HTML, one per line (the first
+/// two cannot hold a line break).
+///
+/// One evaluation runs inside one document, so the URL is always that of
+/// the document the HTML comes from: a page that navigates while it is
+/// being read cannot pair its own URL with another page's content.
+///
+/// The value is a plain string, so nothing the page defines (`toJSON`) takes
+/// part in serializing it. The DOM's own accessors are called directly: an
+/// element named `documentElement` hides the property of that name.
+pub(crate) const CAPTURE_DOCUMENT: &str = r"(() => {
+    const get = (type, node, name) => {
+        const own = Object.getOwnPropertyDescriptor(type.prototype, name);
+        return own && own.get ? own.get.call(node) : node[name];
+    };
+    const doctype = get(Document, document, 'doctype');
+    const root = get(Document, document, 'documentElement');
+    const html = (doctype ? new XMLSerializer().serializeToString(doctype) : '') +
+        (root ? get(Element, root, 'outerHTML') : '');
+    return location.href + '\n' + (get(Document, document, 'contentType') || '') + '\n' +
+        (typeof html.toWellFormed === 'function' ? html.toWellFormed() : html);
+})()";
+
+/// Parse the value of [`CAPTURE_DOCUMENT`]: `(url, html, content type)`.
+pub(crate) fn parse_captured_document(
+    value: &str,
+) -> std::result::Result<(String, String, Option<String>), String> {
+    let mut lines = value.splitn(3, '\n');
+    let (Some(url), Some(content_type), Some(html)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Err("unreadable page content".to_string());
+    };
+    Ok((
+        url.to_string(),
+        html.to_string(),
+        Some(content_type.to_string()).filter(|ct| !ct.is_empty()),
+    ))
+}
+
+/// How far the current document got: `parsing` while part of it may be
+/// missing, `parsed` while it waits for subresources, else `loaded`. A
+/// document a script reopened (`document.write` after the load) stays
+/// "loading" until it is closed, often for ever: it counts as loaded.
+const DOCUMENT_PROGRESS: &str = "(() => {
+    const own = Object.getOwnPropertyDescriptor(Document.prototype, 'readyState');
+    const state = own.get.call(document);
+    if (state === 'interactive') return 'parsed';
+    const [navigation] = performance.getEntriesByType('navigation');
+    return state === 'loading' && navigation && navigation.domContentLoadedEventEnd === 0
+        ? 'parsing' : 'loaded';
+})()";
+
+/// What a render returns of the page: one document, with the screenshot
+/// taken of that same document.
+struct Snapshot {
+    loader_id: LoaderId,
+    url: String,
+    html: String,
+    content_type: Option<String>,
+    screenshot: Option<Vec<u8>>,
+}
+
+/// Times a page is read again because it navigated while being captured.
+const SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// How often a document that is still loading is looked at again.
+const LOAD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often a page is checked for a new document while its screenshot is
+/// taken.
+const REPLACED_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Longest a parsed document is given to load its subresources.
+const SUBRESOURCES_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The main frame, with the identifier of the document it shows now.
+async fn current_frame(page: &Page) -> std::result::Result<Frame, String> {
+    page.execute(GetFrameTreeParams::default())
         .await
-        .ok()?
-        .into_value::<String>()
-        .ok()
-        .filter(|ct| !ct.is_empty())
+        .map(|r| r.result.frame_tree.frame)
+        .map_err(|e| e.to_string())
+}
+
+/// The main frame and the [`DOCUMENT_PROGRESS`] of its document.
+async fn document_progress(page: &Page) -> std::result::Result<(Frame, String), String> {
+    let frame = current_frame(page).await?;
+    let progress = eval_isolated(page, frame.id.clone(), DOCUMENT_PROGRESS).await?;
+    let progress = progress.as_str().unwrap_or_default().to_string();
+    Ok((frame, progress))
+}
+
+/// Resolves once the main frame shows another document than `loader_id`.
+async fn document_replaced(page: &Page, loader_id: &LoaderId) {
+    loop {
+        tokio::time::sleep(REPLACED_POLL_INTERVAL).await;
+        if current_frame(page)
+            .await
+            .is_ok_and(|frame| frame.loader_id != *loader_id)
+        {
+            return;
+        }
+    }
+}
+
+/// Wait until the document of `page` has loaded and return the main frame
+/// showing it. A document that is not even parsed at `deadline` is an
+/// error: part of it would be missing.
+async fn wait_until_loaded(page: &Page, deadline: tokio::time::Instant) -> Result<Frame> {
+    let mut parsed_at = None;
+    loop {
+        let failure = match document_progress(page).await {
+            Ok((frame, progress)) => {
+                let now = tokio::time::Instant::now();
+                match progress.as_str() {
+                    "loaded" => return Ok(frame),
+                    "parsed" => {
+                        let limit = *parsed_at.get_or_insert(now) + SUBRESOURCES_TIMEOUT;
+                        if now >= limit.min(deadline) {
+                            return Ok(frame);
+                        }
+                    }
+                    _ => parsed_at = None,
+                }
+                CdpError::Timeout(
+                    "the page navigated to a document that did not finish loading".to_string(),
+                )
+            }
+            // Most likely replaced by another document meanwhile.
+            Err(e) => {
+                parsed_at = None;
+                CdpError::NavigationFailed(format!("Failed to get content: {e}"))
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(failure.into());
+        }
+        tokio::time::sleep(LOAD_POLL_INTERVAL).await;
+    }
+}
+
+/// Capture `page` (see [`Snapshot`]) once its document has loaded, within
+/// `load_timeout`. The document must be the same before and after, else it
+/// is captured again.
+async fn capture_snapshot(
+    page: &Page,
+    screenshot: Option<ScreenshotOptions>,
+    load_timeout: Duration,
+) -> Result<Snapshot> {
+    let failed = |e: String| CdpError::NavigationFailed(format!("Failed to get content: {e}"));
+    let deadline = tokio::time::Instant::now() + load_timeout;
+    let mut last_error = "the page kept navigating".to_string();
+    for _ in 0..SNAPSHOT_ATTEMPTS {
+        let frame = wait_until_loaded(page, deadline).await?;
+        let screenshot = match screenshot {
+            Some(opts) => {
+                // Chrome may never answer when the page is replaced under
+                // the capture.
+                let shot = tokio::select! {
+                    shot = capture_screenshot(page, opts) => shot,
+                    () = document_replaced(page, &frame.loader_id) => continue,
+                };
+                match shot {
+                    Ok(png) => Some(png),
+                    Err(e)
+                        if current_frame(page).await.map_err(failed)?.loader_id
+                            == frame.loader_id =>
+                    {
+                        return Err(e);
+                    }
+                    Err(_) => continue,
+                }
+            }
+            None => None,
+        };
+        // In an isolated world: the page's scripts share the document, not
+        // the functions that read it.
+        let captured = eval_isolated(page, frame.id, CAPTURE_DOCUMENT).await;
+        if current_frame(page).await.map_err(failed)?.loader_id != frame.loader_id {
+            continue;
+        }
+        let captured = captured.and_then(|value| {
+            parse_captured_document(value.as_str().ok_or("the page returned no content")?)
+        });
+        match captured {
+            Ok((url, html, content_type)) => {
+                return Ok(Snapshot {
+                    loader_id: frame.loader_id,
+                    url,
+                    html,
+                    content_type,
+                    screenshot,
+                })
+            }
+            // The page can be replaced under the evaluation.
+            Err(e) => last_error = e,
+        }
+    }
+    Err(failed(last_error).into())
 }
 
 /// HTTP status of the main document as reported by CDP (`Network.Response.status`),
@@ -223,7 +546,7 @@ async fn check_ssrf_target(parsed: &url::Url, allow_private_ips: bool) -> Result
         .host_str()
         .ok_or_else(|| ScrapixError::Crawl(format!("URL has no host: {parsed}")))?;
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let lookup = tokio::net::lookup_host((host, port)).await;
+    let lookup = Lookups::of(parsed.as_str()).resolve(host, port).await;
     if allow_private_ips {
         // With the opt-out a DNS failure is left to the browser; only a
         // resolved link-local or metadata address is refused.
@@ -236,9 +559,8 @@ async fn check_ssrf_target(parsed: &url::Url, allow_private_ips: bool) -> Result
         }
         return Ok(());
     }
-    let addrs: Vec<std::net::SocketAddr> = lookup
-        .map_err(|e| ScrapixError::Connection(format!("DNS lookup failed for {host}: {e}")))?
-        .collect();
+    let addrs = lookup
+        .map_err(|e| ScrapixError::Connection(format!("DNS lookup failed for {host}: {e}")))?;
     if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
         return Err(ScrapixError::Refused(format!(
             "{host} resolves to a non-public address"
@@ -257,10 +579,9 @@ async fn check_ssrf_target(parsed: &url::Url, allow_private_ips: bool) -> Result
 /// already rewritten to dotted quads.
 ///
 /// This is defense in depth for subresources, fetch/XHR and JS navigations
-/// of pages rendered without the request guard (crawl renders): the guard
-/// (`PageOptions::guard_requests`) is the full check, and hostnames that
-/// resolve to these ranges are left to it, to the navigation checks and to
-/// the network layer.
+/// the request guard cannot pause. The guard (`PageOptions::guard_requests`,
+/// on by default) is the full check, and hostnames that resolve to these
+/// ranges are left to it, to the navigation checks and to the network layer.
 pub(crate) const LINK_LOCAL_URL_PATTERNS: &[&str] = &[
     "*://169.254.*",
     "*@169.254.*",
@@ -315,9 +636,9 @@ pub(crate) async fn block_link_local_urls(page: &Page) {
 ///
 /// This covers where the main frame landed only. The browser may still have
 /// *requested* an internal URL on the way (a redirect hop, a subresource, a
-/// fetch/XHR, an iframe, a JS navigation that was redirected again). Full
-/// coverage is the opt-in request guard (`PageOptions::guard_requests`,
-/// CDP `Fetch` interception of every request; `/scrape` enables it); it
+/// fetch/XHR, an iframe, a JS navigation that was redirected again). Those
+/// are the request guard's (`PageOptions::guard_requests`, CDP `Fetch`
+/// interception of every request, on by default); it
 /// still checks DNS separately from the browser's own resolution, so
 /// workers that render untrusted pages should also run the browser in a
 /// network namespace without access to internal addresses.
@@ -611,6 +932,12 @@ pub struct RenderResult {
 
 /// CDP-based browser renderer
 pub struct CdpRenderer {
+    /// Shared with the renders in flight: each runs in its own task, which
+    /// outlives a caller that went away until its tab is closed.
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     browser: Browser,
     config: CdpConfig,
     semaphore: Arc<Semaphore>,
@@ -620,6 +947,9 @@ pub struct CdpRenderer {
     /// This browser's own profile directory, removed when the renderer
     /// is closed or dropped.
     user_data_dir: std::path::PathBuf,
+    /// The way out of what belongs to no render, unless the operator
+    /// configured a proxy. Each render has its own (`with_tab`).
+    _egress: Option<EgressProxy>,
     /// Identity applied to every page without a per-request user agent:
     /// the browser's UA without "HeadlessChrome", with matching client
     /// hints. `None` when the operator configured a user agent.
@@ -653,7 +983,7 @@ fn unique_user_data_dir() -> std::path::PathBuf {
     ))
 }
 
-impl Drop for CdpRenderer {
+impl Drop for Inner {
     fn drop(&mut self) {
         // Best effort: the browser process may still be exiting.
         let _ = std::fs::remove_dir_all(&self.user_data_dir);
@@ -664,7 +994,16 @@ impl CdpRenderer {
     /// Create a new CDP renderer with the given configuration
     pub async fn new(config: CdpConfig, robots_cache: Option<Arc<RobotsCache>>) -> Result<Self> {
         let user_data_dir = unique_user_data_dir();
-        let browser_config = Self::build_browser_config(&config, &user_data_dir)?;
+        // An operator's proxy decides for itself what it connects to.
+        let egress = match config.proxy {
+            Some(_) => None,
+            None => Some(
+                EgressProxy::start(config.allow_private_ips, Lookups::new())
+                    .await
+                    .map_err(|e| CdpError::LaunchFailed(format!("egress proxy: {e}")))?,
+            ),
+        };
+        let browser_config = Self::build_browser_config(&config, &user_data_dir, egress.as_ref())?;
 
         let (browser, mut handler) = Browser::launch(browser_config)
             .await
@@ -691,17 +1030,20 @@ impl CdpRenderer {
         let mobile_stealth = stealth_script(Some(&BrowserIdentity::mobile(&chrome_major)));
 
         Ok(Self {
-            browser,
-            config,
-            semaphore,
-            robots_cache,
-            console_logs: Arc::new(Mutex::new(Vec::new())),
-            js_errors: Arc::new(Mutex::new(Vec::new())),
-            user_data_dir,
-            desktop_identity,
-            chrome_major,
-            desktop_stealth,
-            mobile_stealth,
+            inner: Arc::new(Inner {
+                browser,
+                config,
+                semaphore,
+                robots_cache,
+                console_logs: Arc::new(Mutex::new(Vec::new())),
+                js_errors: Arc::new(Mutex::new(Vec::new())),
+                user_data_dir,
+                _egress: egress,
+                desktop_identity,
+                chrome_major,
+                desktop_stealth,
+                mobile_stealth,
+            }),
         })
     }
 
@@ -714,6 +1056,7 @@ impl CdpRenderer {
     fn build_browser_config(
         config: &CdpConfig,
         user_data_dir: &std::path::Path,
+        egress: Option<&EgressProxy>,
     ) -> Result<BrowserConfig> {
         // Our own launch flags instead of chromiumoxide's defaults (which
         // include `--enable-automation`), see `cdp_stealth::LAUNCH_ARGS`.
@@ -766,9 +1109,28 @@ impl CdpRenderer {
             builder = builder.arg(format!("--user-agent={}", user_agent));
         }
 
-        // Set proxy via argument
-        if let Some(ref proxy) = config.proxy {
-            builder = builder.arg(format!("--proxy-server={}", proxy));
+        // Everything goes through the operator's proxy, else the egress
+        // proxy. chromiumoxide adds the `--` itself: a name that already
+        // has it is a flag Chrome ignores.
+        if let Some(proxy) = config
+            .proxy
+            .clone()
+            .or_else(|| egress.map(EgressProxy::url))
+        {
+            builder = builder.arg(("proxy-server", proxy.as_str()));
+        }
+        if egress.is_some() {
+            builder = builder.arg(("proxy-bypass-list", BYPASS_NOTHING));
+        }
+        if config.proxy.is_some() || egress.is_some() {
+            // WebRTC's UDP goes around a proxy otherwise. The flag's name
+            // depends on the browser build.
+            for flag in [
+                "webrtc-ip-handling-policy",
+                "force-webrtc-ip-handling-policy",
+            ] {
+                builder = builder.arg((flag, "disable_non_proxied_udp"));
+            }
         }
 
         // Add extra arguments
@@ -801,93 +1163,285 @@ impl CdpRenderer {
     /// Render a page after the SSRF check and (unless `req.respect_robots`
     /// is `Some(false)`) the robots.txt check, applying the per-page options
     /// (user agent, headers, screenshot, ...) to the page only.
+    ///
+    /// Dropping the returned future stops the render. Its tab and context
+    /// are still closed, and its browser slot is freed only after that.
     #[instrument(skip(self, req), fields(url = %url))]
     pub async fn render_page(&self, url: &str, req: &PageOptions) -> Result<RenderResult> {
+        let inner = &self.inner;
         let robots = if req.respect_robots == Some(false) {
             None
         } else {
-            self.robots_cache.as_deref()
+            inner.robots_cache.as_deref()
         };
-        check_render_target(url, self.config.allow_private_ips, robots).await?;
+        check_render_target(url, inner.config.allow_private_ips, robots).await?;
 
         let mut deadline = req.timeout.map(|t| tokio::time::Instant::now() + t);
-        let timed_out = || {
-            ScrapixError::Timeout(format!(
-                "rendering took longer than {} ms",
-                req.timeout.unwrap_or_default().as_millis()
-            ))
-        };
 
         // Acquire semaphore
-        let acquire = self.semaphore.acquire();
+        let acquire = inner.semaphore.clone().acquire_owned();
         let permit = match deadline {
             Some(deadline) if !req.timeout_after_slot => tokio::time::timeout_at(deadline, acquire)
                 .await
-                .map_err(|_| timed_out())?,
+                .map_err(|_| render_timed_out(req))?,
             _ => acquire.await,
         };
-        let _permit = permit.map_err(|_| CdpError::PoolExhausted)?;
+        let permit = permit.map_err(|_| CdpError::PoolExhausted)?;
         if req.timeout_after_slot {
             deadline = req.timeout.map(|t| tokio::time::Instant::now() + t);
         }
 
+        // The tab lives in a task of its own, so that a caller dropping
+        // this future cannot skip its cleanup. `_caller` going away is what
+        // tells the task to stop.
+        let (_caller, caller_gone) = oneshot::channel::<()>();
+        let render = inner.clone().render_in_tab(
+            url.to_string(),
+            req.clone(),
+            deadline,
+            permit,
+            caller_gone,
+        );
+        tokio::spawn(render.in_current_span())
+            .await
+            .unwrap_or_else(|e| Err(ScrapixError::Crawl(format!("Render task failed: {e}"))))
+    }
+
+    /// Render a page and take a full-page screenshot of it (one page load:
+    /// the screenshot shows exactly the document whose HTML is returned).
+    pub async fn render_with_screenshot(&self, url: &str) -> Result<RenderResult> {
+        self.render_page(
+            url,
+            &PageOptions {
+                screenshot: Some(ScreenshotOptions { full_page: true }),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Execute JavaScript on a page and return the result
+    pub async fn execute_script(&self, url: &str, script: &str) -> Result<serde_json::Value> {
+        // Same path as any render: SSRF-checked navigation, request guard,
+        // and the action timeouts.
+        let mut result = self
+            .render_page(
+                url,
+                &PageOptions {
+                    actions: vec![Action::ExecuteJavascript {
+                        script: script.to_string(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(result.javascript_returns.pop().unwrap_or_default())
+    }
+
+    /// Fetch a CrawlUrl and return a RawPage
+    #[instrument(skip(self), fields(url = %url.url))]
+    pub async fn fetch(&self, url: &CrawlUrl) -> Result<RawPage> {
+        self.fetch_with_options(url, &FetchOptions::default()).await
+    }
+
+    /// Fetch a CrawlUrl with per-job options: `user_agent` and
+    /// `extra_headers` are applied to this page via CDP, and
+    /// `respect_robots == Some(false)` skips robots.txt (the SSRF check
+    /// always runs).
+    ///
+    /// A per-job `proxy` cannot be honored by the shared browser, so it is
+    /// refused ([`BROWSER_PROXY_UNSUPPORTED`]) rather than silently ignored.
+    ///
+    /// Note: `Network.setExtraHTTPHeaders` applies to every request the page
+    /// makes, including subresources on other hosts.
+    pub async fn fetch_with_options(
+        &self,
+        url: &CrawlUrl,
+        options: &FetchOptions,
+    ) -> Result<RawPage> {
+        if options.proxy.is_some() {
+            return Err(ScrapixError::Config(BROWSER_PROXY_UNSUPPORTED.to_string()));
+        }
+        let req = PageOptions {
+            user_agent: options.user_agent.clone(),
+            extra_headers: options.extra_headers.clone(),
+            respect_robots: options.respect_robots,
+            ..Default::default()
+        };
+        let result = self.render_page(&url.url, &req).await?;
+        Ok(Self::raw_page(url, result))
+    }
+
+    /// Convert a render into the crawler's `RawPage`.
+    pub fn raw_page(url: &CrawlUrl, result: RenderResult) -> RawPage {
+        RawPage {
+            url: url.url.clone(),
+            final_url: scrapix_core::crawl_scope::keep_https(&url.url, &result.final_url),
+            status: result.status,
+            headers: result.headers,
+            html: result.html,
+            content_type: result.content_type,
+            js_rendered: true,
+            fetched_at: Utc::now(),
+            fetch_duration_ms: result.render_duration.as_millis() as u64,
+        }
+    }
+
+    /// Close the browser and wait for its process to exit (dropping the
+    /// renderer only kills it in the background). A browser that does not
+    /// close within 2s is killed, and so are the renders still running (or
+    /// closing their tab) after 2s.
+    pub async fn close(mut self) {
+        let slots = u32::try_from(self.inner.config.max_concurrent_pages).unwrap_or(u32::MAX);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.inner.semaphore.acquire_many(slots),
+        )
+        .await;
+        let Some(inner) = Arc::get_mut(&mut self.inner) else {
+            // A render is stuck: ask the browser to exit under it.
+            let _ = self.inner.browser.execute(CloseBrowserParams {}).await;
+            return;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), inner.browser.close()).await;
+        if tokio::time::timeout(Duration::from_secs(2), inner.browser.wait())
+            .await
+            .is_err()
+        {
+            let _ = inner.browser.kill().await;
+            let _ = inner.browser.wait().await;
+        }
+    }
+
+    /// Get the current configuration
+    pub fn config(&self) -> &CdpConfig {
+        &self.inner.config
+    }
+}
+
+/// The error of a render that ran past its `timeout`.
+fn render_timed_out(req: &PageOptions) -> ScrapixError {
+    ScrapixError::Timeout(format!(
+        "rendering took longer than {} ms",
+        req.timeout.unwrap_or_default().as_millis()
+    ))
+}
+
+impl Inner {
+    /// Open a tab, render `url` in it and close it, whatever happens in
+    /// between: an error, `deadline`, or the caller going away. `permit` is
+    /// held until the tab and its context are gone, so the tabs open at any
+    /// time never exceed the renderer's slots.
+    async fn render_in_tab(
+        self: Arc<Self>,
+        url: String,
+        req: PageOptions,
+        deadline: Option<tokio::time::Instant>,
+        permit: OwnedSemaphorePermit,
+        caller_gone: oneshot::Receiver<()>,
+    ) -> Result<RenderResult> {
+        let result = self.with_tab(&url, &req, deadline, caller_gone).await;
+        // In this order: `CdpRenderer::close` takes every permit, then
+        // expects to be the last one holding the browser.
+        drop(self);
+        drop(permit);
+        result
+    }
+
+    async fn with_tab(
+        &self,
+        url: &str,
+        req: &PageOptions,
+        deadline: Option<tokio::time::Instant>,
+        caller_gone: oneshot::Receiver<()>,
+    ) -> Result<RenderResult> {
         let start = Instant::now();
 
-        // A fresh browser context per isolated render.
-        let context = if req.isolate {
-            Some(
-                self.browser
-                    .create_browser_context(CreateBrowserContextParams::default())
+        // Every render gets a browser context of its own (cookies, storage,
+        // cache), so nothing it sets or receives is visible to another one:
+        // the browser is shared by every project. The same goes for the egress
+        // proxy: no page can use up another one's connections, and none of
+        // them outlives its render.
+        let mut new_context = CreateBrowserContextParams::default();
+        let lookups = Lookups::of(url);
+        let egress = match self.config.proxy {
+            Some(_) => None,
+            None => Some(
+                EgressProxy::start(self.config.allow_private_ips, lookups.clone())
                     .await
-                    .map_err(|e| {
-                        CdpError::LaunchFailed(format!("Failed to create browser context: {e}"))
-                    })?,
-            )
-        } else {
-            None
+                    .map_err(|e| CdpError::LaunchFailed(format!("egress proxy: {e}")))?,
+            ),
         };
-        let mut new_tab = CreateTargetParams::new("about:blank");
-        new_tab.browser_context_id = context.clone();
-
-        // Create new page
-        let page = match self.browser.new_page(new_tab).await {
-            Ok(page) => page,
-            Err(e) => {
-                if let Some(context) = context {
-                    let _ = self.browser.dispose_browser_context(context).await;
-                }
-                return Err(CdpError::LaunchFailed(format!("Failed to create page: {}", e)).into());
-            }
-        };
-
-        // Always close the page (and stop its request guard, and dispose its
-        // context), including on error paths.
-        let mut guard = None;
-        let render = self.render_on_page(&page, url, req, start, &mut guard);
-        let result = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, render)
-                .await
-                .unwrap_or_else(|_| Err(timed_out())),
-            None => render.await,
-        };
-        let _ = page.close().await;
-        if let Some(guard) = guard {
-            guard.abort();
+        if let Some(egress) = &egress {
+            new_context.proxy_server = Some(egress.url());
+            new_context.proxy_bypass_list = Some(BYPASS_NOTHING.to_string());
         }
-        if let Some(context) = context {
-            let _ = self.browser.dispose_browser_context(context).await;
+        let context = self
+            .browser
+            .create_browser_context(new_context)
+            .await
+            .map_err(|e| {
+                CdpError::LaunchFailed(format!("Failed to create browser context: {e}"))
+            })?;
+        let mut new_tab = CreateTargetParams::new("about:blank");
+        new_tab.browser_context_id = Some(context.clone());
+
+        let (result, page) = match self.browser.new_page(new_tab).await {
+            Ok(page) => {
+                let render = self.render_on_page(&page, url, req, lookups, start);
+                let render = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::timeout_at(deadline, render)
+                            .await
+                            .unwrap_or_else(|_| Err(render_timed_out(req))),
+                        None => render.await,
+                    }
+                };
+                let result = tokio::select! {
+                    result = render => result,
+                    _ = caller_gone => {
+                        debug!(url, "Render dropped by its caller; closing its tab");
+                        Err(ScrapixError::Crawl("render cancelled".to_string()))
+                    }
+                };
+                (result, Some(page))
+            }
+            Err(e) => (
+                Err(CdpError::LaunchFailed(format!("Failed to create page: {e}")).into()),
+                None,
+            ),
+        };
+
+        // The page is read: its connections end here, however long the
+        // browser takes to close it.
+        drop(egress);
+        // Disposing the context closes every tab in it, popups included,
+        // without running their `beforeunload` handlers.
+        if let Err(e) = self.browser.dispose_browser_context(context).await {
+            warn!(error = %e, "Could not dispose of a render's browser context");
+            if let Some(page) = page {
+                let _ = page.close().await;
+            }
         }
         result
     }
 
+    /// Set the tab up, load `url` in it, run the actions and capture the
+    /// document it ends on.
     async fn render_on_page(
         &self,
         page: &Page,
         url: &str,
         req: &PageOptions,
+        lookups: Lookups,
         start: Instant,
-        guard: &mut Option<tokio::task::JoinHandle<()>>,
     ) -> Result<RenderResult> {
+        let main_frame = page
+            .mainframe()
+            .await
+            .map_err(|e| CdpError::NavigationFailed(e.to_string()))?
+            .ok_or_else(|| CdpError::NavigationFailed("the tab has no main frame".to_string()))?;
+
         // Page setup. Each step sets a separate piece of page state (init
         // scripts, blocked URLs, request interception, user agent, device
         // metrics, cookies, extra headers), none reads what another wrote,
@@ -902,8 +1456,10 @@ impl CdpRenderer {
                 return Ok(None);
             }
             let guard_mode = guard_requests.then_some(self.config.allow_private_ips);
-            match install_request_interception(page, guard_mode, blocked).await {
-                Ok(task) => Ok(Some(task)),
+            match install_request_interception(page, &main_frame, guard_mode, lookups, blocked)
+                .await
+            {
+                Ok(interception) => Ok(Some(interception)),
                 // The guard is a security check: fail closed.
                 Err(e) if guard_requests => Err(ScrapixError::from(CdpError::NavigationFailed(e))),
                 // Blocking alone is an optimization: render without it.
@@ -977,56 +1533,92 @@ impl CdpRenderer {
             }
             Ok::<(), ScrapixError>(())
         };
-        let (scripts, (), interception, identity, device, cookies, extra_headers) = tokio::join!(
+        let responses = DocumentResponses::watch(page, main_frame.clone());
+        let (scripts, (), responses, interception, identity, device, cookies, extra_headers) = tokio::join!(
             self.setup_page(page, req.mobile),
             block_link_local_urls(page),
+            responses,
             interception,
             identity,
             device,
             cookies,
             extra_headers,
         );
-        // The interception task is handed to the caller before any error is
-        // returned, so it is always aborted with the page.
-        let interception = interception.map(|task| *guard = task);
         scripts?;
-        interception?;
+        let responses = responses.map_err(CdpError::NavigationFailed)?;
+        // Kept until the page is captured: a request paused by an
+        // interception nobody answers is never sent.
+        let interception = interception?;
         identity?;
         device?;
         cookies?;
         extra_headers?;
 
         // Navigate to URL
-        page.goto(url)
-            .await
-            .map_err(|e| CdpError::NavigationFailed(e.to_string()))?;
+        let refused = async {
+            match interception.as_ref() {
+                Some(interception) => interception.document_refused().await,
+                None => std::future::pending().await,
+            }
+        };
+        let navigation = tokio::select! {
+            biased;
+            // A page sent to a refused target while it loads never finishes
+            // that navigation.
+            host = refused => {
+                return Err(ScrapixError::Refused(format!(
+                    "redirected to a refused target: {host}"
+                )))
+            }
+            navigation = page.goto(url) => navigation,
+        };
+        if let Err(e) = navigation {
+            // Chrome fails the navigation of an error response without a
+            // body. It is still the site's answer: an empty page.
+            let answer = responses.last().and_then(|r| {
+                let status = r.status.filter(|status| *status >= 400)?;
+                Some((r, status))
+            });
+            let Some((response, status)) = answer else {
+                return Err(CdpError::NavigationFailed(e.to_string()).into());
+            };
+            check_render_final_url(&response.url, url, self.config.allow_private_ips).await?;
+            return Ok(RenderResult {
+                html: String::new(),
+                status,
+                content_type: response.content_type(),
+                final_url: response.url,
+                headers: response.headers,
+                screenshot: None,
+                javascript_returns: Vec::new(),
+                console_logs: Vec::new(),
+                js_errors: Vec::new(),
+                render_duration: start.elapsed(),
+            });
+        }
 
-        // Wait for page load based on configuration; yields the main-frame
-        // document request (with its HTTP response, when CDP reported one).
-        let navigation = self.wait_for_page(page).await?;
+        // Wait for page load based on configuration.
+        self.wait_for_page(page).await?;
 
         // Extra wait if configured
         if let Some(extra_wait) = self.config.extra_wait {
             tokio::time::sleep(extra_wait).await;
         }
 
-        // Get final URL
-        let final_url = page
-            .url()
-            .await
-            .map_err(|e| CdpError::NavigationFailed(e.to_string()))?
-            .unwrap_or_else(|| url.to_string());
-        // A redirect must not land the browser on an internal target.
-        check_render_final_url(&final_url, url, self.config.allow_private_ips).await?;
-
-        // Page actions; after each one the page must still be on a public
-        // target (a click or script may have navigated).
-        let (javascript_returns, final_url) = if req.actions.is_empty() {
-            (Vec::new(), final_url)
+        // Page actions; before the first and after each one the page must be
+        // on a public target (a script or a click may have navigated).
+        let javascript_returns = if req.actions.is_empty() {
+            Vec::new()
         } else {
             let allow_private_ips = self.config.allow_private_ips;
+            let current = page
+                .url()
+                .await
+                .map_err(|e| CdpError::NavigationFailed(e.to_string()))?
+                .unwrap_or_else(|| url.to_string());
+            check_render_final_url(&current, url, allow_private_ips).await?;
             let budget = req.actions_budget.unwrap_or(ACTIONS_BUDGET);
-            let returns = execute_actions(page, &req.actions, budget, || async move {
+            execute_actions(page, &req.actions, budget, || async move {
                 let current = page
                     .url()
                     .await
@@ -1041,55 +1633,36 @@ impl CdpRenderer {
                 index: f.index,
                 action: f.action.to_string(),
                 message: f.message,
-            })?;
-            let final_url = page
-                .url()
-                .await
-                .map_err(|e| CdpError::NavigationFailed(e.to_string()))?
-                .unwrap_or(final_url);
-            (returns, final_url)
+            })?
         };
 
-        let screenshot = match req.screenshot {
-            Some(opts) => Some(capture_screenshot(page, opts).await?),
-            None => None,
-        };
+        // Read the page once, then check the URL that was read: nothing the
+        // page does during the check can change what is returned.
+        let snapshot = capture_snapshot(page, req.screenshot, self.config.timeout).await?;
+        let final_url = snapshot.url;
+        check_render_final_url(&final_url, url, self.config.allow_private_ips).await?;
+        if final_url.starts_with("chrome-error:") {
+            return Err(CdpError::NavigationFailed(
+                "the page navigated to a URL that could not be loaded".to_string(),
+            )
+            .into());
+        }
 
-        // Get HTML content
-        let html = page
-            .content()
-            .await
-            .map_err(|e| CdpError::NavigationFailed(format!("Failed to get content: {}", e)))?;
-
-        // Status, headers and content type of the main document response.
-        // The request chromiumoxide reports for the navigation can be one of
-        // the page's subresources (a stylesheet, a font): taking its
-        // `text/css` made the content worker skip every page of a browser
-        // crawl as "unsupported content type". Only the document counts.
-        let response = navigation
-            .as_deref()
-            .filter(|r| is_main_document(r))
-            .and_then(|r| r.response.as_ref());
-        let status = match document_status(response.map(|r| r.status)) {
-            Some(status) => status,
-            None => {
-                debug!(url, "No main-document HTTP status from CDP; assuming 200");
-                200
-            }
+        // Status, headers and content type of that document's response. A
+        // page without one is an error, never a 200.
+        let response = responses.for_document(&snapshot.loader_id).await;
+        let Some((response, status)) = response.and_then(|r| r.status.map(|status| (r, status)))
+        else {
+            return Err(CdpError::NavigationFailed(
+                "the browser reported no HTTP response for the page".to_string(),
+            )
+            .into());
         };
-        let headers = response
-            .map(|r| response_headers(r.headers.inner()))
-            .unwrap_or_default();
-        let content_type = headers
-            .get("content-type")
-            .cloned()
-            .or_else(|| {
-                response
-                    .map(|r| r.mime_type.clone())
-                    .filter(|m| !m.is_empty())
-            })
-            .or(document_content_type(page).await)
+        let content_type = response
+            .content_type()
+            .or(snapshot.content_type)
             .or_else(|| Some("text/html".to_string()));
+        let headers = response.headers;
 
         // Collect console logs and errors
         let console_logs = std::mem::take(&mut *self.console_logs.lock());
@@ -1105,12 +1678,12 @@ impl CdpRenderer {
         );
 
         Ok(RenderResult {
-            html,
+            html: snapshot.html,
             final_url,
             status,
             headers,
             content_type,
-            screenshot,
+            screenshot: snapshot.screenshot,
             javascript_returns,
             console_logs,
             js_errors,
@@ -1158,7 +1731,7 @@ impl CdpRenderer {
     }
 
     /// Wait for page to load based on configuration
-    async fn wait_for_page(&self, page: &Page) -> Result<ArcHttpRequest> {
+    async fn wait_for_page(&self, page: &Page) -> Result<()> {
         let timeout = self.config.timeout;
 
         let (label, settle) = match self.config.wait_until {
@@ -1168,7 +1741,7 @@ impl CdpRenderer {
             // Wait for navigation then additional time for network
             WaitUntil::NetworkIdle | WaitUntil::NetworkAlmostIdle => ("Navigation timeout", true),
         };
-        let navigation = tokio::time::timeout(timeout, page.wait_for_navigation_response())
+        tokio::time::timeout(timeout, page.wait_for_navigation_response())
             .await
             .map_err(|_| CdpError::Timeout(label.to_string()))?
             .map_err(|e| CdpError::NavigationFailed(e.to_string()))?;
@@ -1177,131 +1750,7 @@ impl CdpRenderer {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        Ok(navigation)
-    }
-
-    /// Render a page and take a full-page screenshot of it (one page load:
-    /// the screenshot shows exactly the document whose HTML is returned).
-    pub async fn render_with_screenshot(&self, url: &str) -> Result<RenderResult> {
-        self.render_page(
-            url,
-            &PageOptions {
-                screenshot: Some(ScreenshotOptions { full_page: true }),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    /// Execute JavaScript on a page and return the result
-    pub async fn execute_script(&self, url: &str, script: &str) -> Result<serde_json::Value> {
-        // Same path as any render: SSRF-checked navigation, request guard,
-        // and the action timeouts.
-        let mut result = self
-            .render_page(
-                url,
-                &PageOptions {
-                    actions: vec![Action::ExecuteJavascript {
-                        script: script.to_string(),
-                    }],
-                    guard_requests: !self.config.allow_private_ips,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(result.javascript_returns.pop().unwrap_or_default())
-    }
-
-    /// Set cookies for a domain
-    pub async fn set_cookies(&self, cookies: Vec<CookieParam>) -> Result<()> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| CdpError::PoolExhausted)?;
-
-        let page = self
-            .browser
-            .new_page("about:blank")
-            .await
-            .map_err(|e| CdpError::LaunchFailed(format!("Failed to create page: {}", e)))?;
-
-        for cookie in cookies {
-            page.set_cookie(cookie)
-                .await
-                .map_err(|e| CdpError::NavigationFailed(format!("Failed to set cookie: {}", e)))?;
-        }
-
-        let _ = page.close().await;
         Ok(())
-    }
-
-    /// Fetch a CrawlUrl and return a RawPage
-    #[instrument(skip(self), fields(url = %url.url))]
-    pub async fn fetch(&self, url: &CrawlUrl) -> Result<RawPage> {
-        self.fetch_with_options(url, &FetchOptions::default()).await
-    }
-
-    /// Fetch a CrawlUrl with per-job options: `user_agent` and
-    /// `extra_headers` are applied to this page via CDP, and
-    /// `respect_robots == Some(false)` skips robots.txt (the SSRF check
-    /// always runs).
-    ///
-    /// A per-job `proxy` cannot be honored by the shared browser, so it is
-    /// refused ([`BROWSER_PROXY_UNSUPPORTED`]) rather than silently ignored.
-    ///
-    /// Note: `Network.setExtraHTTPHeaders` applies to every request the page
-    /// makes, including subresources on other hosts.
-    pub async fn fetch_with_options(
-        &self,
-        url: &CrawlUrl,
-        options: &FetchOptions,
-    ) -> Result<RawPage> {
-        if options.proxy.is_some() {
-            return Err(ScrapixError::Config(BROWSER_PROXY_UNSUPPORTED.to_string()));
-        }
-        let req = PageOptions {
-            user_agent: options.user_agent.clone(),
-            extra_headers: options.extra_headers.clone(),
-            respect_robots: options.respect_robots,
-            ..Default::default()
-        };
-        let result = self.render_page(&url.url, &req).await?;
-        Ok(Self::raw_page(url, result))
-    }
-
-    /// Convert a render into the crawler's `RawPage`.
-    pub fn raw_page(url: &CrawlUrl, result: RenderResult) -> RawPage {
-        RawPage {
-            url: url.url.clone(),
-            final_url: scrapix_core::crawl_scope::keep_https(&url.url, &result.final_url),
-            status: result.status,
-            headers: result.headers,
-            html: result.html,
-            content_type: result.content_type,
-            js_rendered: true,
-            fetched_at: Utc::now(),
-            fetch_duration_ms: result.render_duration.as_millis() as u64,
-        }
-    }
-
-    /// Close the browser and wait for its process to exit (dropping the
-    /// renderer only kills it in the background). A browser that does not
-    /// close within 2s is killed.
-    pub async fn close(mut self) {
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.browser.close()).await;
-        if tokio::time::timeout(Duration::from_secs(2), self.browser.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.browser.kill().await;
-            let _ = self.browser.wait().await;
-        }
-    }
-
-    /// Get the current configuration
-    pub fn config(&self) -> &CdpConfig {
-        &self.config
     }
 }
 
@@ -1313,7 +1762,7 @@ impl scrapix_core::traits::Fetcher for CdpRenderer {
     }
 
     async fn is_allowed(&self, url: &str) -> Result<bool> {
-        if let Some(ref cache) = self.robots_cache {
+        if let Some(ref cache) = self.inner.robots_cache {
             cache.is_allowed(url).await
         } else {
             Ok(true)
@@ -1321,7 +1770,7 @@ impl scrapix_core::traits::Fetcher for CdpRenderer {
     }
 
     async fn get_crawl_delay(&self, domain: &str) -> Result<Option<u64>> {
-        if let Some(ref cache) = self.robots_cache {
+        if let Some(ref cache) = self.inner.robots_cache {
             cache.get_crawl_delay(domain).await
         } else {
             Ok(None)
@@ -1449,6 +1898,376 @@ impl Default for CdpRendererBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_are_guarded_by_default() {
+        assert!(PageOptions::default().guard_requests);
+    }
+
+    /// A renderer on `SCRAPIX_TEST_CHROME` (see `tests/cdp_browser.rs`),
+    /// `None` when it is not set.
+    async fn test_renderer(slots: usize) -> Option<CdpRenderer> {
+        let chrome = std::env::var("SCRAPIX_TEST_CHROME")
+            .ok()
+            .filter(|s| !s.is_empty())?;
+        let mut builder = CdpRendererBuilder::new()
+            .allow_private_ips(true)
+            .max_concurrent_pages(slots);
+        if chrome != "1" {
+            builder = builder.executable_path(chrome);
+        }
+        Some(builder.build().await.expect("launch test browser"))
+    }
+
+    /// Tabs and browser contexts open in the browser.
+    async fn open_tabs_and_contexts(renderer: &CdpRenderer) -> (usize, usize) {
+        use chromiumoxide::cdp::browser_protocol::target::{
+            GetBrowserContextsParams, GetTargetsParams,
+        };
+        let browser = &renderer.inner.browser;
+        let targets = browser.execute(GetTargetsParams::default()).await.unwrap();
+        let contexts = browser
+            .execute(GetBrowserContextsParams::default())
+            .await
+            .unwrap();
+        (
+            targets
+                .result
+                .target_infos
+                .iter()
+                .filter(|t| t.r#type == "page")
+                .count(),
+            contexts.result.browser_context_ids.len(),
+        )
+    }
+
+    /// Dropping a render (a client that disconnects, an aborted job) closes
+    /// its tab and its context, and the slot is free only once they are
+    /// gone: with one slot there is never a second tab.
+    #[tokio::test]
+    async fn a_dropped_render_closes_its_tab_before_freeing_its_slot() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(renderer) = test_renderer(1).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let renderer = Arc::new(renderer);
+        let server = MockServer::start().await;
+        let base = server.uri().replace("127.0.0.1", "localhost");
+        Mock::given(path("/slow"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "<html><body>slow<script src='/slow.js'></script></body></html>",
+                "text/html",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/slow.js"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+            .mount(&server)
+            .await;
+        Mock::given(path("/fast"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("<html><body>fast</body></html>", "text/html"),
+            )
+            .mount(&server)
+            .await;
+
+        let before = open_tabs_and_contexts(&renderer).await;
+        for _ in 0..3 {
+            let task = tokio::spawn({
+                let renderer = renderer.clone();
+                let url = format!("{base}/slow");
+                async move { renderer.render(&url).await }
+            });
+            // Until the tab is open and loading.
+            let started = Instant::now();
+            while open_tabs_and_contexts(&renderer).await.0 <= before.0 {
+                assert!(started.elapsed() < Duration::from_secs(10), "no tab opened");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(renderer.inner.semaphore.available_permits(), 0);
+
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+
+            // The slot comes back, and by then the tab is gone.
+            let slot =
+                tokio::time::timeout(Duration::from_secs(10), renderer.inner.semaphore.acquire())
+                    .await
+                    .expect("the slot is freed")
+                    .unwrap();
+            assert_eq!(open_tabs_and_contexts(&renderer).await, before);
+            drop(slot);
+            let result = renderer.render(&format!("{base}/fast")).await.unwrap();
+            assert!(result.html.contains("fast"));
+        }
+        Arc::try_unwrap(renderer).ok().unwrap().close().await;
+    }
+
+    /// The ways a page can send a request to `URL`, by name.
+    const REQUEST_KINDS: &[(&str, &str)] = &[
+        ("img", "new Image().src = URL"),
+        ("fetch", "fetch(URL).catch(() => 0)"),
+        ("beacon", "navigator.sendBeacon(URL)"),
+        ("ws", "new WebSocket(URL.replace('http', 'ws'))"),
+        (
+            "iframe",
+            "document.body.appendChild(document.createElement('iframe')).src = URL",
+        ),
+        (
+            "prefetch",
+            "document.head.appendChild(Object.assign(document.createElement('link'), \
+             { rel: 'prefetch', href: URL }))",
+        ),
+        ("worker", "new Worker('/fetch.js?' + URL)"),
+        ("shared-worker", "new SharedWorker('/fetch.js?' + URL)"),
+        // Its script only: a service worker never runs under automation.
+        (
+            "service-worker",
+            "navigator.serviceWorker.register(URL).catch(() => 0)",
+        ),
+        (
+            "cross-site-frame",
+            "document.body.appendChild(document.createElement('iframe')).src = \
+             location.origin.replace('localhost', 'other.localhost') + '/frame?' + URL",
+        ),
+    ];
+
+    /// A page that asks for `{base}/{way}` in every way of [`REQUEST_KINDS`].
+    fn page_asking_for(base: &str) -> String {
+        let scripts: String = REQUEST_KINDS
+            .iter()
+            .map(|(way, code)| {
+                let code = code.replace("URL", &format!("'{base}/{way}'"));
+                format!("<script>{code}</script>")
+            })
+            .collect();
+        format!("<!doctype html><html><head></head><body><p>own page</p>{scripts}</body></html>")
+    }
+
+    /// Paths under `prefix` the server was asked for.
+    async fn asked_for(server: &wiremock::MockServer, prefix: &str) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap_or_default();
+        requests
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .filter(|p| p.starts_with(prefix))
+            .collect()
+    }
+
+    /// No render reaches a non-public address, whichever way its page asks:
+    /// neither with the requests the page's guard sees nor with those only
+    /// the egress proxy does. All of them go through the render's own proxy:
+    /// they still reach what they may once the browser's own one is gone.
+    #[tokio::test]
+    async fn default_renders_reach_no_internal_address() {
+        use wiremock::matchers::{path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(mut renderer) = test_renderer(2).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        for browser_proxy in [true, false] {
+            if !browser_proxy {
+                Arc::get_mut(&mut renderer.inner).unwrap()._egress = None;
+            }
+            let server = MockServer::start().await;
+            // Every "internal" path, addressed by raw loopback IP (never public).
+            let internal = server.uri();
+            let port = server.address().port();
+            let base = format!("http://localhost:{port}");
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_port = udp.local_addr().unwrap().port();
+            Mock::given(path_regex("^/(internal|public)/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("access-control-allow-origin", "*")
+                        .set_body_raw("top-secret", "text/html"),
+                )
+                .mount(&server)
+                .await;
+            let fetch = "fetch(location.search.slice(1)).catch(() => 0)";
+            for (route, body, mime) in [
+                ("/fetch.js", fetch.to_string(), "application/javascript"),
+                ("/frame", format!("<script>{fetch}</script>"), "text/html"),
+                (
+                    "/internal-page",
+                    page_asking_for(&format!("{internal}/internal")).replace(
+                        "</body>",
+                        &format!(
+                            "<form id='f' method='post' target='_blank' \
+                         action='{internal}/internal/form'></form><script>\
+                         const rtc = new RTCPeerConnection(\
+                         {{ iceServers: [{{ urls: 'stun:127.0.0.1:{udp_port}' }}] }});\
+                         rtc.createDataChannel('c');\
+                         rtc.createOffer().then(o => rtc.setLocalDescription(o));\
+                         document.getElementById('f').submit();</script></body>"
+                        ),
+                    ),
+                    "text/html",
+                ),
+                (
+                    "/public-page",
+                    page_asking_for(&format!("{base}/public")),
+                    "text/html",
+                ),
+                (
+                    "/form",
+                    format!(
+                        "<html><body><form id='f' method='post' action='{internal}/internal/form'>\
+                     </form><script>document.getElementById('f').submit()</script></body></html>"
+                    ),
+                    "text/html",
+                ),
+            ] {
+                Mock::given(path(route))
+                    .respond_with(ResponseTemplate::new(200).set_body_raw(body, mime))
+                    .mount(&server)
+                    .await;
+            }
+            let waiting = PageOptions {
+                actions: vec![Action::Wait {
+                    ms: Some(1000),
+                    selector: None,
+                }],
+                ..Default::default()
+            };
+
+            // Every way works, so one that reaches nothing below is refused.
+            let started = Instant::now();
+            loop {
+                renderer
+                    .render_page(&format!("{base}/public-page"), &waiting)
+                    .await
+                    .unwrap();
+                let reached = asked_for(&server, "/public/").await;
+                let missing: Vec<&str> = REQUEST_KINDS
+                    .iter()
+                    .map(|(way, _)| *way)
+                    .filter(|way| !reached.contains(&format!("/public/{way}")))
+                    .collect();
+                if missing.is_empty() {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "not sent (browser's proxy: {browser_proxy}): {missing:?}"
+                );
+            }
+
+            let url = format!("{base}/internal-page");
+            let crawled = renderer
+                .fetch_with_options(&CrawlUrl::seed(&url), &FetchOptions::default())
+                .await
+                .unwrap();
+            assert!(crawled.html.contains("own page"));
+            let rendered = renderer.render(&url).await.unwrap();
+            assert!(rendered.html.contains("own page"));
+            renderer.render_page(&url, &waiting).await.unwrap();
+            // A page that sends itself there is refused, not returned.
+            let form = format!("{base}/form");
+            for result in [
+                renderer
+                    .fetch_with_options(&CrawlUrl::seed(&form), &FetchOptions::default())
+                    .await
+                    .map(|p| p.html),
+                renderer.render(&form).await.map(|p| p.html),
+            ] {
+                assert!(
+                    matches!(result, Err(ScrapixError::Refused(_))),
+                    "{result:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let reached = asked_for(&server, "/internal/").await;
+            assert!(reached.is_empty(), "{reached:?}");
+            let mut packet = [0; 64];
+            assert!(udp.try_recv(&mut packet).is_err(), "a UDP packet was sent");
+        }
+        renderer.close().await;
+    }
+
+    /// A tab outside any render's context has no request guard, and still
+    /// goes through the browser's own egress proxy. Without a proxy to talk
+    /// to it reaches nothing: Chrome does not connect by itself instead.
+    #[tokio::test]
+    async fn a_tab_outside_a_render_reaches_no_internal_address() {
+        use wiremock::MockServer;
+
+        let Some(mut renderer) = test_renderer(1).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let server = MockServer::start().await;
+        let page = renderer
+            .inner
+            .browser
+            .new_page("about:blank")
+            .await
+            .unwrap();
+        let _ = page.goto(format!("{}/internal/page", server.uri())).await;
+        assert!(asked_for(&server, "/").await.is_empty());
+        let public = server.uri().replace("127.0.0.1", "localhost");
+        let _ = page.goto(format!("{public}/public/page")).await;
+        assert!(!asked_for(&server, "/public/page").await.is_empty());
+
+        Arc::get_mut(&mut renderer.inner).unwrap()._egress = None;
+        let _ = page.goto(format!("{public}/public/unproxied")).await;
+        assert!(asked_for(&server, "/public/unproxied").await.is_empty());
+        renderer.close().await;
+    }
+
+    /// [`CAPTURE_DOCUMENT`] in the page's main world, as the Lightpanda
+    /// renderer runs it: a page's `toJSON` has no part in it.
+    #[tokio::test]
+    async fn capture_expression_survives_to_json_in_the_main_world() {
+        let Some(renderer) = test_renderer(1).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let page = renderer
+            .inner
+            .browser
+            .new_page("about:blank")
+            .await
+            .unwrap();
+        page.evaluate(
+            "Array.prototype.toJSON = String.prototype.toJSON = () => 'broken';\
+             document.body.innerHTML = '<p>one\\ntwo</p>'",
+        )
+        .await
+        .unwrap();
+        let value: String = page
+            .evaluate(CAPTURE_DOCUMENT)
+            .await
+            .unwrap()
+            .into_value()
+            .unwrap();
+        assert_eq!(
+            parse_captured_document(&value).unwrap(),
+            (
+                "about:blank".to_string(),
+                "<html><head></head><body><p>one\ntwo</p></body></html>".to_string(),
+                Some("text/html".to_string())
+            )
+        );
+        renderer.close().await;
+    }
+
+    #[test]
+    fn a_value_that_is_no_capture_is_an_error() {
+        assert!(parse_captured_document("").is_err());
+        assert!(parse_captured_document("https://example.com/\ntext/html").is_err());
+        assert_eq!(
+            parse_captured_document("https://example.com/\n\n").unwrap(),
+            ("https://example.com/".to_string(), String::new(), None)
+        );
+    }
 
     #[test]
     fn document_status_accepts_only_http_codes() {

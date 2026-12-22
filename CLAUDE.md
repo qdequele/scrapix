@@ -488,12 +488,41 @@ finalizing, to absorb ordinary event-arrival jitter. A job with **zero crawled
 pages** is marked `Failed` rather than `Completed`. A job that stops making
 progress for `JOB_STALL_TIMEOUT_SECS` (default `1800`) is finalized as
 `FailStalled`; **stalled jobs are billed** for the pages they did crawl.
+Hosted, a running crawl reports its pages every 60 s and the rest at its end
+(`bins/scrapix-api/src/crawl_spend.rs`: the reports are kept in
+`jobs.accounting`, key `usage`, persisted before they are recorded in the
+outbox), and its project is checked again every 30 s: `can_spend: false`
+fails the project's running crawls (reason `insufficient_balance`,
+`project_budget_exhausted` or `project_inactive`), billed for their pages. A
+used-up balance only counts once it was refused at every check for 90 s
+(`BALANCE_GRACE`), the time of an auto top-up; a budget counts at once, an
+unknown or inactive project the second time in a row. A Lab that does not
+answer stops nothing.
 `Replace`-strategy stale-document cleanup only runs after true completion, and
 never deletes a document whose page returned `304` in this job. It is scoped
 to the crawl (`crates/scrapix-core/src/crawl_scope.rs`): it deletes
 `_crawl_scope = <id of the start URLs> AND _crawl_job_id != <job>`, plus
 documents without `_crawl_scope` (pre-scope) whose `url` lies under a start
-URL, so crawls sharing an index never delete each other's documents.
+URL, so crawls sharing an index never delete each other's documents. It
+deletes only what the run is sure of (`JobAccounting::stale_pages`,
+`StalePages`): pages that failed for another reason than 404/410 keep their
+documents and those below their URL. Only 404/410 pages are removed when a
+page failed for a reason that may pass (429, 5xx, timeout, network, bot
+protection: it may be the only one that links to others), when a sitemap was
+not read whole (`SitemapPublished.incomplete`), when more than 1 page in 10 is
+refused at every crawl (401, 403, too large), or when the new documents cannot
+be verified in Meilisearch (failed tasks, too few documents). Nothing is
+deleted when another crawl of the same scope into the same index overlapped
+the job (`JobAccounting.overlapped`, set on both by
+`mark_overlapping_runs`; one that starts during the cleanup stops it): the job
+completes at once, without waiting for the index or a cleanup slot. A paused
+run counts as overlapping, and the warning names it. The cleanup also stops as
+soon as its job is cancelled, paused or otherwise over (`cleanup_stop`, asked
+before each of its requests), so a run started right after is safe. A job that
+kept documents completes with a warning. Each other Replace job is finalized in its own
+task (at most 64 at once, 2 per project, one per Meilisearch URL and index,
+15 min deadline), so it never holds the completion loop; shutdown stops them
+and the restarted engine finalizes those jobs again.
 
 - `DELETE /job/{id}` cancels a pending, running or paused job: it stops the
   frontier and every worker for that job and bills the pages crawled so far.
@@ -713,7 +742,7 @@ and `scrapix-core::billing` are gone): it reports raw units in
 `usage.recorded` events (incl. `feature_pages`, counted by the permanent
 `bins/scrapix-api/src/usage_units.rs`) and enforces the plan `limits` the
 Lab returns. `bins/scrapix-api/src/billing.rs` is only the balance
-pre-check (`can_spend`). The engine sends no price (the pre-v2 `credits`
+pre-check (`can_spend`); `crawl_spend.rs` checks running crawls. The engine sends no price (the pre-v2 `credits`
 field and `legacy_credits.rs` are gone): the Lab prices the units.
 `provider_cost_micro_usd` is 0: the engine knows token counts, not
 provider prices. **AI is not charged by Scrapix**: hosted LLM calls (`/scrape`
@@ -755,7 +784,7 @@ GROUP BY date ORDER BY date;
 | `KAFKA_BROKERS` | Kafka/Redpanda broker addresses |
 | `MEILISEARCH_URL` | Meilisearch server URL (API: ignored in hosted mode, warned; tenants use their Lab-registered targets) |
 | `MEILISEARCH_API_KEY` | Meilisearch API key |
-| `REDIS_URL` | Redis/DragonflyDB URL |
+| `REDIS_URL` | Redis/DragonflyDB URL (frontier store, politeness, incremental crawls). Crawler and content workers must share it for incremental crawls: the crawler keeps the page history per tenant, destination and URL, the content worker records the pages Meilisearch accepted, and a page is answered from its history (304) only when its documents are still in the index |
 | `CLICKHOUSE_URL` | ClickHouse HTTP URL (enables analytics API) |
 | `CLICKHOUSE_DATABASE` | ClickHouse database name (default: scrapix) |
 | `CLICKHOUSE_USER` | ClickHouse username |
@@ -786,6 +815,8 @@ GROUP BY date ORDER BY date;
 | `KAFKA_LINGER_MS` | Every service with a Kafka producer: producer `linger.ms`, `0` to `1000` (default `0`: send immediately). A send waits for its delivery report, so each publish stage costs at least one linger. An invalid value refuses to start |
 | `DOMAIN_SPACING_CREDIT_MS` | Frontier: how much of the time lost between a request becoming due and the dispatch pass is given back to a domain paced by its adaptive delay (default `100`; `0` = strict spacing). Never applies to a delay set by the job, by robots.txt, or of 1 s or more |
 | `FLUSH_INTERVAL_MS` | Content worker: milliseconds between periodic Meilisearch flushes (default `1000`, minimum `50`); a request is also cut at `BATCH_SIZE` documents or 20 MiB |
+| `MEILISEARCH_OUTAGE_TIMEOUT_SECS` | Content worker: how long a destination Meilisearch may go without answering a document batch (answered reads do not count) before the pages waiting for it fail (default `900`; keep it under `JOB_STALL_TIMEOUT_SECS`) |
+| `SPOOL_DIR` / `SPOOL_MAX_MB` | Content worker: where, and how much of, the pages that do not fit in memory (128 MB for all destinations, as JSON, until Meilisearch accepts them) wait on disk for their Meilisearch, un-acked (`bins/scrapix-worker-content/src/spool.rs`; defaults: the temp directory, `2048`, `0` = never on disk; in memory and on disk, one destination takes at most half of what the others leave, `room.rs`). The directory must be writable (checked once at startup) and should not be a `tmpfs`. Without room there, pages wait on the topic `scrapix.pages.waiting` (read by the worker itself, group `<KAFKA_GROUP_ID>-waiting`; the raw topic instead when it cannot be written, and in `scrapix all`), never failed before the outage timeout; a page is processed (AI, OCR) once: its room is reserved before, and `in_hand.rs` keeps a worker from processing its copies |
 | `OCR_MAX_PAGES_PER_DOCUMENT` / `OCR_DAILY_PAGE_BUDGET` | OCR cost controls (defaults `50` / `1000` per account per UTC day, `0` = unlimited) |
 
 `BLOOM_CAPACITY`/`BLOOM_FP_RATE` on the frontier are now deprecated and

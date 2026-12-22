@@ -41,13 +41,14 @@ export KAFKA_BROKERS=localhost:19092
 
 ## Topics
 
-Scrapix uses 8 Kafka topics. They are automatically created by the topic initialization job in Docker Compose, or you can create them manually:
+Scrapix uses 9 Kafka topics. They are automatically created by the topic initialization job in Docker Compose, or you can create them manually:
 
 ```bash
 # Using rpk (Redpanda CLI)
 rpk topic create scrapix.urls.frontier -p 12 -r 1
 rpk topic create scrapix.urls.processing -p 12 -r 1
 rpk topic create scrapix.pages.raw -p 6 -r 1
+rpk topic create scrapix.pages.waiting -p 6 -r 1
 rpk topic create scrapix.documents -p 6 -r 1
 rpk topic create scrapix.events -p 3 -r 1
 rpk topic create scrapix.dlq.urls -p 3 -r 1
@@ -69,6 +70,7 @@ rpk topic create scrapix.crawl.history -p 6 -r 1
 | `scrapix.urls.frontier` | 12 | URLs submitted for crawling |
 | `scrapix.urls.processing` | 12 | URLs ready to fetch (dispatched by frontier) |
 | `scrapix.pages.raw` | 6 | Raw HTML from crawler workers |
+| `scrapix.pages.waiting` | 6 | Raw pages whose Meilisearch does not keep up, read by the content workers (group `<KAFKA_GROUP_ID>-waiting`) |
 | `scrapix.documents` | 6 | Processed documents |
 | `scrapix.events` | 3 | Monitoring events (crawl stats, errors) |
 | `scrapix.dlq.urls` | 3 | Dead letter queue for failed messages |

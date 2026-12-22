@@ -17,8 +17,11 @@ use scraper::Html;
 pub const MAX_DOM_DEPTH: usize = 256;
 
 /// Parse a page, with its nesting bounded to [`MAX_DOM_DEPTH`].
+///
+/// The source is bounded first ([`crate::nesting`]): parsing itself costs
+/// the number of tags times their nesting.
 pub fn parse_html_document(html: &str) -> Html {
-    let mut document = Html::parse_document(html);
+    let mut document = Html::parse_document(&crate::nesting::bound_nesting(html));
     bound_depth(&mut document);
     document
 }
