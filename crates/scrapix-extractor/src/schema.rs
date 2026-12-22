@@ -141,7 +141,7 @@ impl SchemaExtractor {
     /// Extract all schema data from an HTML document
     #[instrument(skip(self, html), level = "debug")]
     pub fn extract(&self, html: &str) -> Result<ExtractedSchema, SchemaError> {
-        let document = Html::parse_document(html);
+        let document = scrapix_parser::parse_html_document(html);
         self.extract_from_dom(&document)
     }
 

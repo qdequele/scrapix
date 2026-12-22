@@ -1073,6 +1073,56 @@ impl AppState {
         self.publish_control(job_id, JobAction::Finish);
     }
 
+    /// One pass of the completion loop. It serves every job of every
+    /// tenant, so a panic in one step is contained: the job being finalized
+    /// is failed (it would panic again on each pass) and the loop goes on.
+    async fn completion_pass(&self) {
+        let decisions = survive_panic("completion decisions", async {
+            self.completion_decisions(std::time::Instant::now())
+        })
+        .await
+        .unwrap_or_default();
+        for (job_id, decision) in decisions {
+            let finalized = survive_panic(
+                &job_id,
+                self.finalize_job(&job_id, decision, std::time::Instant::now()),
+            )
+            .await;
+            if finalized.is_none() {
+                survive_panic(&job_id, async { self.fail_after_panic(&job_id) }).await;
+            }
+        }
+        survive_panic("job self-healing", async {
+            self.heal_silent_running(std::time::Instant::now())
+        })
+        .await;
+    }
+
+    /// End a job whose finalization panicked. Nothing is charged, as for any
+    /// other failure on the engine's side.
+    fn fail_after_panic(&self, job_id: &str) {
+        let Some(job) = self.get_job(job_id) else {
+            return;
+        };
+        let event = CrawlEvent::JobFailed {
+            job_id: job_id.to_string(),
+            account_id: job.project_id.clone(),
+            error: "Internal error while completing the job".to_string(),
+            timestamp: chrono::Utc::now().timestamp_millis(),
+        };
+        let context = TerminalContext {
+            failure: Some(lab_events::JobFailure::Other),
+            ..Default::default()
+        };
+        if self
+            .process_event_charging(job_id, &event, None, context)
+            .applied
+        {
+            self.broadcast_event(job_id, event);
+            self.publish_control(job_id, JobAction::Finish);
+        }
+    }
+
     /// Self-heal (R-22): a pipeline event for a job whose API status is
     /// Cancelled, Completed/Failed, or Paused for longer than
     /// `PAUSE_HEAL_GRACE` means some service missed (or never got) the
@@ -2476,6 +2526,19 @@ struct CleanupOutcome {
     documents_failed: Option<u64>,
 }
 
+/// Run `step`, turning a panic into `None` and an error log (the panic
+/// message itself goes to stderr through the panic hook).
+async fn survive_panic<T>(what: &str, step: impl std::future::Future<Output = T>) -> Option<T> {
+    use futures::FutureExt as _;
+    match std::panic::AssertUnwindSafe(step).catch_unwind().await {
+        Ok(value) => Some(value),
+        Err(_) => {
+            error!(step = %what, "Panic in the job completion loop, contained");
+            None
+        }
+    }
+}
+
 async fn replace_cleanup(job: &JobState, documents_indexed: u64) -> Result<CleanupOutcome, String> {
     let Some(ref replace_url) = job.swap_meilisearch_url else {
         return Ok(CleanupOutcome {
@@ -2487,20 +2550,11 @@ async fn replace_cleanup(job: &JobState, documents_indexed: u64) -> Result<Clean
     let job_id = &job.job_id;
     let index_uid = &job.index_uid;
 
-    let key_preview = ms_key
-        .map(|k| {
-            if k.len() > 8 {
-                format!("{}...", &k[..8])
-            } else {
-                k.to_string()
-            }
-        })
-        .unwrap_or_else(|| "(none)".to_string());
     info!(
         job_id = %job_id,
         index = %index_uid,
         meilisearch_url = %replace_url,
-        api_key_prefix = %key_preview,
+        has_api_key = ms_key.is_some_and(|k| !k.is_empty()),
         "Deleting stale documents before completing Replace job"
     );
 
@@ -3639,7 +3693,7 @@ fn preprocess_html<'a>(
     if include_selectors.is_empty() && exclude_selectors.is_empty() {
         return std::borrow::Cow::Borrowed(html);
     }
-    let document = scraper::Html::parse_document(html);
+    let document = scrapix_parser::parse_html_document(html);
     preprocess_document(html, document, include_selectors, exclude_selectors).0
 }
 
@@ -3661,7 +3715,7 @@ fn preprocess_document<'a>(
     include_selectors: &[String],
     exclude_selectors: &[String],
 ) -> (std::borrow::Cow<'a, str>, Option<scraper::Html>) {
-    use scraper::{ElementRef, Html, Selector};
+    use scraper::{ElementRef, Selector};
     use std::borrow::Cow;
 
     // Step 1: If include_selectors are specified, collect matching elements' HTML
@@ -3688,7 +3742,7 @@ fn preprocess_document<'a>(
         if exclude_selectors.is_empty() {
             return (Cow::Owned(included), None);
         }
-        let document = Html::parse_document(&included);
+        let document = scrapix_parser::parse_html_document(&included);
         (Cow::Owned(included), document)
     };
 
@@ -3813,7 +3867,7 @@ fn run_html_stage(input: HtmlStageInput) -> HtmlStageOutput {
         || (wants(ScrapeFormat::Content) && only_main_content);
 
     let original_dom = (has_selectors || wants_page_extraction || wants_content_dom)
-        .then(|| Html::parse_document(&input.html));
+        .then(|| scrapix_parser::parse_html_document(&input.html));
 
     // Metadata and schema.org data describe the whole page (its <head>,
     // its JSON-LD scripts), so they come from the original HTML: the
@@ -3847,7 +3901,7 @@ fn run_html_stage(input: HtmlStageInput) -> HtmlStageOutput {
         dom => (Cow::Borrowed(input.html.as_str()), dom),
     };
     let processed_dom = if wants_content_dom {
-        Some(processed_dom.unwrap_or_else(|| Html::parse_document(&processed_html)))
+        Some(processed_dom.unwrap_or_else(|| scrapix_parser::parse_html_document(&processed_html)))
     } else {
         None
     };
@@ -4994,6 +5048,8 @@ pub(crate) fn validate_crawl_config(config: &mut CrawlConfig) -> Result<(), ApiE
             "validation_error",
         )
     })?;
+    check_meilisearch_api_key(&config.meilisearch.api_key)
+        .map_err(|msg| ApiError::new(format!("meilisearch.api_key: {msg}"), "validation_error"))?;
     if let Some(ref proxy) = config.proxy {
         validate_proxy_config(proxy)
             .map_err(|msg| ApiError::new(format!("proxy: {msg}"), "validation_error"))?;
@@ -5009,6 +5065,20 @@ pub(crate) fn validate_crawl_config(config: &mut CrawlConfig) -> Result<(), ApiE
             .map_err(|msg| ApiError::new(format!("webhooks: {msg}"), "validation_error"))?;
     }
     Ok(())
+}
+
+/// A Meilisearch key goes in an `Authorization` header: printable ASCII
+/// only. The message never repeats the key.
+fn check_meilisearch_api_key(api_key: &str) -> Result<(), String> {
+    if api_key.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        Ok(())
+    } else {
+        Err(
+            "must contain only printable ASCII characters (check for a line break or an \
+             accented character pasted with the key)"
+                .to_string(),
+        )
+    }
 }
 
 /// `url` is an absolute `http`/`https` URL with a host.
@@ -8086,14 +8156,7 @@ pub async fn run_with_bus(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    let decisions =
-                        completion_state.completion_decisions(std::time::Instant::now());
-                    for (job_id, decision) in decisions {
-                        completion_state
-                            .finalize_job(&job_id, decision, std::time::Instant::now())
-                            .await;
-                    }
-                    completion_state.heal_silent_running(std::time::Instant::now());
+                    completion_state.completion_pass().await;
                 }
                 _ = completion_shutdown_rx.changed() => {
                     info!("Job completion loop shutting down");
@@ -8928,6 +8991,29 @@ mod tests {
 
     fn crawl_config(v: serde_json::Value) -> CrawlConfig {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn validate_rejects_a_meilisearch_key_that_is_not_a_header_value() {
+        let config = |key: &str| {
+            crawl_config(serde_json::json!({
+                "start_urls": ["https://a.test"], "index_uid": "a",
+                "meilisearch": { "url": "http://m.test", "api_key": key }
+            }))
+        };
+        for bad in ["aaaaaaa\u{e9}1234", "abcdefgh\n", "a\u{0}b", "a\tb"] {
+            let err = validate_crawl_config(&mut config(bad)).err().unwrap();
+            assert_eq!(err.code, "validation_error");
+            assert!(
+                err.error.starts_with("meilisearch.api_key: "),
+                "{}",
+                err.error
+            );
+            assert!(!err.error.contains(bad), "the key is not repeated");
+        }
+        for good in ["", "masterKey", "a b-_~!$/+="] {
+            assert!(validate_crawl_config(&mut config(good)).is_ok(), "{good}");
+        }
     }
 
     #[test]
@@ -10554,6 +10640,47 @@ mod lifecycle_tests {
         let d = &state.diagnostics;
         assert_eq!(d.job_bills_requested.load(Ordering::Relaxed), 1);
         assert_eq!(emails(&state), 1);
+    }
+
+    #[tokio::test]
+    async fn a_job_stored_with_a_malformed_key_fails_and_the_others_complete() {
+        let bus = ChannelBus::new();
+        let state = test_state(&bus);
+        for id in ["bad", "good"] {
+            running_job(&state, id, 1);
+            for e in [progress(id, 1, 1, 0), crawled(id, "m1"), indexed(id, "m1")] {
+                state.process_event(id, &e);
+            }
+        }
+        {
+            let mut jobs = state.crawl.jobs.write();
+            let bad = jobs.get_mut("bad").unwrap();
+            bad.swap_meilisearch_url = Some("http://127.0.0.1:1".into());
+            bad.swap_meilisearch_api_key = Some("aaaaaaa\u{e9}1234".into());
+        }
+        // Start the balanced streaks in the past, so the grace is over.
+        let past = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        state.completion_decisions(past);
+
+        state.completion_pass().await;
+
+        assert_eq!(state.get_job("bad").unwrap().status, JobStatus::Failed);
+        assert_eq!(state.get_job("good").unwrap().status, JobStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_finalization_fails_its_job_only() {
+        let bus = ChannelBus::new();
+        let state = test_state(&bus);
+        running_job(&state, "j1", 1);
+
+        let outcome = survive_panic("j1", async { panic!("boom") }).await;
+        assert_eq!(outcome, None::<()>);
+        assert_eq!(survive_panic("next", async { 7 }).await, Some(7));
+
+        state.fail_after_panic("j1");
+        assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Failed);
+        assert!(state.completion_decisions(Instant::now()).is_empty());
     }
 
     #[tokio::test]

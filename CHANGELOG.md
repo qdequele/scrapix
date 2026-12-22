@@ -44,8 +44,27 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   contract v2 transition release) and `legacy_credits.rs` is gone: the Lab
   prices the raw units.
 
+### Fixed
+
+- **Tables nested in tables stay readable in Markdown.** A table that
+  contains another table is page layout: its cells are now written as blocks
+  and the tables inside it as tables, instead of one row that repeated the
+  inner text. Other tables are unchanged. A `<li>` outside any list no longer
+  indents the whole page. Pages with either are rewritten once at their next
+  crawl.
+
 ### Security
 
+- **A page can no longer stop the engine by nesting its HTML.** About 10,000
+  nested tags overflowed the stack and aborted the API or the content worker.
+  What a page nests deeper than 256 levels is now flattened, its text kept.
+  Nested tables could also grow a small page into gigabytes of Markdown; each
+  part of a page is now written once.
+- **A malformed `meilisearch.api_key` can no longer stop job completion.** A
+  key with a line break or a non-ASCII character is refused at job creation
+  (`400 validation_error`), and a job already stored with one fails on its
+  own. A panic while completing a job now fails that job only. The start of
+  the key is no longer written to the logs.
 - **Hosted crawls only write to the team's own Meilisearch instances.** A
   crawl's `meilisearch.url` that is not one of the account's instances in
   the Lab is now refused (`400 validation_error`) even with a

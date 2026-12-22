@@ -393,6 +393,23 @@ pub struct MeilisearchStorage {
     configured: parking_lot::Mutex<HashMap<u64, std::sync::Arc<tokio::sync::OnceCell<()>>>>,
 }
 
+/// A Meilisearch client. The SDK unwraps the `Authorization` header it
+/// builds from the key, so a key that cannot be a header value (a line
+/// break, an accent) panics there: refused here instead.
+fn new_client(url: &str, api_key: Option<&str>) -> Result<Client> {
+    let fits_a_header = |key: &str| {
+        key.bytes()
+            .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+    };
+    if !api_key.is_none_or(fits_a_header) {
+        // `Meilisearch auth:` is what the API reads as a key problem.
+        return Err(ScrapixError::Storage(
+            "Meilisearch auth: the API key has characters an HTTP header cannot carry".to_string(),
+        ));
+    }
+    Client::new(url, api_key).map_err(|e| ScrapixError::Storage(e.to_string()))
+}
+
 impl MeilisearchStorage {
     /// Create a new Meilisearch storage client and initialize the default
     /// index (created if missing, base settings applied).
@@ -407,7 +424,7 @@ impl MeilisearchStorage {
     /// [`configure_index`](Self::configure_index), which honors per-job
     /// `keep_settings`.
     pub fn connect(config: MeilisearchConfig) -> Result<Self> {
-        let client = Client::new(&config.url, config.api_key.as_deref()).map_err(|e| {
+        let client = new_client(&config.url, config.api_key.as_deref()).map_err(|e| {
             ScrapixError::Storage(format!("Failed to create Meilisearch client: {}", e))
         })?;
         let index = client.index(&config.index_uid);
@@ -1092,7 +1109,7 @@ impl MeilisearchStorage {
         target_index: &str,
         temp_index: &str,
     ) -> Result<()> {
-        let client = Client::new(meilisearch_url, api_key).map_err(|e| {
+        let client = new_client(meilisearch_url, api_key).map_err(|e| {
             ScrapixError::Storage(format!(
                 "Failed to create Meilisearch client for swap: {}",
                 e
@@ -1172,7 +1189,7 @@ impl MeilisearchStorage {
         job_id: &str,
         scope: &CrawlScope,
     ) -> Result<()> {
-        let client = Client::new(meilisearch_url, api_key).map_err(|e| {
+        let client = new_client(meilisearch_url, api_key).map_err(|e| {
             ScrapixError::Storage(format!(
                 "Failed to create Meilisearch client for stale cleanup: {}",
                 e,
@@ -1322,7 +1339,7 @@ impl MeilisearchStorage {
         api_key: Option<&str>,
         index_uid: &str,
     ) -> Result<()> {
-        let client = Client::new(meilisearch_url, api_key).map_err(|e| {
+        let client = new_client(meilisearch_url, api_key).map_err(|e| {
             ScrapixError::Storage(format!(
                 "Failed to create Meilisearch client for cleanup: {}",
                 e
@@ -1362,7 +1379,7 @@ impl MeilisearchStorage {
         index_uid: &str,
         job_id: &str,
     ) -> Option<u64> {
-        let client = Client::new(meilisearch_url, api_key).ok()?;
+        let client = new_client(meilisearch_url, api_key).ok()?;
         let index = client.index(index_uid);
         let filter = job_documents_filter(job_id);
         let mut query = DocumentsQuery::new(&index);
@@ -1396,7 +1413,7 @@ impl MeilisearchStorage {
         const FAILED_TASK_PAGES: usize = 20;
         const LOGGED_TASKS: usize = 20;
 
-        let client = Client::new(meilisearch_url, api_key).ok()?;
+        let client = new_client(meilisearch_url, api_key).ok()?;
         let mut failed = FailedTasks::default();
         let mut from = None;
         let mut logged = 0usize;
@@ -1604,6 +1621,22 @@ impl MeilisearchStorageBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SDK panics on such a key.
+    #[test]
+    fn a_key_that_is_not_a_header_value_is_an_error() {
+        for bad in ["abc\n", "aaaaaaa\u{e9}1234", "a\u{0}"] {
+            let result = MeilisearchStorageBuilder::new("http://127.0.0.1:1", "docs")
+                .api_key(bad)
+                .connect();
+            let error = result.err().expect("must be refused").to_string();
+            assert!(error.contains("Meilisearch auth:"), "{error}");
+        }
+        assert!(MeilisearchStorageBuilder::new("http://127.0.0.1:1", "docs")
+            .api_key("masterKey")
+            .connect()
+            .is_ok());
+    }
 
     fn task(status: &str, kind: &str, details: serde_json::Value) -> meilisearch_sdk::tasks::Task {
         let mut t = serde_json::json!({

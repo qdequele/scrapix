@@ -260,7 +260,7 @@ impl SelectorExtractor {
     /// Extract values from HTML
     #[instrument(skip(self, html), level = "debug")]
     pub fn extract(&self, html: &str) -> Result<ExtractedSelectors, SelectorError> {
-        let document = Html::parse_document(html);
+        let document = scrapix_parser::parse_html_document(html);
         self.extract_from_dom(&document)
     }
 

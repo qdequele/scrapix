@@ -47,6 +47,7 @@
 //! ```
 
 pub mod document;
+pub mod dom;
 pub mod html;
 pub mod language;
 pub mod markdown;
@@ -60,6 +61,7 @@ pub use document::{
     build_document, detect_kind, parse_document, DocumentDispatch, DocumentKind, DocumentParser,
     ParseOptions, ParsedDocument,
 };
+pub use dom::{parse_html_document, MAX_DOM_DEPTH};
 pub use html::{HtmlParseOptions, HtmlParser, HtmlParserBuilder, HtmlParserConfig};
 pub use language::{
     detect_language, detect_language_info, detect_language_sampled, detect_language_with_threshold,

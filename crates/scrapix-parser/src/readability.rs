@@ -114,7 +114,7 @@ pub fn extract_content(html: &str) -> String {
 
 /// Extract main content with custom configuration
 pub fn extract_content_with_config(html: &str, config: &ReadabilityConfig) -> String {
-    let document = Html::parse_document(html);
+    let document = crate::dom::parse_html_document(html);
     extract_content_from_dom(&document, config)
 }
 

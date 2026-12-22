@@ -686,9 +686,32 @@ fn excerpt(page: &str) -> String {
     format!("{:?} ({} bytes)", &page[..end], page.len())
 }
 
+/// Pages whose conversion changed on purpose: nested tables (their output
+/// grew exponentially with the nesting) and a `<li>` outside any list
+/// (html2md indented the whole page for it).
+fn changed_on_purpose(page: &str) -> bool {
+    let select = |css: &str| scraper::Selector::parse(css).unwrap();
+    let dom = |html: &str| scraper::Html::parse_document(html);
+    let stripped = strip_tags(Cow::Borrowed(page), 0..NON_CONTENT_TAGS).into_owned();
+    let main = strip_tags(Cow::Borrowed(page), 0..STRIPPED_TAGS.len()).into_owned();
+    [dom(&stripped), dom(&main)].iter().any(|dom| {
+        dom.select(&select("table table")).next().is_some()
+            || dom.select(&select("li")).any(|li| {
+                !li.ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .any(|a| matches!(a.value().name(), "ul" | "ol" | "menu"))
+            })
+    })
+}
+
 #[test]
 fn public_entry_points_match_the_legacy_implementation() {
-    let pages = corpus();
+    let mut pages = corpus();
+    let all = pages.len();
+    pages.retain(|page| !changed_on_purpose(page));
+    let changed = all - pages.len();
+    eprintln!("{changed} of {all} pages changed on purpose");
+    assert!(changed * 10 < all, "{changed} of {all} pages left out");
     let configs = [
         MarkdownConfig::default(),
         MarkdownConfig {

@@ -5589,6 +5589,7 @@ dependencies = [
  "regex",
  "scraper",
  "scrapix-core",
+ "scrapix-parser",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

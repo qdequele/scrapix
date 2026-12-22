@@ -134,7 +134,7 @@ impl HtmlParser {
         let mut doc = Document::new(&page.final_url, domain);
 
         // Parse HTML
-        let html = Html::parse_document(&page.html);
+        let html = crate::dom::parse_html_document(&page.html);
 
         // Extract title
         doc.title = self.extract_title(&html);
@@ -308,7 +308,7 @@ impl HtmlParser {
             Err(_) => return vec![],
         };
 
-        let html = Html::parse_document(&page.html);
+        let html = crate::dom::parse_html_document(&page.html);
         let mut links = Vec::new();
 
         for element in html.select(&self.link_selector) {
