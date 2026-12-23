@@ -13,10 +13,12 @@
 //! | `{p}:pol:d:{domain}` | hash | `last_ms` (virtual last request: the last grant's time, or up to the spacing credit earlier), `real_ms` (time of the last grant by this script; the real last grant is `max(real_ms, last_ms)`), `delay_ms` (adaptive), `robots_ms` (Crawl-delay, absent when none), `robots_checked` (`1` once robots.txt was fetched), `errors`, `pause_until` |
 //! | `{p}:pol:f:{domain}` | zset | in-flight slots: member = token, score = expiry ms |
 //! | `{p}:pol:j:{job_id}` | zset | the job's in-flight slots, same encoding |
+//! | `{p}:pol:b:{job_id}:{domain}` | hash | the job's own backoff on the domain (absent: none): `delay_ms`, `last_ms`, `pause_until`, `errors` |
 //!
 //! Expired slots (lost feedback) are dropped by `ZREMRANGEBYSCORE` before
 //! every check. Domain hashes expire a day after their last use; the zsets
-//! after `2 × slot_ttl`. Only commands supported by Redis 7 and DragonflyDB
+//! after `2 × slot_ttl`; a job's backoff an hour after its last use, or a
+//! minute after its pause. Only commands supported by Redis 7 and DragonflyDB
 //! are used, and every key is declared in `KEYS`.
 //!
 //! ## Mixed versions
@@ -37,6 +39,9 @@
 //!   only while no adaptive-only job shares it. Old instances never burst.
 //!
 //! Either way a domain's long-run rate stays at most `1 / delay`.
+//!
+//! An instance older than the jobs' own backoffs ignores them, and slows
+//! the whole domain for what a job received through its proxies.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -49,7 +54,7 @@ use scrapix_core::{Result, ScrapixError};
 
 use crate::politeness::{
     Acquire, FetchReport, FetchSignal, Grants, PolitenessConfig, PolitenessStore, SlotRequest,
-    SlotsRequest,
+    SlotsRequest, BACKOFF_TTL,
 };
 
 /// Idle domain state is forgotten after a day.
@@ -57,12 +62,12 @@ const DOMAIN_STATE_TTL_MS: u64 = 86_400_000;
 /// Window of [`RedisPoliteness::tracked_domain_count`].
 const RECENT_DOMAIN_WINDOW: Duration = Duration::from_secs(600);
 
-/// `KEYS`: domain hash, domain zset, job zset.
+/// `KEYS`: domain hash, domain zset, job zset, the job's backoff hash.
 /// `ARGV`: now, concurrent_per_domain, job cap (0 = none), default delay,
 /// floor, max delay, job min delay, rps delay, respect robots (0/1), default
 /// crawl delay (`0` unless the job set no explicit delay/rate), robots
 /// multiplier, spacing credit ms, slot ttl ms, state ttl ms, strict spacing
-/// ms, then one token per wanted slot.
+/// ms, backoff ttl ms, then one token per wanted slot.
 /// Returns `{status, ms, granted}`: `granted` slots were taken (for the
 /// first `granted` tokens), and one more request would get `status`: `0`
 /// (a slot, only when every token was granted), `1` (wait `ms`: the delay
@@ -79,13 +84,20 @@ const RECENT_DOMAIN_WINDOW: Duration = Duration::from_secs(600);
 /// (`now` for a domain never requested) and `real_ms = now`. So one call
 /// grants at most `1 + floor(credit / delay)` slots (one when spacing is
 /// strict), and never more than the domain and the job have free.
+///
+/// A job with a backoff of its own also waits for its pause, and for its
+/// delay since its own last grant.
 const ACQUIRE_LUA: &str = r#"
 local now = tonumber(ARGV[1])
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
 local h = redis.call('HMGET', KEYS[1], 'last_ms', 'delay_ms', 'robots_ms', 'pause_until', 'robots_checked', 'real_ms')
 local pause = tonumber(h[4]) or 0
-if pause > now then return {1, pause - now, 0} end
+local b = redis.call('HMGET', KEYS[4], 'delay_ms', 'last_ms', 'pause_until')
+local held = math.max(pause, tonumber(b[3]) or 0)
+if held > now then return {1, held - now, 0} end
+local own = tonumber(b[1]) or 0
+local own_last = tonumber(b[2]) or 0
 local floor = tonumber(ARGV[5])
 local cap = math.max(tonumber(ARGV[6]), floor)
 local exp = math.max(tonumber(ARGV[7]), tonumber(ARGV[8]))
@@ -106,7 +118,7 @@ local jobcap = tonumber(ARGV[3])
 local dom_n = redis.call('ZCARD', KEYS[2])
 local job_n = redis.call('ZCARD', KEYS[3])
 local ttl = tonumber(ARGV[13])
-local want = #ARGV - 15
+local want = #ARGV - 16
 local last = tonumber(h[1])
 local real = last
 if last then real = math.max(tonumber(h[6]) or last, last) end
@@ -116,19 +128,20 @@ local ms = 0
 while true do
   if jobcap > 0 and job_n >= jobcap then status = -2 break end
   if dom_n >= domcap then status = -1 break end
-  if last then
-    local wait = math.max(eff - (now - last), gap - (now - real))
-    if wait > 0 then
-      status = 1
-      ms = wait
-      break
-    end
+  local wait = 0
+  if last then wait = math.max(eff - (now - last), gap - (now - real)) end
+  if own > 0 then wait = math.max(wait, own - (now - own_last)) end
+  if wait > 0 then
+    status = 1
+    ms = wait
+    break
   end
   if granted >= want then break end
   if last then last = math.max(last + eff, now - credit, pause) else last = now end
   real = now
+  own_last = now
   granted = granted + 1
-  local token = ARGV[15 + granted]
+  local token = ARGV[16 + granted]
   redis.call('ZADD', KEYS[2], now + ttl, token)
   redis.call('ZADD', KEYS[3], now + ttl, token)
   dom_n = dom_n + 1
@@ -139,20 +152,26 @@ if granted > 0 then
   redis.call('PEXPIRE', KEYS[1], ARGV[14])
   redis.call('PEXPIRE', KEYS[2], 2 * ttl)
   redis.call('PEXPIRE', KEYS[3], 2 * ttl)
+  if own > 0 then
+    redis.call('HSET', KEYS[4], 'last_ms', own_last)
+    redis.call('PEXPIRE', KEYS[4], ARGV[16])
+  end
 end
 return {status, ms, granted}
 "#;
 
-/// `KEYS`: domain hash, domain zset, job zset.
+/// `KEYS`: domain hash, domain zset, job zset, the job's backoff hash.
 /// `ARGV`: token, signal (ok|rate|error|none), crawl delay ms (`""` = none),
 /// retry-until ms since epoch (`""` = none), now, default delay, max delay,
 /// state ttl, robots checked (0/1), fetch ms (`""` = none),
-/// concurrent_per_domain, floor.
+/// concurrent_per_domain, floor, proxied (0/1), rendered (0/1), backoff ttl.
 /// On success the delay follows [`crate::politeness::adapt_on_success`].
 /// Error/success accounting only applies when the slot was still held
 /// (duplicate or expired feedback only updates robots and Retry-After).
 /// A rate limit or an error also drops the spacing credit banked so far
-/// (`last_ms` is raised to `now - delay`).
+/// (`last_ms` is raised to `now - delay`). What was received through the
+/// job's own proxies counts in its backoff hash instead (see
+/// [`crate::politeness`], "Proxied and rendered fetches").
 const REPORT_LUA: &str = r#"
 local owned = redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('ZREM', KEYS[3], ARGV[1])
@@ -165,8 +184,10 @@ local errors = tonumber(h[2]) or 0
 local pause = tonumber(h[3]) or 0
 local sig = ARGV[2]
 if owned == 0 then sig = 'none' end
+local proxied = ARGV[13] == '1'
 if sig == 'ok' then
   errors = 0
+  local before = delay
   if ARGV[10] ~= '' then
     local floor = tonumber(ARGV[12])
     local target = math.floor(tonumber(ARGV[10]) / tonumber(ARGV[11]))
@@ -175,14 +196,40 @@ if sig == 'ok' then
     delay = halfway
     delay = math.min(math.max(delay, floor), math.max(maxd, floor))
   elseif delay > base then delay = math.max(math.floor(delay * 0.9), base) end
-elseif sig == 'rate' or sig == 'error' then
+  if proxied or ARGV[14] == '1' then delay = math.min(delay, before) end
+elseif not proxied and (sig == 'rate' or sig == 'error') then
   errors = errors + 1
   if sig == 'rate' or errors >= 3 then delay = math.min(math.floor(delay * 1.5), maxd) end
   if errors >= 10 then pause = math.max(pause, now + maxd) end
   local last = tonumber(redis.call('HGET', KEYS[1], 'last_ms'))
   if last and last < now - delay then redis.call('HSET', KEYS[1], 'last_ms', now - delay) end
 end
-if ARGV[4] ~= '' then pause = math.max(pause, tonumber(ARGV[4])) end
+if proxied then
+  local b = redis.call('HMGET', KEYS[4], 'delay_ms', 'last_ms', 'pause_until', 'errors')
+  local own = tonumber(b[1]) or 0
+  local own_last = tonumber(b[2]) or now
+  local own_pause = tonumber(b[3]) or 0
+  local own_errors = tonumber(b[4]) or 0
+  if sig == 'ok' then
+    own_errors = 0
+    own = math.floor(own * 9 / 10)
+    if own <= delay then own = 0 end
+  elseif sig == 'rate' or sig == 'error' then
+    own_errors = own_errors + 1
+    if sig == 'rate' or own_errors >= 3 then
+      own = math.min(math.floor(math.max(own, delay) * 1.5), maxd)
+      own_last = now
+    end
+    if own_errors >= 10 then own_pause = math.max(own_pause, now + maxd) end
+  end
+  if ARGV[4] ~= '' then own_pause = math.max(own_pause, tonumber(ARGV[4])) end
+  if own > 0 or own_errors > 0 or own_pause > now then
+    redis.call('HSET', KEYS[4], 'delay_ms', own, 'last_ms', own_last, 'pause_until', own_pause, 'errors', own_errors)
+    redis.call('PEXPIRE', KEYS[4], math.max(tonumber(ARGV[15]), own_pause - now + 60000))
+  else
+    redis.call('DEL', KEYS[4])
+  end
+elseif ARGV[4] ~= '' then pause = math.max(pause, tonumber(ARGV[4])) end
 redis.call('HSET', KEYS[1], 'delay_ms', delay, 'errors', errors, 'pause_until', pause)
 if ARGV[3] ~= '' then
   redis.call('HSET', KEYS[1], 'robots_ms', ARGV[3], 'robots_checked', 1)
@@ -240,6 +287,10 @@ impl RedisPoliteness {
         format!("{}:pol:j:{}", self.prefix, job_id)
     }
 
+    fn backoff_key(&self, job_id: &str, domain: &str) -> String {
+        format!("{}:pol:b:{}:{}", self.prefix, job_id, domain)
+    }
+
     /// [`PolitenessStore::try_acquire_many`] at a given time, in ms since
     /// the epoch (tests drive the clock).
     #[doc(hidden)]
@@ -264,6 +315,7 @@ impl RedisPoliteness {
         call.key(self.domain_key(req.domain))
             .key(self.flight_key(req.domain))
             .key(self.job_key(req.job_id))
+            .key(self.backoff_key(req.job_id, req.domain))
             .arg(now_ms)
             .arg(c.concurrent_per_domain)
             .arg(l.max_in_flight.unwrap_or(0))
@@ -278,7 +330,8 @@ impl RedisPoliteness {
             .arg(c.spacing_credit_ms)
             .arg(c.slot_ttl.as_millis() as u64)
             .arg(DOMAIN_STATE_TTL_MS)
-            .arg(c.strict_spacing_ms);
+            .arg(c.strict_spacing_ms)
+            .arg(BACKOFF_TTL.as_millis() as u64);
         for token in req.tokens {
             call.arg(token.as_str());
         }
@@ -314,6 +367,8 @@ impl RedisPoliteness {
             r.robots_checked,
             r.retry_until_ms,
             r.fetch_ms,
+            r.proxied,
+            r.rendered,
             now_ms,
         )
         .await
@@ -330,6 +385,8 @@ impl RedisPoliteness {
         robots_checked: bool,
         retry_until_ms: Option<i64>,
         fetch_ms: Option<u64>,
+        proxied: bool,
+        rendered: bool,
         now_ms: i64,
     ) -> Result<()> {
         let c = &self.config;
@@ -339,6 +396,7 @@ impl RedisPoliteness {
             .key(self.domain_key(domain))
             .key(self.flight_key(domain))
             .key(self.job_key(job_id))
+            .key(self.backoff_key(job_id, domain))
             .arg(token)
             .arg(signal)
             .arg(crawl_delay_ms.map(|v| v.to_string()).unwrap_or_default())
@@ -351,6 +409,9 @@ impl RedisPoliteness {
             .arg(fetch_ms.map(|v| v.to_string()).unwrap_or_default())
             .arg(c.concurrent_per_domain.max(1))
             .arg(c.min_delay_ms.min(c.default_delay_ms))
+            .arg(if proxied { "1" } else { "0" })
+            .arg(if rendered { "1" } else { "0" })
+            .arg(BACKOFF_TTL.as_millis() as u64)
             .invoke_async(&mut conn)
             .await
             .map_err(storage_err)?;
@@ -389,6 +450,8 @@ impl PolitenessStore for RedisPoliteness {
             false,
             None,
             None,
+            false,
+            false,
             now_ms(),
         )
         .await

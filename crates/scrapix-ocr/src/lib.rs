@@ -28,7 +28,7 @@ pub mod engine;
 pub mod error;
 pub mod raster;
 
-pub use backend::{OcrBackend, TesseractOcr, VisionLlmOcr};
+pub use backend::{OcrBackend, PageText, TesseractOcr, VisionLlmOcr};
 pub use budget::{MemoryOcrBudget, OcrBudget, RedisOcrBudget};
 pub use cache::{MemoryOcrCache, OcrCache, RedisOcrCache};
 pub use engine::{OcrEngine, OcrReport, OcrRequest, OcrSettings};

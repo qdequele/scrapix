@@ -905,20 +905,7 @@ impl ClickHouseStorage {
 
         let events = self
             .client
-            .query(&format!(
-                r#"
-                SELECT
-                    job_id, account_id, event_type, url, status_code,
-                    content_length, duration_ms, error, retry_count,
-                    document_id, urls_count, source_url, reason,
-                    domain, wait_ms, timestamp
-                FROM {}
-                WHERE job_id = ? {}
-                ORDER BY timestamp ASC
-                LIMIT ? OFFSET ?
-                "#,
-                table, type_filter
-            ))
+            .query(&page_events_query(&table, &type_filter))
             .bind(job_id)
             .bind(limit)
             .bind(offset)
@@ -1591,9 +1578,41 @@ fn bind_account(
     }
 }
 
+/// Columns of [`PageEvent`] before `timestamp`, in its field order.
+const PAGE_EVENT_COLUMNS: &str = "job_id, account_id, event_type, url, status_code, \
+     content_length, duration_ms, error, retry_count, document_id, urls_count, \
+     source_url, reason, domain, wait_ms";
+
+/// One page of a job's events (binds: job id, limit, offset). `timestamp`
+/// counts whole seconds, and ClickHouse returns ties in any order: every other
+/// column breaks them, so that pages neither overlap nor skip an event.
+fn page_events_query(table: &str, type_filter: &str) -> String {
+    format!(
+        "SELECT {PAGE_EVENT_COLUMNS}, timestamp FROM {table} \
+         WHERE job_id = ? {type_filter} \
+         ORDER BY timestamp, {PAGE_EVENT_COLUMNS} \
+         LIMIT ? OFFSET ?"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_events_have_a_total_order() {
+        use clickhouse::Row;
+        let query = page_events_query("t", "");
+        let (select, order) = query.split_once("ORDER BY ").unwrap();
+        let order = order.split_once(" LIMIT").unwrap().0;
+        let order: Vec<&str> = order.split(", ").collect();
+        assert_eq!(order[0], "timestamp");
+        for column in PageEvent::COLUMN_NAMES {
+            assert!(order.contains(column), "{column} can tie");
+        }
+        let columns = PageEvent::COLUMN_NAMES.join(", ");
+        assert!(select.starts_with(&format!("SELECT {columns} FROM t ")));
+    }
 
     #[test]
     fn test_config_default() {

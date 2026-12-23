@@ -113,7 +113,11 @@ Scrapix producers use these defaults:
 The Scrapix Kubernetes manifests include a Redpanda StatefulSet:
 
 - **Local:** 1 replica, 1Gi storage
-- **Production:** 3 replicas, 100Gi storage, anti-affinity rules, 4 CPU / 8Gi memory per broker
+- **Production:** 1 replica, 100Gi storage, up to 4 CPU / 8Gi memory
+
+The StatefulSet is a single broker: raising its `replicas` starts separate
+clusters behind one name, not a bigger one. For a replicated broker, use the
+Redpanda Helm chart or one of the managed services below.
 
 ## Managed Alternatives
 

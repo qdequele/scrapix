@@ -85,7 +85,7 @@ az containerapp create \
   --target-port 8080 \
   --ingress external \
   --min-replicas 1 \
-  --max-replicas 5 \
+  --max-replicas 1 \
   --cpu 1.0 \
   --memory 2.0Gi \
   --env-vars \
@@ -101,17 +101,17 @@ APP_URL=$(az containerapp show --name scrapix --resource-group scrapix-rg --quer
 curl https://$APP_URL/health
 ```
 
-## Scaling Rules
+## Scaling
 
-Container Apps supports HTTP-based scaling:
+Keep `--max-replicas 1`: the single binary holds its jobs in memory, so a
+second replica does not know the first one's jobs. Scale it vertically:
 
 ```bash
 az containerapp update \
   --name scrapix \
   --resource-group scrapix-rg \
-  --scale-rule-name http-scaler \
-  --scale-rule-type http \
-  --scale-rule-http-concurrency 50
+  --cpu 2.0 \
+  --memory 4.0Gi
 ```
 
 ## Distributed Mode with Event Hubs

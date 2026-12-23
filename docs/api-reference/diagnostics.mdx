@@ -73,7 +73,7 @@ The response also says which browser-based features this server can run:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `browser_available` | boolean | The API has a browser: `render_js`, `mobile`, `actions` and the `screenshot` format on `/scrape`, `/batch/scrape`, `/map` and `/extract`. Without one they answer `503 render_js_unavailable`. |
+| `browser_available` | boolean | The API has a browser: `render_js`, `mobile`, `actions` and the `screenshot` format on `/scrape`, `/batch/scrape`, `/map` and `/extract`. Without one they answer `503 render_js_unavailable`. Also `false` while a browser that crashed is being restarted: requests then wait for it, and fail with `502 fetch_error` if it takes too long. |
 | `crawl_browser_available` | boolean or `null` | The crawlers can render pages (`crawler_type: "browser"`). `null` means unknown (separately deployed crawlers: browser crawls are accepted). `false` means `POST /crawl` refuses browser crawls with `503 render_js_unavailable`. Set with `CRAWL_BROWSER_AVAILABLE`; `scrapix all` sets it from `BROWSER_RENDER`. |
 
 ### Status Values

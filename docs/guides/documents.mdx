@@ -168,6 +168,24 @@ Pages beyond the cap or the budget are reported as `pages_capped` and stay
 flagged. **Cache hits make no gateway call**: re-crawling or re-uploading the same
 document never pays twice for the same page.
 
+A page too dense for the vision model's output limit is asked again once with
+a larger limit. If it is still cut, its text is kept, the page stays in
+`pages_needing_ocr` when it was there, and `ocr.warning` says so. A page the
+model answers without any text because it was cut, or with no content at all,
+is reported in `pages_failed`. The result of such pages is kept for 7 days
+(or `OCR_CACHE_TTL_DAYS` when shorter): until then, processing the document
+again does not read them again. When an error stopped the second reading,
+nothing is kept. Each reading counts as one page in the daily budget, whatever
+its number of calls. Scrapix does not bill pages read in part or blank pages,
+but vision calls use AI tokens.
+
+An incremental crawl (`index_strategy: update` with `REDIS_URL` set) does not
+process a file again while its server answers that it has not changed
+(`304 Not Modified`). Its pages that were cut, failed or capped then stay as
+they are, even after those 7 days. To have them read again, run the crawl with
+`index_strategy: replace`, which fetches every file in full (and deletes the
+documents of pages that no longer exist).
+
 ## Crawling documents
 
 ```json

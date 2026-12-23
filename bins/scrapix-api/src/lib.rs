@@ -65,6 +65,7 @@ pub(crate) mod lab_client {
     #[cfg(test)]
     pub(crate) use scrapix_lab::{testing, AiTarget, Timing};
 }
+pub(crate) mod job_streams;
 pub(crate) mod lab_events;
 pub(crate) mod lab_sink;
 pub mod meili;
@@ -86,24 +87,16 @@ mod scrape_pipeline_tests;
 mod scrape_tests;
 
 use axum::{
-    extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        Extension, Path, Query, State,
-    },
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        IntoResponse, Response,
-    },
+    response::{IntoResponse, Response},
     Json,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use clap::Parser;
-use futures::{stream::Stream, SinkExt, StreamExt as FuturesStreamExt};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{debug, error, info, warn};
 
@@ -494,6 +487,9 @@ struct AppState {
     /// (true when a job store is configured; turned off for the process if
     /// the `accounting` column turns out to be missing, see `finish_flush`).
     accounting_persisted: std::sync::atomic::AtomicBool,
+    /// Turned to `true` by the shutdown signal: background tasks stop, and so
+    /// do the requests that would otherwise hold their connection open.
+    shutdown: tokio::sync::watch::Sender<bool>,
     /// Set on shutdown (unblocks a `settle_ack` waiting at the cap).
     shutting_down: std::sync::atomic::AtomicBool,
     /// Ordered `JobControl` queue: one drainer task publishes the controls
@@ -655,6 +651,7 @@ impl AppState {
             ocr: None,
             lab: None,
             accounting_persisted: std::sync::atomic::AtomicBool::new(job_store.is_some()),
+            shutdown: tokio::sync::watch::Sender::new(false),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             control_tx,
             control_rx: parking_lot::Mutex::new(Some(control_rx)),
@@ -724,12 +721,18 @@ impl AppState {
     /// they already reported. The per-page seen-sets are not persisted, so
     /// redelivered events after a restart are not deduplicated against
     /// pre-restart ones. Returns how many jobs have an accounting.
-    async fn recover_accounting(&self, store: &dyn job_store::JobStore) -> usize {
-        let persisted: HashMap<String, serde_json::Value> = store
-            .load_active_job_accounting()
-            .await
-            .into_iter()
-            .collect();
+    async fn recover_accounting(
+        &self,
+        store: &dyn job_store::JobStore,
+    ) -> Result<usize, job_store::StoreError> {
+        let persisted: HashMap<String, serde_json::Value> = job_store::read_at_startup(
+            "the jobs' accounting",
+            &job_store::STARTUP_RETRY_DELAYS,
+            || store.load_active_job_accounting(),
+        )
+        .await?
+        .into_iter()
+        .collect();
         let restored = {
             let jobs = self.crawl.jobs.read();
             let mut accs = self.crawl.accounting.write();
@@ -752,7 +755,7 @@ impl AppState {
         for (job_id, accounting) in &persisted {
             self.restore_usage(job_id, accounting);
         }
-        restored
+        Ok(restored)
     }
 
     /// The unfinished crawls of the same start URLs into the same index as
@@ -1000,18 +1003,25 @@ impl AppState {
             .push(event);
     }
 
-    /// An account's pending/running jobs, for the concurrent-job quota: the
-    /// store's active rows, minus those this process already knows are
-    /// terminal (their terminal write may still be owed, e.g. waiting for
-    /// its Lab events to be recorded, so the row still reads active).
+    /// An account's pending/running jobs, for the concurrent-job quota:
+    /// those this process holds, whether stored or not, and the store's
+    /// other active rows. Memory wins: the row of a job that just ended or
+    /// was just paused may still read active (its write is owed).
     pub(crate) async fn active_job_count(&self, account_id: &str) -> i64 {
-        let Some(ref store) = self.job_store else {
-            return 0;
+        let mut ids: HashSet<String> = match self.job_store {
+            Some(ref store) => match store.active_job_ids(account_id).await {
+                Ok(ids) => ids.into_iter().collect(),
+                Err(e) => {
+                    warn!(error = %e, "Failed to read active jobs, counting those in memory");
+                    HashSet::new()
+                }
+            },
+            None => HashSet::new(),
         };
-        let mut ids = store.active_job_ids(account_id).await.unwrap_or_default();
         {
             let jobs = self.crawl.jobs.read();
-            ids.retain(|id| !jobs.get(id).is_some_and(|j| is_terminal(&j.status)));
+            ids.retain(|id| jobs.get(id).is_none_or(is_active));
+            ids.extend(active_jobs_of(&jobs, account_id).map(|j| j.job_id.clone()));
         }
         // Also terminal: evicted from memory with the write still owed.
         let owed = self.crawl.terminal_pending.read();
@@ -1244,11 +1254,10 @@ impl AppState {
             },
         };
 
-        // R-20: a stalled job still pays for the pages it crawled (the old
-        // idle detector completed, and so billed, such jobs). A Replace
-        // cleanup failure is not charged beyond what the job reported while
-        // it ran. Charged by process_event, before the terminal write.
-        context.failed_charge = (decision == Finalize::FailStalled).then(|| PageCharge::from(&acc));
+        // R-20: a job that fails still pays for the pages it crawled, as a
+        // cancelled one does: stalled, or complete but for its Replace
+        // cleanup. Charged by process_event, before the terminal write.
+        context.failed_charge = Some(PageCharge::from(&acc));
 
         info!(job_id = %job_id, ?decision, "Finalizing job from work accounting");
         // The terminal transition is atomic in process_event: if the job was
@@ -1646,6 +1655,16 @@ impl AppState {
         // no longer apply a JobCompleted/JobFailed (`transition_terminal`),
         // and the shared lifecycle id dedupes it in the outbox anyway.
         if self.is_pipeline_job(job_id) {
+            let accounted = self
+                .crawl
+                .accounting
+                .read()
+                .get(job_id)
+                .map(AccountedCounters::from);
+            if let Some(totals) = CrawlTotals::of_stopped(&snapshot, accounted.as_ref()) {
+                let project = snapshot.project_id.as_deref();
+                self.record_crawl_request(job_id, project, Some(&snapshot), totals);
+            }
             self.request_job_event(
                 job_id,
                 lab_events::LabEvent::job_cancelled,
@@ -1665,23 +1684,19 @@ impl AppState {
         self.crawl.paused_since.lock().remove(job_id);
         self.write_terminal(snapshot.clone());
         self.publish_control(job_id, JobAction::Cancel);
-        // Cancellation doesn't flow through the pipeline's CrawlEvent
-        // stream (nothing publishes one for a cancel), so it's the one
-        // terminal transition `process_event_at` never sees. Fire a
-        // synthetic `JobFailed { error: "cancelled" }` directly so
-        // `crawl_failed` webhook subscribers still hear about it — chosen
-        // over adding a dedicated `crawl.cancelled` WebhookEvent to avoid a
-        // config schema change (see webhooks.rs module docs).
-        self.webhook_dispatcher.enqueue(
-            &snapshot.webhooks,
-            job_id,
-            &CrawlEvent::JobFailed {
-                job_id: job_id.to_string(),
-                account_id: snapshot.project_id.clone(),
-                error: "cancelled".to_string(),
-                timestamp: chrono::Utc::now().timestamp_millis(),
-            },
-        );
+        // The pipeline publishes no event for a cancel, so `process_event_at`
+        // never sees this transition: tell the `crawl_failed` webhooks and
+        // the followers here. The broadcast reaches followers only, it
+        // delivers, bills and records nothing.
+        if let Some(event) = job_streams::terminal_event(&snapshot) {
+            self.webhook_dispatcher.enqueue(
+                &snapshot.webhooks,
+                snapshot.project_id.as_deref(),
+                job_id,
+                &event,
+            );
+            self.broadcast_event(job_id, event);
+        }
         info!(
             job_id = %job_id,
             pages_billed = pages_http + pages_browser,
@@ -1694,7 +1709,12 @@ impl AppState {
     /// pages still finish and report), and the completion loop neither
     /// finalizes nor stall-fails it while paused.
     fn pause(&self, job_id: &str) -> Result<JobState, ControlError> {
-        let snapshot = self.transition_status(job_id, JobStatus::Running, JobStatus::Paused)?;
+        let snapshot = transition_status(
+            &mut self.crawl.jobs.write(),
+            job_id,
+            JobStatus::Running,
+            JobStatus::Paused,
+        )?;
         self.crawl
             .paused_since
             .lock()
@@ -1708,8 +1728,19 @@ impl AppState {
 
     /// Resume a Paused job, restarting its stall clock (the time spent
     /// paused is not a stall).
-    fn resume(&self, job_id: &str) -> Result<JobState, ControlError> {
-        let snapshot = self.transition_status(job_id, JobStatus::Paused, JobStatus::Running)?;
+    ///
+    /// `ctx` is the hosted caller, held to its plan's concurrent-job limit
+    /// here too, under the jobs lock: `preflight` alone would let jobs
+    /// resumed at the same time pass it together.
+    fn resume(&self, job_id: &str, ctx: Option<&AccountContext>) -> Result<JobState, ApiError> {
+        let snapshot = {
+            let mut jobs = self.crawl.jobs.write();
+            if let Some(ctx) = ctx {
+                let active = active_jobs_of(&jobs, &ctx.project_id).count() as i64;
+                engine_jobs::enforce_limits(ctx, active, engine_jobs::PlanCheck::RESUME)?;
+            }
+            transition_status(&mut jobs, job_id, JobStatus::Paused, JobStatus::Running)?
+        };
         self.crawl.paused_since.lock().remove(job_id);
         self.crawl
             .job_last_activity
@@ -1720,23 +1751,6 @@ impl AppState {
         self.publish_control(job_id, JobAction::Resume);
         info!(job_id = %job_id, "Job resumed");
         Ok(snapshot)
-    }
-
-    /// Atomic `from` → `to` status change (`Conflict` with the current
-    /// status otherwise).
-    fn transition_status(
-        &self,
-        job_id: &str,
-        from: JobStatus,
-        to: JobStatus,
-    ) -> Result<JobState, ControlError> {
-        let mut jobs = self.crawl.jobs.write();
-        let j = jobs.get_mut(job_id).ok_or(ControlError::NotFound)?;
-        if j.status != from {
-            return Err(ControlError::Conflict(j.status.clone()));
-        }
-        j.status = to;
-        Ok(j.clone())
     }
 
     /// Charge a finished job for its crawled pages, less those it already
@@ -1762,6 +1776,59 @@ impl AppState {
             .pages_billed
             .fetch_add(charge.pages(), std::sync::atomic::Ordering::Relaxed);
         self.settle_usage(job_id, account_id, Some(charge));
+    }
+
+    /// Persist a finished crawl to request_events: one row per crawl,
+    /// however it ended.
+    fn record_crawl_request(
+        &self,
+        job_id: &str,
+        project_id: Option<&str>,
+        job: Option<&JobState>,
+        totals: CrawlTotals,
+    ) {
+        let Some(batcher) = self.analytics.request_batcher.clone() else {
+            return;
+        };
+        let pages_fetched = totals.pages_crawled.saturating_add(totals.pages_failed);
+        let url = job
+            .and_then(|j| j.start_urls.first().cloned())
+            .unwrap_or_default();
+        let has_ai = totals.pages_ai > 0;
+        let row = ClickHouseRequestEvent {
+            account_id: project_id.unwrap_or_default().to_string(),
+            api_key_id: job.and_then(|j| j.api_key_id.clone()).unwrap_or_default(),
+            job_id: job_id.to_string(),
+            operation: "crawl".to_string(),
+            domain: extract_domain(&url).unwrap_or_default(),
+            url,
+            // A success row carrying the real counts, even for a crawl that
+            // failed or was cancelled: analytics count its failed pages as
+            // failures, not all of its pages.
+            status_code: 200,
+            duration_ms: u32::try_from(totals.duration_secs.saturating_mul(1000))
+                .unwrap_or(u32::MAX),
+            content_length: totals.bytes_downloaded,
+            error: String::new(),
+            js_rendered: totals.pages_browser > 0,
+            ai_summary: has_ai,
+            ai_extraction: has_ai,
+            ai_prompt_tokens: 0,
+            ai_completion_tokens: 0,
+            ai_model: String::new(),
+            urls_found: 0,
+            pages_fetched: u32::try_from(pages_fetched).unwrap_or(u32::MAX),
+            search_query: String::new(),
+            results_count: 0,
+            ocr_pages: u32::try_from(totals.pages_ocr).unwrap_or(u32::MAX),
+            pages_failed: u32::try_from(totals.pages_failed).unwrap_or(u32::MAX),
+            timestamp: time::OffsetDateTime::now_utc(),
+        };
+        tokio::spawn(async move {
+            if let Err(e) = batcher.add(row).await {
+                debug!(error = %e, "Failed to add crawl request event to ClickHouse");
+            }
+        });
     }
 
     /// Atomically apply the state change of a terminal event: check and set
@@ -2082,6 +2149,29 @@ impl AppState {
         self.finish_flush(batch, accounting, &failed_terminal);
     }
 
+    /// Flush the ClickHouse batchers, then the dirty job counters and the
+    /// accounting to the job store (which releases the acks they cover).
+    async fn flush_all(&self) {
+        if let Some(ref b) = self.analytics.request_batcher {
+            if let Err(e) = b.flush().await {
+                warn!(error = %e, "Failed to flush ClickHouse request batcher");
+            }
+        }
+        if let Some(ref b) = self.analytics.ai_usage_batcher {
+            if let Err(e) = b.flush().await {
+                warn!(error = %e, "Failed to flush ClickHouse AI usage batcher");
+            }
+        }
+        if let Some(ref b) = self.analytics.job_event_batcher {
+            if let Err(e) = b.flush().await {
+                warn!(error = %e, "Failed to flush ClickHouse job event batcher");
+            }
+        }
+        if let Some(ref store) = self.job_store {
+            self.flush_to_db(store.as_ref()).await;
+        }
+    }
+
     /// Process an event (not from the events topic) and update job state.
     fn process_event(&self, job_id: &str, event: &CrawlEvent) -> EventOutcome {
         self.process_event_at(job_id, event, None)
@@ -2131,7 +2221,9 @@ impl AppState {
         // `on_terminal` below) so webhook delivery still sees this job's
         // subscriptions even after its accounting/activity tracking is
         // freed (SCR-72).
-        let webhook_hooks_from_terminal = terminal_snapshot.as_ref().map(|j| j.webhooks.clone());
+        let webhook_hooks_from_terminal = terminal_snapshot
+            .as_ref()
+            .map(|j| (j.webhooks.clone(), j.project_id.clone()));
 
         // A pipeline event for a job the API has stopped (or paused a while
         // ago) means the pipeline missed that control: re-publish it (R-22).
@@ -2246,80 +2338,46 @@ impl AppState {
             CrawlEvent::JobCompleted { .. } | CrawlEvent::JobFailed { .. }
         ) || self.is_pipeline_job(job_id);
 
-        // Persist crawl completion to request_events (1 row per crawl job at completion)
-        if let (Some(batcher), true) = (&self.analytics.request_batcher, pipeline_terminal) {
-            if let CrawlEvent::JobCompleted {
-                account_id,
-                pages_crawled,
-                bytes_downloaded,
-                duration_secs,
-                errors,
-                ..
-            } = event
-            {
-                // Look up the job to get the start URL and api_key_id. Note:
-                // js_rendered/AI flags below come from delivered-page
-                // accounting, not from this config lookup (D4/R4).
-                let (url, domain, job_api_key_id) = {
-                    let jobs = self.crawl.jobs.read();
-                    jobs.get(job_id)
-                        .map(|j| {
-                            let url = j.start_urls.first().cloned().unwrap_or_default();
-                            let domain = extract_domain(&url).unwrap_or_default();
-                            let api_key_id = j.api_key_id.clone().unwrap_or_default();
-                            (url, domain, api_key_id)
-                        })
-                        .unwrap_or_default()
-                };
-
-                // D4/R4: bill and report what was actually delivered, not
-                // what the job's config merely enabled. Falls back to
-                // treating all pages as plain HTTP/no-AI if the accounting
-                // entry was already freed (shouldn't happen: `accounted` is
-                // captured above, before `on_terminal` runs).
-                let (pages_browser, pages_ai, pages_ocr) = accounted
-                    .as_ref()
-                    .map(|c| (c.pages_browser, c.pages_ai, c.pages_ocr))
-                    .unwrap_or((0, 0, 0));
-                let is_js_rendered = pages_browser > 0;
-                let has_ai = pages_ai > 0;
-
-                let ch_event = ClickHouseRequestEvent {
-                    account_id: account_id.clone().unwrap_or_default(),
-                    api_key_id: job_api_key_id,
-                    job_id: job_id.to_string(),
-                    operation: "crawl".to_string(),
-                    url,
-                    domain,
-                    // One row per finished crawl: a success row carrying the
-                    // real counts, so analytics count its failed pages, not
-                    // all of its pages, as failures.
-                    status_code: 200,
-                    duration_ms: (*duration_secs * 1000) as u32,
-                    content_length: *bytes_downloaded,
-                    error: String::new(),
-                    js_rendered: is_js_rendered,
-                    ai_summary: has_ai,
-                    ai_extraction: has_ai,
-                    ai_prompt_tokens: 0,
-                    ai_completion_tokens: 0,
-                    ai_model: String::new(),
-                    urls_found: 0,
-                    pages_fetched: u32::try_from(pages_crawled.saturating_add(*errors))
-                        .unwrap_or(u32::MAX),
-                    search_query: String::new(),
-                    results_count: 0,
-                    ocr_pages: u32::try_from(pages_ocr).unwrap_or(u32::MAX),
-                    pages_failed: u32::try_from(*errors).unwrap_or(u32::MAX),
-                    timestamp: time::OffsetDateTime::now_utc(),
-                };
-                let batcher = batcher.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = batcher.add(ch_event).await {
-                        debug!(error = %e, "Failed to add crawl request event to ClickHouse");
-                    }
-                });
+        // D4/R4: the flags and counts of the row are what was actually
+        // delivered (`accounted`, captured above before `on_terminal` frees
+        // it), not what the job's config merely enabled.
+        let (pages_browser, pages_ai, pages_ocr) = accounted
+            .as_ref()
+            .map(|c| (c.pages_browser, c.pages_ai, c.pages_ocr))
+            .unwrap_or((0, 0, 0));
+        match (event, terminal_snapshot.as_ref()) {
+            _ if !pipeline_terminal => {}
+            (
+                CrawlEvent::JobCompleted {
+                    account_id,
+                    pages_crawled,
+                    bytes_downloaded,
+                    duration_secs,
+                    errors,
+                    ..
+                },
+                job,
+            ) => self.record_crawl_request(
+                job_id,
+                account_id.as_deref(),
+                job,
+                CrawlTotals {
+                    pages_crawled: *pages_crawled,
+                    pages_failed: *errors,
+                    bytes_downloaded: *bytes_downloaded,
+                    duration_secs: *duration_secs,
+                    pages_browser,
+                    pages_ai,
+                    pages_ocr,
+                },
+            ),
+            (CrawlEvent::JobFailed { .. }, Some(job)) => {
+                if let Some(totals) = CrawlTotals::of_stopped(job, accounted.as_ref()) {
+                    let project = job.project_id.as_deref();
+                    self.record_crawl_request(job_id, project, Some(job), totals);
+                }
             }
+            _ => {}
         }
 
         match event {
@@ -2473,8 +2531,8 @@ impl AppState {
                     .map(|j| (j.pages_crawled, j.project_id.clone(), j.index_uid.clone()))
                     .unwrap_or((0, None, String::new()));
 
-                // The charge of a stalled or stopped job, only when this
-                // event is the one that made the job terminal.
+                // The charge of a failed job, only when this event is the
+                // one that made the job terminal.
                 if let (Some(c), Some(_)) = (failed_charge, terminal_snapshot.as_ref()) {
                     self.bill_job(job_id, account_id.as_ref(), c);
                 }
@@ -2535,22 +2593,52 @@ impl AppState {
         // (its accounting/activity tracking is freed by `on_terminal`
         // above, but the snapshot was taken before that), falling back to
         // the live in-memory job otherwise.
-        let hooks = webhook_hooks_from_terminal
+        let (hooks, project) = webhook_hooks_from_terminal
             .or_else(|| {
                 self.crawl
                     .jobs
                     .read()
                     .get(job_id)
-                    .map(|j| j.webhooks.clone())
+                    .map(|j| (j.webhooks.clone(), j.project_id.clone()))
             })
             .unwrap_or_default();
-        self.webhook_dispatcher.enqueue(&hooks, job_id, event);
+        self.webhook_dispatcher
+            .enqueue(&hooks, project.as_deref(), job_id, event);
 
         EventOutcome {
             applied: true,
             accounting_touched,
         }
     }
+}
+
+/// The pending/running jobs of `project_id` in memory.
+fn active_jobs_of<'a>(
+    jobs: &'a HashMap<String, JobState>,
+    project_id: &'a str,
+) -> impl Iterator<Item = &'a JobState> {
+    jobs.values()
+        .filter(move |j| is_active(j) && j.project_id.as_deref() == Some(project_id))
+}
+
+fn is_active(job: &JobState) -> bool {
+    matches!(job.status, JobStatus::Pending | JobStatus::Running)
+}
+
+/// Atomic `from` → `to` status change (`Conflict` with the current status
+/// otherwise).
+fn transition_status(
+    jobs: &mut HashMap<String, JobState>,
+    job_id: &str,
+    from: JobStatus,
+    to: JobStatus,
+) -> Result<JobState, ControlError> {
+    let j = jobs.get_mut(job_id).ok_or(ControlError::NotFound)?;
+    if j.status != from {
+        return Err(ControlError::Conflict(j.status.clone()));
+    }
+    j.status = to;
+    Ok(j.clone())
 }
 
 /// Why a cancel / pause / resume request was refused.
@@ -2621,7 +2709,7 @@ fn job_cancelled_payload(
 /// event itself (other callers pass the default).
 #[derive(Debug, Clone, Default)]
 struct TerminalContext {
-    /// The charge of a stalled or stopped job (`JobFailed` only).
+    /// The charge of a job that crawled pages (`JobFailed` only).
     failed_charge: Option<PageCharge>,
     /// Why the job failed (`JobFailed` only), for the `job.failed` reason.
     failure: Option<lab_events::JobFailure>,
@@ -2759,6 +2847,37 @@ impl From<&JobAccounting> for AccountedCounters {
             pages_ocr: acc.pages_ocr,
             ai_usage: acc.ai_usage,
         }
+    }
+}
+
+/// What a finished crawl did, for its `request_events` row.
+struct CrawlTotals {
+    pages_crawled: u64,
+    pages_failed: u64,
+    bytes_downloaded: u64,
+    duration_secs: u64,
+    pages_browser: u64,
+    pages_ai: u64,
+    pages_ocr: u64,
+}
+
+impl CrawlTotals {
+    /// The totals of a crawl that failed or was cancelled, `None` when it
+    /// fetched no page.
+    fn of_stopped(job: &JobState, accounted: Option<&AccountedCounters>) -> Option<Self> {
+        let (crawled, failed, bytes) = accounted
+            .map_or((job.pages_crawled, job.errors, job.bytes_downloaded), |c| {
+                (c.pages_crawled_ok, c.pages_failed, c.bytes_downloaded)
+            });
+        (crawled > 0 || failed > 0).then(|| Self {
+            pages_crawled: crawled,
+            pages_failed: failed,
+            bytes_downloaded: bytes,
+            duration_secs: job.duration_seconds().unwrap_or(0).max(0) as u64,
+            pages_browser: accounted.map_or(0, |c| c.pages_browser),
+            pages_ai: accounted.map_or(0, |c| c.pages_ai),
+            pages_ocr: accounted.map_or(0, |c| c.pages_ocr),
+        })
     }
 }
 
@@ -2928,9 +3047,19 @@ async fn verify_and_delete(
         has_api_key = ms_key.is_some_and(|k| !k.is_empty()),
         "Checking the new documents before completing Replace job"
     );
-    MeilisearchStorage::prepare_stale_cleanup(replace_url, ms_key, index_uid)
+    let settled = MeilisearchStorage::prepare_stale_cleanup(replace_url, ms_key, index_uid)
         .await
         .map_err(failure)?;
+    if !settled {
+        let warning = "Replace: the documents of earlier runs were kept, because Meilisearch is \
+                       still indexing the documents of this crawl";
+        warn!(job_id = %job_id, index = %index_uid, warning = %warning, "Keeping documents of earlier runs");
+        return Ok(CleanupOutcome {
+            documents_indexed,
+            documents_failed: None,
+            warning: Some(warning.to_string()),
+        });
+    }
 
     // The accounted count is pages Meilisearch accepted (enqueued); a
     // task can still fail afterwards. Lower it to the documents this job
@@ -3316,6 +3445,9 @@ impl IntoResponse for ApiError {
             "conflict" => StatusCode::CONFLICT,
             "insufficient_credits" => StatusCode::PAYMENT_REQUIRED,
             "action_error" => StatusCode::UNPROCESSABLE_ENTITY,
+            // Not a 5xx: a client or proxy may repeat those, and start the
+            // crawl again.
+            "job_failed" => StatusCode::UNPROCESSABLE_ENTITY,
             "spend_limit_exceeded" => StatusCode::FORBIDDEN,
             "service_unavailable" | "render_js_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             "forbidden" => StatusCode::FORBIDDEN,
@@ -3466,9 +3598,12 @@ struct JobStatusResponse {
 }
 
 impl From<JobState> for JobStatusResponse {
-    fn from(job: JobState) -> Self {
+    fn from(mut job: JobState) -> Self {
         let duration_seconds = job.duration_seconds();
         let job_type = job_kind::JobKind::of(&job);
+        if let (job_kind::JobKind::BatchScrape, Some(config)) = (job_type, &mut job.config) {
+            batch::redact_stored_config(config);
+        }
         // A finished job has nothing left to estimate.
         let eta_seconds = job.eta_seconds.filter(|_| !is_terminal(&job.status));
         Self {
@@ -3900,9 +4035,11 @@ struct ScrapeResponse {
 /// Results of the /scrape `actions`
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 struct ScrapeActionsResult {
+    // Kept as text: many small values take a hundred times more once parsed.
     /// Values of the `execute_javascript` actions, in order (JSON
     /// round-tripped; `undefined` is `null`)
-    javascript_returns: Vec<serde_json::Value>,
+    #[schema(value_type = Vec<serde_json::Value>)]
+    javascript_returns: Vec<Box<serde_json::value::RawValue>>,
 }
 
 /// AI enrichment results
@@ -4085,7 +4222,10 @@ async fn health_services(State(state): State<Arc<AppState>>) -> Json<ServiceHeal
 
     Json(ServiceHealthResponse {
         services,
-        browser_available: state.browser_renderer.is_some(),
+        browser_available: state
+            .browser_renderer
+            .as_ref()
+            .is_some_and(|browser| browser.is_available()),
         crawl_browser_available: state.crawl_browser,
     })
 }
@@ -4786,11 +4926,9 @@ pub(crate) async fn perform_scrape(
             .render_page(&request.url, &page_options)
             .await
             .map_err(|e| match e {
-                scrapix_core::ScrapixError::Timeout(_) => ApiError::new(
-                    format!(
-                        "Fetching the URL took longer than {} ms",
-                        request.timeout_ms
-                    ),
+                // Its own words: the browser has limits below `timeout_ms`.
+                scrapix_core::ScrapixError::Timeout(message) => ApiError::new(
+                    format!("Rendering the URL took too long: {message}"),
                     "timeout",
                 ),
                 scrapix_core::ScrapixError::Action {
@@ -5511,17 +5649,26 @@ pub(crate) fn validate_crawl_config(config: &mut CrawlConfig) -> Result<(), ApiE
         validate_proxy_config(proxy)
             .map_err(|msg| ApiError::new(format!("proxy: {msg}"), "validation_error"))?;
     }
-    for hook in &mut config.webhooks {
-        // Clamp (never reject) an out-of-range timeout: a hook author
-        // asking for a 10-minute timeout is a config mistake, not
-        // something worth a 400 for — but an unbounded timeout is a shared
-        // resource risk (SCR-72 fix round 1), so it's silently brought into
-        // range instead.
-        hook.timeout_ms = webhooks::clamp_timeout_ms(hook.timeout_ms);
-        webhooks::validate_webhook_config(hook)
-            .map_err(|msg| ApiError::new(format!("webhooks: {msg}"), "validation_error"))?;
+    engine_jobs::validate_webhooks(&mut config.webhooks)?;
+    // Postgres stores no NUL, in text or in JSON.
+    if serde_json::to_value(&*config).is_ok_and(|v| has_nul(&v)) {
+        return Err(ApiError::new(
+            "The config must not contain NUL characters (\\u0000)",
+            "validation_error",
+        ));
     }
     Ok(())
+}
+
+/// Whether a string or a key of `value` has a NUL character.
+fn has_nul(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(fields) => fields.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
 }
 
 /// A Meilisearch key goes in an `Authorization` header: printable ASCII
@@ -5855,7 +6002,7 @@ pub(crate) async fn do_create_crawl(
     // Redact sensitive fields before persisting config to database
     job.config = redact_crawl_config_for_storage(&config);
     // Real (unredacted) webhooks, kept in memory only, for delivery (SCR-72).
-    job.webhooks = config.webhooks.clone();
+    job.webhooks = config.webhooks.iter().cloned().map(Arc::new).collect();
     if replace_index {
         // Store Meilisearch connection info for post-crawl stale document cleanup
         job.swap_meilisearch_url = Some(config.meilisearch.url.clone());
@@ -5961,19 +6108,32 @@ pub(crate) async fn do_create_crawl(
         // Redact sensitive fields before persisting config to database
         j.config = redact_crawl_config_for_storage(&config);
         // Real (unredacted) webhooks, kept in memory only, for delivery (SCR-72).
-        j.webhooks = config.webhooks.clone();
+        j.webhooks = config.webhooks.iter().cloned().map(Arc::new).collect();
         j.started_at = Some(chrono::Utc::now());
         j.swap_temp_index = None;
         j.swap_meilisearch_url = replace_url;
         j.swap_meilisearch_api_key = replace_key;
     });
-    state.mark_overlapping_runs(&job_id);
 
     // Persist before any event for this job can be flushed (an update that
-    // lands before its insert changes 0 rows and is lost).
-    if let (Some(store), Some(ref snapshot)) = (&state.job_store, &snapshot) {
-        let _ = store.insert_job(snapshot).await; // logged by the store
+    // lands before its insert changes 0 rows and is lost). A crawl that is
+    // not stored would be lost at the next restart: refuse it instead.
+    if let (Some(store), Some(mut snapshot)) = (&state.job_store, snapshot) {
+        if store.insert_job(&snapshot).await.is_err() {
+            // Logged by the store.
+            state.crawl.jobs.write().remove(&job_id);
+            state.forget_job_tracking(&job_id);
+            // The insert may have been applied even so: end that row.
+            snapshot.fail("The job could not be stored");
+            state.write_terminal(snapshot);
+            return Err(ApiError::new(
+                "The job could not be stored, retry shortly",
+                "service_unavailable",
+            )
+            .with_retry_after(5));
+        }
     }
+    state.mark_overlapping_runs(&job_id);
 
     for url in &config.start_urls {
         let crawl_url = CrawlUrl::seed(url);
@@ -7092,7 +7252,7 @@ async fn search_url(
 }
 
 /// Create a new async crawl job
-#[utoipa::path(post, path = "/crawl", tag = "crawl", request_body = scrapix_core::CrawlConfig, responses((status = 200, body = CreateCrawlResponse), (status = 400, body = ApiError), (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError)), security(("api_key" = [])))]
+#[utoipa::path(post, path = "/crawl", tag = "crawl", request_body = scrapix_core::CrawlConfig, responses((status = 200, body = CreateCrawlResponse), (status = 400, body = ApiError), (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError), (status = 503, description = "A dependency is unavailable (`service_unavailable`), or the crawlers have no browser (`render_js_unavailable`)", body = ApiError)), security(("api_key" = [])))]
 async fn create_crawl(
     State(state): State<Arc<AppState>>,
     account_ext: Option<Extension<AuthenticatedAccount>>,
@@ -7106,9 +7266,13 @@ async fn create_crawl(
 
 /// Create a sync crawl job (waits for completion)
 ///
+/// A crawl that failed or was cancelled is a 422 (`job_failed`). If the
+/// engine shuts down first, the answer is a 503: the job is kept, follow
+/// `details.job_id`.
+///
 /// With `include_results=true`, the response also carries the first page of
 /// the job's results (`GET /job/{id}/results`).
-#[utoipa::path(post, path = "/crawl/sync", tag = "crawl", request_body = scrapix_core::CrawlConfig, params(results::CrawlSyncQuery), responses((status = 200, body = results::CrawlSyncResponse), (status = 400, body = ApiError), (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError)), security(("api_key" = [])))]
+#[utoipa::path(post, path = "/crawl/sync", tag = "crawl", request_body = scrapix_core::CrawlConfig, params(results::CrawlSyncQuery), responses((status = 200, body = results::CrawlSyncResponse), (status = 400, body = ApiError), (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError), (status = 422, description = "The crawl failed or was cancelled (`job_failed`, with its `job_id` in `details`)", body = ApiError), (status = 503, description = "The engine shut down before the crawl ended (its `job_id` is in `details`), or a dependency is unavailable (`service_unavailable`)", body = ApiError)), security(("api_key" = [])))]
 async fn create_crawl_sync(
     State(state): State<Arc<AppState>>,
     account_ext: Option<Extension<AuthenticatedAccount>>,
@@ -7122,6 +7286,7 @@ async fn create_crawl_sync(
 
     // Subscribe to events
     let mut rx = state.crawl.event_tx.subscribe();
+    let mut shutdown = state.shutdown.subscribe();
 
     // Wait for job completion with timeout
     let timeout = Duration::from_secs(3600); // 1 hour timeout
@@ -7141,36 +7306,31 @@ async fn create_crawl_sync(
                     ));
                 }
                 JobStatus::Failed | JobStatus::Cancelled => {
-                    return Err(ApiError::new(
-                        job.error_message
-                            .unwrap_or_else(|| "Job failed".to_string()),
-                        "job_failed",
-                    ));
+                    let error = job.error_message.unwrap_or_else(|| {
+                        if job.status == JobStatus::Cancelled {
+                            "The job was cancelled".to_string()
+                        } else {
+                            "Job failed".to_string()
+                        }
+                    });
+                    return Err(ApiError::new(error, "job_failed")
+                        .with_details(serde_json::json!({ "job_id": job_id })));
                 }
                 _ => {}
             }
         }
 
-        // Wait for next event or timeout
-        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
-            Ok(Ok((event_job_id, event))) => {
-                if event_job_id == job_id {
-                    if let CrawlEvent::JobCompleted { .. } | CrawlEvent::JobFailed { .. } = event {
-                        // Job finished, get final status
-                        if let Some(job) = state.get_job(&job_id) {
-                            return Ok(Json(
-                                results::crawl_sync_response(&state, job, &sync_query).await,
-                            ));
-                        }
-                    }
-                }
+        // Look at the job again at its next event, or after 5 s: its state
+        // alone decides the answer.
+        tokio::select! {
+            _ = job_streams::shutting_down(&mut shutdown) => {
+                return Err(ApiError::new(
+                    "The engine is shutting down before the crawl ended: follow it with its job id",
+                    "service_unavailable",
+                )
+                .with_details(serde_json::json!({ "job_id": job_id })));
             }
-            Ok(Err(_)) => {
-                // Channel closed, continue polling
-            }
-            Err(_) => {
-                // Timeout, continue loop
-            }
+            _ = tokio::time::timeout(Duration::from_secs(5), rx.recv()) => {}
         }
     }
 }
@@ -7238,53 +7398,25 @@ async fn job_status(
     Ok(Json(job.into()))
 }
 
-/// SSE stream for job events
-async fn job_events(
-    State(state): State<Arc<AppState>>,
-    account_ext: Option<Extension<AuthenticatedAccount>>,
-    Path(job_id): Path<String>,
-) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
-    let account_ctx = extract_account_context(&account_ext).await;
-
-    // Check if job exists and ownership
-    let job = state
-        .get_job(&job_id)
-        .ok_or_else(|| ApiError::new("Job not found", "not_found"))?;
-    check_job_ownership(&job, &account_ctx)?;
-
-    let rx = state.crawl.event_tx.subscribe();
-    let target_job_id = job_id.clone();
-
-    // Use futures::StreamExt for sync filter_map
-    let stream = FuturesStreamExt::filter_map(BroadcastStream::new(rx), move |result| {
-        let target = target_job_id.clone();
-        async move {
-            match result {
-                Ok((event_job_id, event)) if event_job_id == target => {
-                    let data = serde_json::to_string(&event).ok()?;
-                    Some(Ok(Event::default().data(data)))
-                }
-                _ => None,
-            }
-        }
-    });
-
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
-}
-
 // ============================================================================
 // Job Event History (ClickHouse)
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct JobEventsHistoryParams {
+    /// Page size (default 1000, at most 5000)
     #[serde(default = "default_history_limit")]
+    #[param(required = false)]
     limit: u32,
+    /// Events to skip
     #[serde(default)]
+    #[param(required = false)]
     offset: u32,
-    /// Comma-separated event type filter: "page_crawled,page_failed,document_indexed"
-    /// Leave empty for all types.
+    /// Comma-separated event types, such as `page_crawled,page_failed`. Empty:
+    /// all of them.
     #[serde(default)]
+    #[param(required = false)]
     filter: String,
 }
 
@@ -7292,7 +7424,10 @@ fn default_history_limit() -> u32 {
     1000
 }
 
-#[derive(Debug, Serialize)]
+/// Largest `GET /job/{id}/events/history` page.
+const MAX_HISTORY_LIMIT: u32 = 5000;
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 struct JobEventsHistoryResponse {
     events: Vec<PageEventRow>,
     returned: usize,
@@ -7300,7 +7435,7 @@ struct JobEventsHistoryResponse {
     offset: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 struct PageEventRow {
     event_type: String,
     url: String,
@@ -7340,7 +7475,11 @@ impl From<ClickHousePageEvent> for PageEventRow {
     }
 }
 
-/// Get the full persisted event history for a job from ClickHouse.
+/// Get a job's past page events
+///
+/// The persisted events of the job, one page at a time (`limit`, `offset`).
+/// Needs ClickHouse.
+#[utoipa::path(get, path = "/job/{id}/events/history", tag = "jobs", params(("id" = String, Path, description = "Job ID"), JobEventsHistoryParams), responses((status = 200, body = JobEventsHistoryResponse), (status = 400, description = "Unknown event type in `filter`", body = ApiError), (status = 404, body = ApiError), (status = 503, description = "ClickHouse is not configured", body = ApiError)), security(("api_key" = [])))]
 async fn get_job_events_history(
     State(state): State<Arc<AppState>>,
     account_ext: Option<Extension<AuthenticatedAccount>>,
@@ -7393,11 +7532,16 @@ async fn get_job_events_history(
             .collect()
     };
 
+    let limit = params.limit.min(MAX_HISTORY_LIMIT);
     let raw_events = analytics
         .storage
-        .get_page_events(&job_id, params.limit, params.offset, &filter_types)
+        .get_page_events(&job_id, limit, params.offset, &filter_types)
         .await
         .map_err(|e| {
+            // An event type it does not know.
+            if let scrapix_storage::clickhouse::ClickHouseError::ConfigError(message) = e {
+                return ApiError::new(format!("filter: {message}"), "validation_error");
+            }
             error!("get_page_events query failed for job {}: {}", job_id, e);
             ApiError::new(format!("Failed to query event history: {e}"), "query_error")
         })?;
@@ -7408,296 +7552,9 @@ async fn get_job_events_history(
     Ok(Json(JobEventsHistoryResponse {
         events,
         returned,
-        limit: params.limit,
+        limit,
         offset: params.offset,
     }))
-}
-
-// ============================================================================
-// WebSocket Types
-// ============================================================================
-
-/// WebSocket message from client
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsClientMessage {
-    /// Subscribe to job events
-    Subscribe { job_id: String },
-    /// Unsubscribe from job events
-    Unsubscribe { job_id: String },
-    /// Request current job status
-    GetStatus { job_id: String },
-    /// Ping for keepalive
-    Ping,
-}
-
-/// WebSocket message to client
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsServerMessage {
-    /// Job event notification
-    Event { job_id: String, event: CrawlEvent },
-    /// Job status response
-    Status {
-        job_id: String,
-        status: Box<JobStatusResponse>,
-    },
-    /// Subscription confirmed
-    Subscribed { job_id: String },
-    /// Unsubscription confirmed
-    Unsubscribed { job_id: String },
-    /// Error message
-    Error { message: String, code: String },
-    /// Pong response
-    Pong { timestamp: i64 },
-}
-
-// ============================================================================
-// WebSocket Handlers
-// ============================================================================
-
-/// WebSocket upgrade handler for real-time events
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-    account_ext: Option<Extension<AuthenticatedAccount>>,
-) -> impl IntoResponse {
-    let account_ctx = extract_account_context(&account_ext).await;
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, account_ctx))
-}
-
-/// Handle a WebSocket connection
-async fn handle_ws_connection(
-    socket: WebSocket,
-    state: Arc<AppState>,
-    account_ctx: Option<AccountContext>,
-) {
-    let (mut sender, mut receiver) = socket.split();
-
-    // Track subscribed job IDs
-    let subscriptions: Arc<RwLock<std::collections::HashSet<String>>> =
-        Arc::new(RwLock::new(std::collections::HashSet::new()));
-
-    // Subscribe to broadcast channel for events
-    let mut event_rx = state.crawl.event_tx.subscribe();
-
-    // Spawn task to forward events to WebSocket
-    let subs = subscriptions.clone();
-    let send_task = tokio::spawn(async move {
-        loop {
-            match event_rx.recv().await {
-                Ok((job_id, event)) => {
-                    // Only send if subscribed to this job
-                    if subs.read().contains(&job_id) {
-                        let msg = WsServerMessage::Event { job_id, event };
-                        if let Ok(json) = serde_json::to_string(&msg) {
-                            if sender.send(Message::Text(json.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("WebSocket client lagged, skipped {} messages", n);
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    break;
-                }
-            }
-        }
-    });
-
-    // Handle incoming messages
-    let state_clone = state.clone();
-    let subs = subscriptions.clone();
-    while let Some(msg) = FuturesStreamExt::next(&mut receiver).await {
-        match msg {
-            Ok(Message::Text(text)) => {
-                if let Ok(client_msg) = serde_json::from_str::<WsClientMessage>(&text) {
-                    let response =
-                        handle_ws_message(client_msg, &state_clone, &subs, &account_ctx).await;
-                    if let Ok(json) = serde_json::to_string(&response) {
-                        // We can't send directly here since sender is moved
-                        // The response will be handled via the broadcast channel
-                        debug!("WS message processed: {}", json);
-                    }
-                } else {
-                    debug!("Invalid WebSocket message: {}", text);
-                }
-            }
-            Ok(Message::Ping(data)) => {
-                debug!("WebSocket ping received");
-                // Pong is automatically sent by axum
-                let _ = data;
-            }
-            Ok(Message::Close(_)) => {
-                info!("WebSocket connection closed by client");
-                break;
-            }
-            Err(e) => {
-                error!("WebSocket error: {}", e);
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    // Clean up
-    send_task.abort();
-    debug!("WebSocket connection handler finished");
-}
-
-/// Handle a WebSocket client message. A job the caller does not own is
-/// "not found", as on the per-job socket.
-async fn handle_ws_message(
-    msg: WsClientMessage,
-    state: &Arc<AppState>,
-    subscriptions: &Arc<RwLock<std::collections::HashSet<String>>>,
-    account_ctx: &Option<AccountContext>,
-) -> WsServerMessage {
-    let owned = |job_id: &str| {
-        state
-            .get_job(job_id)
-            .filter(|job| check_job_ownership(job, account_ctx).is_ok())
-    };
-    match msg {
-        WsClientMessage::Subscribe { job_id } => {
-            if owned(&job_id).is_some() {
-                subscriptions.write().insert(job_id.clone());
-                info!(job_id = %job_id, "WebSocket client subscribed to job");
-                WsServerMessage::Subscribed { job_id }
-            } else {
-                WsServerMessage::Error {
-                    message: "Job not found".to_string(),
-                    code: "not_found".to_string(),
-                }
-            }
-        }
-        WsClientMessage::Unsubscribe { job_id } => {
-            subscriptions.write().remove(&job_id);
-            info!(job_id = %job_id, "WebSocket client unsubscribed from job");
-            WsServerMessage::Unsubscribed { job_id }
-        }
-        WsClientMessage::GetStatus { job_id } => {
-            if let Some(job) = owned(&job_id) {
-                WsServerMessage::Status {
-                    job_id,
-                    status: Box::new(job.into()),
-                }
-            } else {
-                WsServerMessage::Error {
-                    message: "Job not found".to_string(),
-                    code: "not_found".to_string(),
-                }
-            }
-        }
-        WsClientMessage::Ping => WsServerMessage::Pong {
-            timestamp: chrono::Utc::now().timestamp_millis(),
-        },
-    }
-}
-
-/// WebSocket handler for a specific job
-async fn ws_job_handler(
-    ws: WebSocketUpgrade,
-    Path(job_id): Path<String>,
-    State(state): State<Arc<AppState>>,
-    account_ext: Option<Extension<AuthenticatedAccount>>,
-) -> Result<impl IntoResponse, ApiError> {
-    // Check if job exists
-    let job = state
-        .get_job(&job_id)
-        .ok_or_else(|| ApiError::new("Job not found", "not_found"))?;
-
-    // Verify account ownership if auth is enabled
-    let account_ctx = extract_account_context(&account_ext).await;
-    if let Some(ref ctx) = account_ctx {
-        if let Some(ref job_account_id) = job.project_id {
-            if job_account_id != &ctx.project_id {
-                return Err(ApiError::new("Job not found", "not_found"));
-            }
-        }
-    }
-
-    Ok(ws.on_upgrade(move |socket| handle_job_ws_connection(socket, state, job_id)))
-}
-
-/// Handle a WebSocket connection for a specific job
-async fn handle_job_ws_connection(socket: WebSocket, state: Arc<AppState>, job_id: String) {
-    let (mut sender, mut receiver) = socket.split();
-
-    // Subscribe to broadcast channel
-    let mut event_rx = state.crawl.event_tx.subscribe();
-    let target_job_id = job_id.clone();
-
-    // Send initial status
-    if let Some(job) = state.get_job(&job_id) {
-        let msg = WsServerMessage::Status {
-            job_id: job_id.clone(),
-            status: Box::new(job.into()),
-        };
-        if let Ok(json) = serde_json::to_string(&msg) {
-            let _ = sender.send(Message::Text(json.into())).await;
-        }
-    }
-
-    // Spawn task to forward events to WebSocket
-    let send_task = tokio::spawn(async move {
-        loop {
-            match event_rx.recv().await {
-                Ok((event_job_id, event)) if event_job_id == target_job_id => {
-                    let msg = WsServerMessage::Event {
-                        job_id: event_job_id,
-                        event,
-                    };
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        if sender.send(Message::Text(json.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                Ok(_) => {
-                    // Event for different job, ignore
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(job_id = %target_job_id, "WebSocket client lagged, skipped {} messages", n);
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    break;
-                }
-            }
-        }
-    });
-
-    // Handle incoming messages (mostly for keepalive)
-    while let Some(msg) = FuturesStreamExt::next(&mut receiver).await {
-        match msg {
-            Ok(Message::Text(text)) => {
-                if let Ok(client_msg) = serde_json::from_str::<WsClientMessage>(&text) {
-                    match client_msg {
-                        WsClientMessage::GetStatus { .. } => {
-                            // Status requests handled via broadcast
-                        }
-                        WsClientMessage::Ping => {
-                            // Ping handled automatically
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(Message::Close(_)) => {
-                info!(job_id = %job_id, "WebSocket connection closed");
-                break;
-            }
-            Err(e) => {
-                error!(job_id = %job_id, error = %e, "WebSocket error");
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    send_task.abort();
 }
 
 /// Cancel or delete a job
@@ -7794,15 +7651,25 @@ async fn pause_job(
 
 /// Resume a paused job
 ///
-/// Only a paused job can be resumed; any other status returns 409.
-#[utoipa::path(post, path = "/job/{id}/resume", tag = "jobs", params(("id" = String, Path, description = "Job ID")), responses((status = 200, body = JobStatusResponse), (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError), (status = 404, body = ApiError), (status = 409, description = "The job is not paused", body = ApiError)), security(("api_key" = [])))]
+/// Only a paused job can be resumed; any other status returns 409. Hosted, the
+/// balance and the plan's concurrent-job limit are checked as for a new job; a
+/// refused job stays paused.
+#[utoipa::path(post, path = "/job/{id}/resume", tag = "jobs", params(("id" = String, Path, description = "Job ID")), responses((status = 200, body = JobStatusResponse), (status = 402, description = "Hosted: the project cannot spend (`insufficient_credits`)", body = ApiError), (status = 403, description = "Hosted: a team viewer only reads (`forbidden`)", body = ApiError), (status = 404, body = ApiError), (status = 409, description = "The job is not paused", body = ApiError), (status = 429, description = "Hosted: the plan's concurrent-job limit is reached (`quota_exceeded`)", body = ApiError), (status = 503, description = "Hosted: the balance could not be checked (`service_unavailable`)", body = ApiError)), security(("api_key" = [])))]
 async fn resume_job(
     State(state): State<Arc<AppState>>,
     account_ext: Option<Extension<AuthenticatedAccount>>,
     Path(job_id): Path<String>,
 ) -> Result<Json<JobStatusResponse>, ApiError> {
-    owned_job(&state, &account_ext, &job_id).await?;
-    Ok(Json(state.resume(&job_id)?.into()))
+    let job = owned_job(&state, &account_ext, &job_id).await?;
+    if job.status != JobStatus::Paused {
+        return Err(ControlError::Conflict(job.status).into());
+    }
+    // A paused job holds no slot of the plan and is not stopped by a used-up
+    // balance, so both are checked again. Refused, it stays paused.
+    let account_ctx = extract_account_context(&account_ext).await;
+    engine_jobs::preflight(&state, account_ctx.as_ref(), engine_jobs::PlanCheck::RESUME).await?;
+    let limited = account_ctx.as_ref().filter(|_| state.lab_api.is_some());
+    Ok(Json(state.resume(&job_id, limited)?.into()))
 }
 
 /// The in-memory job `job_id`, if it exists and the caller owns it.
@@ -8412,9 +8279,16 @@ pub async fn run_with_bus(
     state.crawl_browser = args.crawl_browser_available;
     let state = Arc::new(state);
 
-    // Recover active jobs from the job store on startup
+    // Recover active jobs from the job store on startup. The API does not
+    // start without them: it would acknowledge the events of running crawls
+    // it does not know, and lose their pages.
     if let Some(ref store) = state.job_store {
-        let recovered = store.load_active_jobs().await;
+        let recovered =
+            job_store::read_at_startup("the active jobs", &job_store::STARTUP_RETRY_DELAYS, || {
+                store.load_active_jobs()
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot recover the active jobs: {e}"))?;
         // Engine-run jobs (batch scrape, extract) died with the previous
         // process: mark them failed instead of recovering them as running.
         let recovered = engine_jobs::fail_interrupted(store.as_ref(), recovered).await;
@@ -8436,7 +8310,10 @@ pub async fn run_with_bus(
             );
         }
 
-        let restored = state.recover_accounting(store.as_ref()).await;
+        let restored = state
+            .recover_accounting(store.as_ref())
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot recover the active jobs: {e}"))?;
         if restored > 0 {
             info!(
                 count = restored,
@@ -8447,7 +8324,7 @@ pub async fn run_with_bus(
     }
 
     // Shutdown coordination
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_rx = state.shutdown.subscribe();
 
     // Start event consumer for real-time job tracking
     let mut consumer_handle = Some(start_event_consumer(
@@ -8496,86 +8373,16 @@ pub async fn run_with_bus(
         || ai_usage_batcher.is_some()
         || job_event_batcher.is_some()
         || state.job_store.is_some();
+    let (served_tx, served_rx) = tokio::sync::oneshot::channel::<()>();
     let flush_handle = if has_flush_work {
-        let req_batcher = request_batcher.clone();
-        let ai_batcher = ai_usage_batcher.clone();
-        let job_batcher = job_event_batcher.clone();
-        let flush_state = state.clone();
         // With a job store, the flush task owns the consumer's shutdown join: it
         // must drain before the final flush (R-19).
-        let mut consumer_join = if state.job_store.is_some() {
+        let consumer_join = if state.job_store.is_some() {
             consumer_handle.take()
         } else {
             None
         };
-        let mut shutdown_rx = shutdown_rx.clone();
-        let handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        if let Some(ref b) = req_batcher {
-                            if let Err(e) = b.flush().await {
-                                warn!(error = %e, "Failed to flush ClickHouse request batcher");
-                            }
-                        }
-                        if let Some(ref b) = ai_batcher {
-                            if let Err(e) = b.flush().await {
-                                warn!(error = %e, "Failed to flush ClickHouse AI usage batcher");
-                            }
-                        }
-                        if let Some(ref b) = job_batcher {
-                            if let Err(e) = b.flush().await {
-                                warn!(error = %e, "Failed to flush ClickHouse job event batcher");
-                            }
-                        }
-                        // Flush dirty job counters + accounting to the job store,
-                        // then release the acks they cover
-                        if let Some(ref store) = flush_state.job_store {
-                            flush_state.flush_to_db(store.as_ref()).await;
-                        }
-                    }
-                    // A terminal write gated on Lab events became owed:
-                    // record its events and persist it now (the quota and
-                    // the job history read the job's row).
-                    _ = flush_state.crawl.terminal_flush_wake.notified() => {
-                        if let Some(ref store) = flush_state.job_store {
-                            flush_state.flush_to_db(store.as_ref()).await;
-                        }
-                    }
-                    _ = shutdown_rx.changed() => {
-                        info!("Flush task shutting down, performing final flush");
-                        if let Some(ref b) = req_batcher {
-                            if let Err(e) = b.flush().await {
-                                warn!(error = %e, "Failed final ClickHouse request flush");
-                            }
-                        }
-                        if let Some(ref b) = ai_batcher {
-                            if let Err(e) = b.flush().await {
-                                warn!(error = %e, "Failed final ClickHouse AI usage flush");
-                            }
-                        }
-                        if let Some(ref b) = job_batcher {
-                            if let Err(e) = b.flush().await {
-                                warn!(error = %e, "Failed final ClickHouse job event flush");
-                            }
-                        }
-                        // Final job-store flush — only once the event consumer
-                        // has drained and sync-committed (R-19), so the final
-                        // snapshot covers every event it applied.
-                        if let Some(ref store) = flush_state.job_store {
-                            if let Some(handle) = consumer_join.take() {
-                                if let Err(e) = handle.await {
-                                    warn!("Consumer task failed during shutdown: {}", e);
-                                }
-                            }
-                            flush_state.flush_to_db(store.as_ref()).await;
-                        }
-                        break;
-                    }
-                }
-            }
-        });
+        let handle = tokio::spawn(flush_loop(state.clone(), consumer_join, served_rx));
         if request_batcher.is_some() || ai_usage_batcher.is_some() {
             info!("ClickHouse event persistence enabled (flush interval: 5s)");
         }
@@ -8715,22 +8522,26 @@ pub async fn run_with_bus(
         }
     };
     info!("Listening on {}", addr);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("failed to install SIGTERM handler");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!("SIGINT received, draining connections...");
-                }
-                _ = term.recv() => {
-                    info!("SIGTERM received, draining connections...");
-                }
+    let shutdown_timeout = scrapix_lifecycle::shutdown_timeout_from_env();
+    let stop = async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("SIGINT received, draining connections...");
             }
-            let _ = shutdown_tx.send(true);
-        })
-        .await?;
+            _ = term.recv() => {
+                info!("SIGTERM received, draining connections...");
+            }
+        }
+        // Hard stop SHUTDOWN_TIMEOUT_SECS from now, whatever still waits.
+        scrapix_lifecycle::spawn_shutdown_deadline(
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            shutdown_timeout,
+        );
+    };
+    let drain = scrapix_lifecycle::consumer_drain_timeout(shutdown_timeout);
+    serve_until(listener, app, &state, stop, drain).await?;
 
     // Wait for background tasks to finish cleanly
     info!("Waiting for background tasks to shut down...");
@@ -8749,6 +8560,13 @@ pub async fn run_with_bus(
     } {
         warn!("Spend check task failed during shutdown: {}", e);
     }
+    // Nothing changes a job any more: the final flush.
+    let _ = served_tx.send(());
+    if let Some(handle) = flush_handle {
+        if let Err(e) = handle.await {
+            warn!("Flush task failed during shutdown: {}", e);
+        }
+    }
     // Controls requested before shutdown (a cancel, a finalize's Finish)
     // still reach the pipeline, within a bounded wait.
     if !state.drain_controls(Duration::from_secs(5)).await {
@@ -8764,17 +8582,91 @@ pub async fn run_with_bus(
             warn!("Lab event delivery task failed during shutdown: {}", e);
         }
     }
-    if let Some(handle) = flush_handle {
-        if let Err(e) = handle.await {
-            warn!("Flush task failed during shutdown: {}", e);
-        }
-    }
     if let Some(handle) = ai_receiver_handle {
         handle.abort();
     }
     info!("Shutdown complete");
 
     Ok(())
+}
+
+/// Serve `app` until `stop`, then give the requests in progress up to `drain`
+/// to end, so that one of them (or a client that does not read its answer)
+/// cannot use up the time of the final flush.
+async fn serve_until(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    state: &Arc<AppState>,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+    drain: Duration,
+) -> std::io::Result<()> {
+    let mut shutdown = state.shutdown.subscribe();
+    let serving = state.clone();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        stop.await;
+        serving.shutdown.send_replace(true);
+    });
+    tokio::select! {
+        served = std::future::IntoFuture::into_future(server) => served,
+        _ = async {
+            job_streams::shutting_down(&mut shutdown).await;
+            tokio::time::sleep(drain).await;
+        } => {
+            warn!("Requests are still in progress, shutting down without them");
+            Ok(())
+        }
+    }
+}
+
+/// Flush the ClickHouse batchers and the job store every 5 s, and sooner when
+/// a terminal write is owed, until the server has answered its last request
+/// (`served`), then once more: a request still open during the shutdown can
+/// cancel or pause a job.
+///
+/// The shutdown signal is flushed at once too, for a server that is stopped
+/// before it is done.
+async fn flush_loop(
+    state: Arc<AppState>,
+    mut consumer: Option<tokio::task::JoinHandle<()>>,
+    mut served: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut shutdown = state.shutdown.subscribe();
+    let mut stopping = false;
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        let mut last = false;
+        tokio::select! {
+            _ = interval.tick() => {}
+            // A terminal write gated on Lab events became owed: record its
+            // events and persist it now (the quota and the job history read
+            // the job's row).
+            _ = state.crawl.terminal_flush_wake.notified() => {
+                if let Some(ref store) = state.job_store {
+                    state.flush_to_db(store.as_ref()).await;
+                }
+                continue;
+            }
+            _ = job_streams::shutting_down(&mut shutdown), if !stopping => stopping = true,
+            _ = &mut served => {
+                info!("Flush task shutting down, performing final flush");
+                last = true;
+            }
+        }
+        // Once stopping, flush only after the event consumer has drained and
+        // sync-committed (R-19), so the snapshot covers every event it
+        // applied.
+        if stopping || last {
+            if let Some(handle) = consumer.take() {
+                if let Err(e) = handle.await {
+                    warn!("Consumer task failed during shutdown: {}", e);
+                }
+            }
+        }
+        state.flush_all().await;
+        if last {
+            return;
+        }
+    }
 }
 
 /// Run the API server using Kafka as the message bus (standard standalone mode).
@@ -8935,6 +8827,7 @@ mod tests {
             ("render_js_unavailable", StatusCode::SERVICE_UNAVAILABLE),
             ("service_unavailable", StatusCode::SERVICE_UNAVAILABLE),
             ("timeout", StatusCode::GATEWAY_TIMEOUT),
+            ("job_failed", StatusCode::UNPROCESSABLE_ENTITY),
             ("analytics_unavailable", StatusCode::NOT_FOUND),
             ("internal_error", StatusCode::INTERNAL_SERVER_ERROR),
             ("unknown_code", StatusCode::INTERNAL_SERVER_ERROR),
@@ -9697,6 +9590,28 @@ mod tests {
     }
 
     #[test]
+    fn a_job_has_a_limited_number_of_webhooks() {
+        let hook = serde_json::json!({
+            "url": "https://example.com/hook", "events": ["page_crawled"]
+        });
+        for (count, accepted) in [(50, true), (51, false)] {
+            let mut cfg = config_with_webhook(hook.clone());
+            cfg.webhooks = vec![cfg.webhooks[0].clone(); count];
+            // Batch, extract and suggest jobs.
+            let other_jobs = engine_jobs::validate_webhooks(&mut cfg.webhooks.clone());
+            for result in [validate_crawl_config(&mut cfg), other_jobs] {
+                assert_eq!(result.is_ok(), accepted, "{count}");
+                if let Err(err) = result {
+                    let json = serde_json::to_value(&err).unwrap();
+                    assert_eq!(json["code"], "validation_error");
+                    let message = json["error"].as_str().unwrap();
+                    assert!(message.contains("at most 50"), "{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejects_non_sha256_hmac_webhook_algorithm() {
         let mut cfg = config_with_webhook(serde_json::json!({
             "url": "https://example.com/hook",
@@ -10244,11 +10159,13 @@ mod lifecycle_tests {
         ) -> Result<(), job_store::StoreError> {
             Ok(())
         }
-        async fn load_active_jobs(&self) -> Vec<JobState> {
-            Vec::new()
+        async fn load_active_jobs(&self) -> Result<Vec<JobState>, job_store::StoreError> {
+            Ok(Vec::new())
         }
-        async fn load_active_job_accounting(&self) -> Vec<(String, serde_json::Value)> {
-            Vec::new()
+        async fn load_active_job_accounting(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, job_store::StoreError> {
+            Ok(Vec::new())
         }
         async fn get_job(&self, _: &str, _: Option<&str>) -> Option<JobState> {
             None
@@ -10278,7 +10195,7 @@ mod lifecycle_tests {
             _: u64,
             _: &str,
             _: bool,
-            _: &serde_json::Value,
+            _: &serde_json::value::RawValue,
         ) -> Result<(), job_store::StoreError> {
             Ok(())
         }
@@ -10300,7 +10217,8 @@ mod lifecycle_tests {
             _: &str,
             _: u64,
             _: usize,
-        ) -> Result<(Vec<(u64, serde_json::Value)>, u64), job_store::StoreError> {
+        ) -> Result<(Vec<(u64, Box<serde_json::value::RawValue>)>, u64), job_store::StoreError>
+        {
             Ok((Vec::new(), 0))
         }
     }
@@ -10354,6 +10272,7 @@ mod lifecycle_tests {
 
     #[tokio::test]
     async fn global_ws_only_serves_the_callers_jobs() {
+        use job_streams::{WsClientMessage, WsServerMessage};
         let bus = ChannelBus::new();
         let state = Arc::new(test_state(&bus));
         running_job(&state, "mine", 1);
@@ -10363,34 +10282,29 @@ mod lifecycle_tests {
             j.project_id = Some("7f1c2a8e-0000-4000-8000-0000000000ff".into())
         });
         let caller = Some(ctx());
-        let subs: Arc<RwLock<HashSet<String>>> = Arc::default();
-        let send = |job_id: &str, get: bool| {
-            let msg = if get {
-                WsClientMessage::GetStatus {
-                    job_id: job_id.into(),
-                }
+        let mut ws = job_streams::WsSession::new(state, caller, None);
+        let mut send = |job_id: &str, get: bool| {
+            let job_id = job_id.to_string();
+            let mut answers = ws.answer(if get {
+                WsClientMessage::GetStatus { job_id }
             } else {
-                WsClientMessage::Subscribe {
-                    job_id: job_id.into(),
-                }
-            };
-            handle_ws_message(msg, &state, &subs, &caller)
+                WsClientMessage::Subscribe { job_id }
+            });
+            assert_eq!(answers.len(), 1);
+            answers.remove(0)
         };
         assert!(matches!(
-            send("mine", false).await,
+            send("mine", false),
             WsServerMessage::Subscribed { .. }
         ));
-        assert!(matches!(
-            send("mine", true).await,
-            WsServerMessage::Status { .. }
-        ));
+        assert!(matches!(send("mine", true), WsServerMessage::Status { .. }));
         for get in [false, true] {
-            match send("theirs", get).await {
+            match send("theirs", get) {
                 WsServerMessage::Error { code, .. } => assert_eq!(code, "not_found"),
                 other => panic!("{other:?}"),
             }
         }
-        assert_eq!(*subs.read(), HashSet::from(["mine".to_string()]));
+        assert_eq!(ws.subscriptions, HashSet::from(["mine".to_string()]));
     }
 
     /// A state over a fresh SQLite job store.
@@ -10403,6 +10317,51 @@ mod lifecycle_tests {
         let mut state = test_state(bus);
         state.job_store = Some(store.clone());
         (Arc::new(state), store)
+    }
+
+    /// What a request that was still open at the shutdown signal did is
+    /// persisted: the last flush waits for the server.
+    #[tokio::test]
+    async fn a_cancel_during_the_shutdown_is_persisted() {
+        let bus = ChannelBus::new();
+        let (state, store) = sqlite_state(&bus).await;
+        state
+            .accounting_persisted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for id in ["early", "late"] {
+            stored_job(&state, store.as_ref(), id, JobStatus::Running).await;
+        }
+        let stored = |id: &'static str| {
+            let store = store.clone();
+            async move { store.get_job(id, None).await.unwrap().status }
+        };
+        let (served_tx, served_rx) = tokio::sync::oneshot::channel();
+        let flush = tokio::spawn(flush_loop(state.clone(), None, served_rx));
+        // The first tick, so only the signal can flush within the test.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        state.update_job("early", |j| j.pages_crawled = 7);
+        state.crawl.dirty_jobs.write().insert("early".into());
+        state.shutdown.send_replace(true);
+        for _ in 0..200 {
+            if store.get_job("early", None).await.unwrap().pages_crawled == 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            store.get_job("early", None).await.unwrap().pages_crawled,
+            7,
+            "the signal flushes at once"
+        );
+        assert!(!flush.is_finished());
+
+        state.cancel("late").unwrap();
+        served_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), flush)
+            .await
+            .expect("the loop ends once served")
+            .unwrap();
+        assert_eq!(stored("late").await, JobStatus::Cancelled);
     }
 
     /// A job of `ACCT` with `status`, in memory and in the store.
@@ -10449,7 +10408,13 @@ mod lifecycle_tests {
         let (state, store) = sqlite_state(&bus).await;
         stored_job(&state, store.as_ref(), "done", JobStatus::Completed).await;
         store
-            .store_result_page("done", 1, "https://a.test", true, &serde_json::json!({}))
+            .store_result_page(
+                "done",
+                1,
+                "https://a.test",
+                true,
+                serde_json::value::RawValue::NULL,
+            )
             .await
             .unwrap();
 
@@ -10731,6 +10696,8 @@ mod lifecycle_tests {
         counters: parking_lot::Mutex<Vec<(String, JobStatus)>>,
         /// What `active_job_ids` returns.
         active: parking_lot::Mutex<Vec<String>>,
+        /// Whether `insert_job` fails.
+        refuses_inserts: std::sync::atomic::AtomicBool,
     }
 
     impl TerminalStore {
@@ -10760,6 +10727,9 @@ mod lifecycle_tests {
             Arc::new(lab_events::MemoryOutbox::default())
         }
         async fn insert_job(&self, _: &JobState) -> Result<(), job_store::StoreError> {
+            if self.refuses_inserts.load(Ordering::Relaxed) {
+                return Err(job_store::StoreError::Other("down".into()));
+            }
             Ok(())
         }
         async fn update_job_full(&self, job: &JobState) -> Result<(), job_store::StoreError> {
@@ -10786,11 +10756,13 @@ mod lifecycle_tests {
         ) -> Result<(), job_store::StoreError> {
             Ok(())
         }
-        async fn load_active_jobs(&self) -> Vec<JobState> {
-            Vec::new()
+        async fn load_active_jobs(&self) -> Result<Vec<JobState>, job_store::StoreError> {
+            Ok(Vec::new())
         }
-        async fn load_active_job_accounting(&self) -> Vec<(String, serde_json::Value)> {
-            Vec::new()
+        async fn load_active_job_accounting(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, job_store::StoreError> {
+            Ok(Vec::new())
         }
         async fn get_job(&self, _: &str, _: Option<&str>) -> Option<JobState> {
             None
@@ -10820,7 +10792,7 @@ mod lifecycle_tests {
             _: u64,
             _: &str,
             _: bool,
-            _: &serde_json::Value,
+            _: &serde_json::value::RawValue,
         ) -> Result<(), job_store::StoreError> {
             Ok(())
         }
@@ -10842,7 +10814,8 @@ mod lifecycle_tests {
             _: &str,
             _: u64,
             _: usize,
-        ) -> Result<(Vec<(u64, serde_json::Value)>, u64), job_store::StoreError> {
+        ) -> Result<(Vec<(u64, Box<serde_json::value::RawValue>)>, u64), job_store::StoreError>
+        {
             Ok((Vec::new(), 0))
         }
     }
@@ -13306,7 +13279,8 @@ mod lifecycle_tests {
                 enabled: true,
                 timeout_ms: 5_000,
                 name: None,
-            }];
+            }
+            .into()];
         });
 
         state.cancel("j1").expect("running job cancels");
@@ -13358,7 +13332,8 @@ mod lifecycle_tests {
                 enabled: true,
                 timeout_ms: 5_000,
                 name: None,
-            }];
+            }
+            .into()];
         });
         state.process_event("j1", &progress("j1", 1, 1, 0));
         state.process_event("j1", &crawled("j1", "m1"));
@@ -13433,10 +13408,7 @@ mod lifecycle_tests {
             .write()
             .insert("j1".into(), long_ago);
 
-        assert_eq!(
-            state.resume("j1").unwrap_err(),
-            ControlError::Conflict(JobStatus::Running)
-        );
+        assert_eq!(state.resume("j1", None).unwrap_err().code, "conflict");
         let job = state.pause("j1").unwrap();
         assert_eq!(job.status, JobStatus::Paused);
         let ctl = next_control(&control).await.expect("Pause published");
@@ -13450,7 +13422,7 @@ mod lifecycle_tests {
             "a paused job is not stall-failed"
         );
 
-        let job = state.resume("j1").unwrap();
+        let job = state.resume("j1", None).unwrap();
         assert_eq!(job.status, JobStatus::Running);
         let ctl = next_control(&control).await.expect("Resume published");
         assert_eq!(ctl.action, JobAction::Resume);
@@ -13468,10 +13440,7 @@ mod lifecycle_tests {
             state.pause("j1").unwrap_err(),
             ControlError::Conflict(JobStatus::Cancelled)
         );
-        assert_eq!(
-            state.resume("j1").unwrap_err(),
-            ControlError::Conflict(JobStatus::Cancelled)
-        );
+        assert_eq!(state.resume("j1", None).unwrap_err().code, "conflict");
         assert_eq!(state.pause("nope").unwrap_err(), ControlError::NotFound);
     }
 
@@ -13563,7 +13532,7 @@ mod lifecycle_tests {
             JobAction::Pause
         );
         // A running job never triggers anything.
-        state.resume("j1").unwrap();
+        state.resume("j1", None).unwrap();
         assert_eq!(
             next_control(&control).await.unwrap().action,
             JobAction::Resume
@@ -13713,10 +13682,10 @@ mod lifecycle_tests {
         outbox: &Arc<lab_events::MemoryOutbox>,
     ) -> AppState {
         let state = hosted_state(bus, store, outbox.clone());
-        for job in store.load_active_jobs().await {
+        for job in store.load_active_jobs().await.unwrap() {
             state.insert_job(job);
         }
-        state.recover_accounting(store.as_ref()).await;
+        state.recover_accounting(store.as_ref()).await.unwrap();
         state
     }
 
@@ -13773,7 +13742,7 @@ mod lifecycle_tests {
             lab_events::assert_contract_valid(&outbox.events());
             assert!(state.crawl.usage.lock().is_empty());
             assert!(state.crawl.terminal_accounting.lock().is_empty());
-            assert!(store.load_active_jobs().await.is_empty(), "{end}");
+            assert!(store.load_active_jobs().await.unwrap().is_empty(), "{end}");
         }
     }
 
@@ -14099,5 +14068,281 @@ mod lifecycle_tests {
         lab.set_project(ACCT, lab_client::testing::FakeLab::project(ACCT, "free", 0));
         check_spend(&state, &mut SpendRefusals::default(), 0).await;
         assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Running);
+    }
+
+    // -- Jobs the store does not hold, and the concurrent-job limit --------
+
+    #[tokio::test]
+    async fn a_crawl_that_cannot_be_stored_is_refused_before_it_starts() {
+        let bus = ChannelBus::new();
+        let frontier = bus.consumer();
+        frontier.subscribe(&[topic_names::URL_FRONTIER]).unwrap();
+        let mut state = test_state(&bus);
+        let store = Arc::new(TerminalStore::default());
+        store.refuses_inserts.store(true, Ordering::Relaxed);
+        state.job_store = Some(store.clone());
+        persist_on(&state);
+        let state = Arc::new(state);
+        // An earlier run of the same crawl, which this one must not mark.
+        replace_job(&state, "earlier", "http://127.0.0.1:7700", 1, &[]);
+        let config: CrawlConfig = serde_json::from_value(serde_json::json!({
+            "start_urls": ["https://a.test"],
+            "index_uid": "idx",
+            "meilisearch": {"url": "http://127.0.0.1:7700", "api_key": "k"}
+        }))
+        .unwrap();
+
+        let Err(err) = do_create_crawl(&state, config, Some(&ctx())).await else {
+            panic!("refused");
+        };
+
+        assert_eq!(err.code, "service_unavailable");
+        assert_eq!(err.retry_after, Some(5));
+        let seed: Option<serde_json::Value> =
+            frontier.poll_one(Duration::from_millis(100)).await.unwrap();
+        assert!(seed.is_none(), "no seed published");
+        assert_eq!(state.crawl.jobs.read().len(), 1, "only the earlier run");
+        assert_eq!(state.crawl.accounting.read().len(), 1);
+        assert!(!state.is_overlapped("earlier"));
+        // The insert may have reached the database all the same.
+        state.flush_to_db(store.as_ref()).await;
+        assert!(store
+            .writes
+            .lock()
+            .iter()
+            .all(|(_, status, _)| *status == JobStatus::Failed));
+        assert!(!store.writes.lock().is_empty());
+    }
+
+    #[test]
+    fn a_config_with_a_nul_character_is_refused() {
+        for extra in [
+            serde_json::json!({"source": "x\u{0}"}),
+            serde_json::json!({"headers": {"X-A\u{0}": "b"}}),
+            serde_json::json!({"url_patterns": {"include": ["https://a.test/\u{0}"]}}),
+        ] {
+            let mut body = serde_json::json!({
+                "start_urls": ["https://a.test"], "index_uid": "a"
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut config: CrawlConfig = serde_json::from_value(body).unwrap();
+            let err = validate_crawl_config(&mut config).expect_err(&extra.to_string());
+            assert_eq!(err.code, "validation_error");
+        }
+    }
+
+    #[tokio::test]
+    async fn jobs_the_store_does_not_know_count_toward_the_limit() {
+        let bus = ChannelBus::new();
+        let mut state = test_state(&bus);
+        let store = Arc::new(TerminalStore::default());
+        state.job_store = Some(store.clone());
+        for id in ["mine", "paused", "theirs"] {
+            running_job(&state, id, 1);
+        }
+        with_account(&state, "mine");
+        with_account(&state, "paused");
+        state.pause("paused").unwrap();
+        assert_eq!(state.active_job_count(ACCT).await, 1);
+        // The row of a job paused just now still reads running.
+        *store.active.lock() = vec!["mine".into(), "paused".into()];
+        assert_eq!(state.active_job_count(ACCT).await, 1);
+    }
+
+    /// `tenant()` on the free plan: one job at a time.
+    fn free_tenant() -> Option<Extension<AuthenticatedAccount>> {
+        tenant().map(|Extension(account)| {
+            Extension(AuthenticatedAccount {
+                limits: Some(scrapix_auth::Limits {
+                    concurrent_jobs: 1,
+                    rate_limit_rpm: 60,
+                    max_depth: 3,
+                    js_rendering: false,
+                }),
+                ..account
+            })
+        })
+    }
+
+    async fn resume_as_tenant(state: &Arc<AppState>, job_id: &str) -> Result<String, String> {
+        resume_job(State(state.clone()), free_tenant(), Path(job_id.into()))
+            .await
+            .map(|Json(job)| job.status)
+            .map_err(|e| e.code)
+    }
+
+    #[tokio::test]
+    async fn resuming_is_subject_to_the_balance_and_the_concurrent_job_limit() {
+        use lab_client::testing::FakeLab;
+        let bus = ChannelBus::new();
+        let (state, lab, _outbox) = crawl_with_a_lab(&bus).await;
+        let state = Arc::new(state);
+        running_job(&state, "j2", 1);
+        with_account(&state, "j2");
+        state.pause("j1").unwrap();
+
+        assert_eq!(
+            resume_as_tenant(&state, "j2").await,
+            Err("conflict".into()),
+            "running: the limit does not matter"
+        );
+        assert_eq!(
+            resume_as_tenant(&state, "j1").await,
+            Err("quota_exceeded".into())
+        );
+        assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Paused);
+
+        state.pause("j2").unwrap();
+        lab.set_project(ACCT, FakeLab::project(ACCT, "free", 0));
+        state
+            .lab_api
+            .as_ref()
+            .unwrap()
+            .refresh_balance(ACCT)
+            .await
+            .unwrap();
+        assert_eq!(
+            resume_as_tenant(&state, "j1").await,
+            Err("insufficient_credits".into())
+        );
+        assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Paused);
+
+        lab.set_project(ACCT, FakeLab::project(ACCT, "free", 1_000));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(resume_as_tenant(&state, "j1").await, Ok("running".into()));
+    }
+
+    #[tokio::test]
+    async fn jobs_resumed_at_once_do_not_pass_the_limit_together() {
+        let bus = ChannelBus::new();
+        let (state, _lab, _outbox) = crawl_with_a_lab(&bus).await;
+        let state = Arc::new(state);
+        state.pause("j1").unwrap();
+        let ids: Vec<String> = (0..10).map(|n| format!("p{n}")).collect();
+        for id in &ids {
+            running_job(&state, id, 1);
+            with_account(&state, id);
+            state.pause(id).unwrap();
+        }
+        let results =
+            futures::future::join_all(ids.iter().map(|id| resume_as_tenant(&state, id))).await;
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(state.active_job_count(ACCT).await, 1);
+    }
+
+    // -- What a finished crawl leaves behind -------------------------------
+
+    /// A crawl whose cleanup of earlier documents Meilisearch refuses is
+    /// still charged for its pages, once.
+    #[tokio::test]
+    async fn a_failed_replace_cleanup_is_charged_for_the_pages_crawled() {
+        let bus = ChannelBus::new();
+        let ms = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(
+                serde_json::json!({"message": "The provided API key is invalid.",
+                    "code": "invalid_api_key", "type": "auth", "link": ""}),
+            ))
+            .mount(&ms)
+            .await;
+        let mut state = test_state(&bus);
+        let outbox = with_memory_lab(&mut state);
+        replace_job(&state, "j1", &ms.uri(), 3, &[]);
+        with_account(&state, "j1");
+
+        assert_eq!(complete(&state, "j1").await.status, JobStatus::Failed);
+
+        assert_eq!(bills(&state), (1, 3));
+        state.flush_to_db(&TerminalStore::watching(&outbox)).await;
+        assert_eq!(reported_pages(&outbox), vec![3]);
+    }
+
+    fn offline_clickhouse() -> scrapix_storage::clickhouse::ClickHouseConfig {
+        scrapix_storage::clickhouse::ClickHouseConfig {
+            url: "http://127.0.0.1:1".into(),
+            auto_create_tables: false,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn every_finished_crawl_that_fetched_pages_leaves_one_analytics_row() {
+        for end in ["complete", "cancel", "stall", "nothing"] {
+            let bus = ChannelBus::new();
+            let mut state = test_state(&bus);
+            let storage = ClickHouseStorage::new(offline_clickhouse()).await.unwrap();
+            let batcher = Arc::new(RequestEventBatcher::new(storage, 50, "request_events"));
+            state.analytics.request_batcher = Some(batcher.clone());
+            running_job(&state, "j1", 3);
+            state.process_event("j1", &progress("j1", 3, 3, 0));
+            if end != "nothing" {
+                crawl_pages(&state, "j1", 0..2);
+                state.process_event("j1", &failed("j1", "m2"));
+            }
+            match end {
+                "complete" => {
+                    for n in 0..2 {
+                        state.process_event("j1", &indexed("j1", &format!("m{n}")));
+                    }
+                    complete(&state, "j1").await;
+                }
+                "stall" => {
+                    let later = Instant::now() + Duration::from_secs(1801);
+                    state.finalize_job("j1", Finalize::FailStalled, later).await;
+                }
+                _ => {
+                    state.cancel("j1").unwrap();
+                }
+            }
+            assert!(is_terminal(&state.get_job("j1").unwrap().status), "{end}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let rows = usize::from(end != "nothing");
+            assert_eq!(batcher.pending_count(), rows, "{end}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_event_history_is_read_one_bounded_page_at_a_time() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+        let clickhouse = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&clickhouse)
+            .await;
+        let bus = ChannelBus::new();
+        let mut state = test_state(&bus);
+        let storage = ClickHouseStorage::new(scrapix_storage::clickhouse::ClickHouseConfig {
+            url: clickhouse.uri(),
+            ..offline_clickhouse()
+        })
+        .await
+        .unwrap();
+        state.analytics_store = Some(Arc::new(analytics::AnalyticsState::with_storage(storage)));
+        let state = Arc::new(state);
+        running_job(&state, "j1", 1);
+        let history = |limit: u32, filter: &str| {
+            get_job_events_history(
+                State(state.clone()),
+                None,
+                Path("j1".into()),
+                Query(JobEventsHistoryParams {
+                    limit,
+                    offset: 0,
+                    filter: filter.into(),
+                }),
+            )
+        };
+
+        let Json(page) = history(u32::MAX, "page_failed").await.unwrap();
+        assert_eq!(page.limit, MAX_HISTORY_LIMIT);
+        let sent = clickhouse.received_requests().await.unwrap();
+        let query = format!("{} {}", sent[0].url, String::from_utf8_lossy(&sent[0].body));
+        assert!(!query.contains(&u32::MAX.to_string()), "{query}");
+        assert!(query.contains(&MAX_HISTORY_LIMIT.to_string()), "{query}");
+        assert_eq!(history(10, "").await.unwrap().limit, 10);
+        let err = history(10, "nonsense").await.err().unwrap();
+        assert_eq!(err.code, "validation_error");
     }
 }

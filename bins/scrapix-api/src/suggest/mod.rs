@@ -637,7 +637,7 @@ impl SuggestRunner {
                     url: final_url,
                     success: outcome.item.success,
                     error,
-                    payload: outcome.payload,
+                    payload: serde_json::from_str(outcome.payload.get()).unwrap_or_default(),
                 },
             ));
         }

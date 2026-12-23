@@ -21,7 +21,8 @@
 //! scrapix-crawler = { version = "0.1", features = ["browser-cdp"] }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,29 +41,32 @@ use chromiumoxide::cdp::browser_protocol::page::{
 use chromiumoxide::cdp::browser_protocol::target::{
     CreateBrowserContextParams, CreateTargetParams,
 };
+use chromiumoxide::handler::HandlerConfig;
 use chromiumoxide::Page;
 use chrono::Utc;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
-use tracing::{debug, instrument, warn, Instrument};
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{AbortHandle, JoinHandle};
+use tracing::{debug, info, instrument, warn, Instrument};
 
 use scrapix_core::{CrawlUrl, RawPage, Result, ScrapixError};
-
-use chromiumoxide::cdp::browser_protocol::network::{Headers, SetExtraHttpHeadersParams};
 
 use scrapix_core::browser::Action;
 
 use scrapix_core::browser::RequestCookie;
 
 use crate::cdp_actions::{
-    eval_isolated, execute_actions, install_request_interception, BlockedResources, ACTIONS_BUDGET,
+    eval_isolated, execute_actions, install_request_interception, BlockedResources, SiteHeaders,
+    ACTIONS_BUDGET,
 };
 use crate::cdp_egress::{EgressProxy, Lookups};
+use crate::cdp_relay::Relay;
 use crate::cdp_stealth::{
     chrome_major, emulate_desktop, emulate_mobile, stealth_script, BrowserIdentity, LAUNCH_ARGS,
+    MOBILE_SCALE,
 };
 use crate::fetcher::FetchOptions;
 use crate::robots::RobotsCache;
@@ -77,6 +81,24 @@ pub const BROWSER_PROXY_UNSUPPORTED: &str = "per-job proxy is not supported for 
 /// cropped to this height (Chrome cannot rasterize arbitrarily tall
 /// surfaces, and the base64 payload would be unbounded).
 pub const MAX_SCREENSHOT_HEIGHT: f64 = 16_384.0;
+
+/// Widest full-page screenshot captured, in CSS pixels. Wider pages are
+/// cropped.
+pub const MAX_SCREENSHOT_WIDTH: f64 = 4096.0;
+
+/// Most device pixels of a full-page screenshot (4 bytes each while it is
+/// taken): the tallest one at the usual widths, desktop (1920) and mobile.
+/// Wider pages are cropped sooner.
+const MAX_SCREENSHOT_PIXELS: f64 = 48_000_000.0;
+
+/// The part of a page of `width` x `height` CSS pixels, drawn at `scale`
+/// device pixels each, that a full-page screenshot shows.
+fn screenshot_size(width: f64, height: f64, scale: f64) -> (f64, f64) {
+    let width = width.ceil().min(MAX_SCREENSHOT_WIDTH);
+    let tallest = (MAX_SCREENSHOT_PIXELS / (width.max(1.0) * scale * scale)).floor();
+    let height = height.ceil().min(MAX_SCREENSHOT_HEIGHT).min(tallest);
+    (width, height)
+}
 
 /// Screenshot capture options for [`CdpRenderer::render_page`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,9 +126,13 @@ const BYPASS_NOTHING: &str = "<-loopback>";
 pub struct PageOptions {
     /// User agent for this page (`None` keeps the browser's).
     pub user_agent: Option<String>,
-    /// Extra request headers for this page (`Network.setExtraHTTPHeaders`;
-    /// applies to every request the page makes, subresources included).
+    /// Extra request headers for this page: the document and what it loads
+    /// from its own host (with or without `www.`) or from `header_domains`.
+    /// Other hosts never get them, redirects included.
     pub extra_headers: Vec<(String, String)>,
+    /// More domains `extra_headers` go to, matched as a job's
+    /// `allowed_domains`.
+    pub header_domains: Vec<String>,
     /// `Some(false)` skips the robots.txt check (the SSRF check always runs).
     pub respect_robots: Option<bool>,
     /// Capture a PNG screenshot after the page loaded (and after
@@ -152,6 +178,7 @@ impl Default for PageOptions {
         Self {
             user_agent: None,
             extra_headers: Vec::new(),
+            header_domains: Vec::new(),
             respect_robots: None,
             screenshot: None,
             actions: Vec::new(),
@@ -283,8 +310,9 @@ impl DocumentResponses {
     }
 }
 
-/// The current document's URL, MIME type and HTML, one per line (the first
-/// two cannot hold a line break).
+/// The script that reads the current document: its URL, MIME type and HTML,
+/// one per line (the first two cannot hold a line break). HTML of more than
+/// `max_length` UTF-16 units is not returned, only its length, a number.
 ///
 /// One evaluation runs inside one document, so the URL is always that of
 /// the document the HTML comes from: a page that navigates while it is
@@ -293,7 +321,11 @@ impl DocumentResponses {
 /// The value is a plain string, so nothing the page defines (`toJSON`) takes
 /// part in serializing it. The DOM's own accessors are called directly: an
 /// element named `documentElement` hides the property of that name.
-pub(crate) const CAPTURE_DOCUMENT: &str = r"(() => {
+pub(crate) fn capture_script(max_length: usize) -> String {
+    CAPTURE_DOCUMENT.replace("MAX_LENGTH", &max_length.to_string())
+}
+
+const CAPTURE_DOCUMENT: &str = r"(() => {
     const get = (type, node, name) => {
         const own = Object.getOwnPropertyDescriptor(type.prototype, name);
         return own && own.get ? own.get.call(node) : node[name];
@@ -302,20 +334,46 @@ pub(crate) const CAPTURE_DOCUMENT: &str = r"(() => {
     const root = get(Document, document, 'documentElement');
     const html = (doctype ? new XMLSerializer().serializeToString(doctype) : '') +
         (root ? get(Element, root, 'outerHTML') : '');
+    if (html.length > MAX_LENGTH) return html.length;
     return location.href + '\n' + (get(Document, document, 'contentType') || '') + '\n' +
         (typeof html.toWellFormed === 'function' ? html.toWellFormed() : html);
 })()";
 
-/// Parse the value of [`CAPTURE_DOCUMENT`]: `(url, html, content type)`.
+/// What [`capture_script`] read of a document.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Captured {
+    /// `(url, html, content type)`
+    Document(String, String, Option<String>),
+    /// The size of a document that is over the limit.
+    TooLarge(usize),
+}
+
+/// The error of a document over the size limit: like the HTTP fetcher's, it
+/// is final.
+pub(crate) fn document_too_large(size: usize, max: usize) -> ScrapixError {
+    ScrapixError::Crawl(format!(
+        "Rendered page too large: {size} (max: {max} bytes)"
+    ))
+}
+
+/// Parse the value of [`capture_script`]`(max_bytes)`.
 pub(crate) fn parse_captured_document(
-    value: &str,
-) -> std::result::Result<(String, String, Option<String>), String> {
+    value: &serde_json::Value,
+    max_bytes: usize,
+) -> std::result::Result<Captured, String> {
+    if let Some(length) = value.as_f64() {
+        return Ok(Captured::TooLarge(length as usize));
+    }
+    let value = value.as_str().ok_or("the page returned no content")?;
     let mut lines = value.splitn(3, '\n');
     let (Some(url), Some(content_type), Some(html)) = (lines.next(), lines.next(), lines.next())
     else {
         return Err("unreadable page content".to_string());
     };
-    Ok((
+    if html.len() > max_bytes {
+        return Ok(Captured::TooLarge(html.len()));
+    }
+    Ok(Captured::Document(
         url.to_string(),
         html.to_string(),
         Some(content_type.to_string()).filter(|ct| !ct.is_empty()),
@@ -424,15 +482,17 @@ async fn wait_until_loaded(page: &Page, deadline: tokio::time::Instant) -> Resul
 }
 
 /// Capture `page` (see [`Snapshot`]) once its document has loaded, within
-/// `load_timeout`. The document must be the same before and after, else it
+/// the renderer's timeout. The document must be the same before and after, else it
 /// is captured again.
 async fn capture_snapshot(
     page: &Page,
     screenshot: Option<ScreenshotOptions>,
-    load_timeout: Duration,
+    scale: f64,
+    config: &CdpConfig,
 ) -> Result<Snapshot> {
+    let max_bytes = config.max_html_bytes;
     let failed = |e: String| CdpError::NavigationFailed(format!("Failed to get content: {e}"));
-    let deadline = tokio::time::Instant::now() + load_timeout;
+    let deadline = tokio::time::Instant::now() + config.timeout;
     let mut last_error = "the page kept navigating".to_string();
     for _ in 0..SNAPSHOT_ATTEMPTS {
         let frame = wait_until_loaded(page, deadline).await?;
@@ -441,7 +501,7 @@ async fn capture_snapshot(
                 // Chrome may never answer when the page is replaced under
                 // the capture.
                 let shot = tokio::select! {
-                    shot = capture_screenshot(page, opts) => shot,
+                    shot = capture_screenshot(page, opts, scale) => shot,
                     () = document_replaced(page, &frame.loader_id) => continue,
                 };
                 match shot {
@@ -459,15 +519,13 @@ async fn capture_snapshot(
         };
         // In an isolated world: the page's scripts share the document, not
         // the functions that read it.
-        let captured = eval_isolated(page, frame.id, CAPTURE_DOCUMENT).await;
+        let captured = eval_isolated(page, frame.id, &capture_script(max_bytes)).await;
         if current_frame(page).await.map_err(failed)?.loader_id != frame.loader_id {
             continue;
         }
-        let captured = captured.and_then(|value| {
-            parse_captured_document(value.as_str().ok_or("the page returned no content")?)
-        });
-        match captured {
-            Ok((url, html, content_type)) => {
+        match captured.and_then(|value| parse_captured_document(&value, max_bytes)) {
+            Ok(Captured::TooLarge(size)) => return Err(document_too_large(size, max_bytes)),
+            Ok(Captured::Document(url, html, content_type)) => {
                 return Ok(Snapshot {
                     loader_id: frame.loader_id,
                     url,
@@ -673,8 +731,9 @@ pub(crate) async fn check_render_final_url(
 /// Full-page captures use `captureBeyondViewport` with a clip of the
 /// document's content size instead of resizing the emulated viewport (as
 /// chromiumoxide's `Page::screenshot` does), so the page layout — e.g. a
-/// mobile emulation — is not disturbed by the capture.
-async fn capture_screenshot(page: &Page, opts: ScreenshotOptions) -> Result<Vec<u8>> {
+/// mobile emulation — is not disturbed by the capture. `scale` is the page's
+/// device pixels per CSS pixel.
+async fn capture_screenshot(page: &Page, opts: ScreenshotOptions, scale: f64) -> Result<Vec<u8>> {
     let _ = page.bring_to_front().await;
     let mut params = CaptureScreenshotParams::builder().format(CaptureScreenshotFormat::Png);
     if opts.full_page {
@@ -682,12 +741,8 @@ async fn capture_screenshot(page: &Page, opts: ScreenshotOptions) -> Result<Vec<
             .layout_metrics()
             .await
             .map_err(|e| CdpError::ScreenshotFailed(format!("layout metrics: {e}")))?;
-        let width = metrics.css_content_size.width.ceil();
-        let height = metrics
-            .css_content_size
-            .height
-            .ceil()
-            .min(MAX_SCREENSHOT_HEIGHT);
+        let size = metrics.css_content_size;
+        let (width, height) = screenshot_size(size.width, size.height, scale);
         if width >= 1.0 && height >= 1.0 {
             params = params.capture_beyond_viewport(true).clip(ClipRect {
                 x: 0.0,
@@ -743,13 +798,54 @@ pub enum CdpError {
     #[error("Browser connection lost")]
     ConnectionLost,
 
+    #[error("The browser is restarting")]
+    Restarting,
+
     #[error("Pool exhausted")]
     PoolExhausted,
 }
 
 impl From<CdpError> for ScrapixError {
+    /// Keeps apart what may work another time, which a crawl retries.
     fn from(err: CdpError) -> Self {
-        ScrapixError::Crawl(err.to_string())
+        match err {
+            CdpError::Timeout(_) => ScrapixError::Timeout(err.to_string()),
+            CdpError::ConnectionLost | CdpError::Restarting => {
+                ScrapixError::Connection(err.to_string())
+            }
+            _ => ScrapixError::Crawl(err.to_string()),
+        }
+    }
+}
+
+/// Chrome's network errors that say nothing lasting about the page: the ones
+/// the HTTP fetcher reports as connection errors. A certificate, a URL or a
+/// response Chrome refuses is not among them.
+const TRANSIENT_NET_ERRORS: &[&str] = &[
+    "net::ERR_ADDRESS_UNREACHABLE",
+    "net::ERR_CONNECTION_",
+    "net::ERR_EMPTY_RESPONSE",
+    "net::ERR_HTTP2_PING_FAILED",
+    "net::ERR_INTERNET_DISCONNECTED",
+    "net::ERR_NAME_",
+    "net::ERR_NETWORK_",
+    "net::ERR_PROXY_CONNECTION_FAILED",
+    "net::ERR_SOCKET_NOT_CONNECTED",
+    // The egress proxy could not connect.
+    "net::ERR_SOCKS_CONNECTION_",
+    "net::ERR_TIMED_OUT",
+    "net::ERR_TUNNEL_CONNECTION_FAILED",
+];
+
+/// The error of a navigation Chrome reports as failed.
+pub(crate) fn navigation_error(err: &chromiumoxide::error::CdpError) -> ScrapixError {
+    let message = err.to_string();
+    if matches!(err, chromiumoxide::error::CdpError::Timeout) {
+        CdpError::Timeout(message).into()
+    } else if TRANSIENT_NET_ERRORS.iter().any(|e| message.starts_with(e)) {
+        ScrapixError::Connection(format!("Navigation failed: {message}"))
+    } else {
+        CdpError::NavigationFailed(message).into()
     }
 }
 
@@ -852,8 +948,24 @@ pub struct CdpConfig {
     /// Defaults to `false` (SSRF protection); tests/self-hosting only.
     #[serde(default)]
     pub allow_private_ips: bool,
+
+    /// Largest rendered HTML returned, in bytes; a larger document is an
+    /// error.
+    #[serde(default = "default_max_html_bytes")]
+    pub max_html_bytes: usize,
 }
 
+/// Largest message the browser may send, a screenshot aside: the largest HTML
+/// (JSON takes up to three times the size of a text that is not ASCII), and
+/// at least what a request or an answer of an ordinary page can take.
+fn max_message_bytes(config: &CdpConfig) -> u64 {
+    let html = (config.max_html_bytes as u64).saturating_mul(3);
+    html.saturating_add(1024 * 1024).max(32 * 1024 * 1024)
+}
+
+fn default_max_html_bytes() -> usize {
+    10 * 1024 * 1024
+}
 fn default_true() -> bool {
     true
 }
@@ -892,6 +1004,7 @@ impl Default for CdpConfig {
             proxy: None,
             extra_args: Vec::new(),
             allow_private_ips: false,
+            max_html_bytes: default_max_html_bytes(),
         }
     }
 }
@@ -917,8 +1030,8 @@ pub struct RenderResult {
     /// Screenshot (if requested)
     pub screenshot: Option<Vec<u8>>,
 
-    /// Values of the `execute_javascript` actions, in order
-    pub javascript_returns: Vec<serde_json::Value>,
+    /// Values of the `execute_javascript` actions, in order, as JSON text
+    pub javascript_returns: Vec<Box<serde_json::value::RawValue>>,
 
     /// Console log messages
     pub console_logs: Vec<String>,
@@ -938,15 +1051,36 @@ pub struct CdpRenderer {
 }
 
 struct Inner {
-    browser: Browser,
     config: CdpConfig,
     semaphore: Arc<Semaphore>,
     robots_cache: Option<Arc<RobotsCache>>,
     console_logs: Arc<Mutex<Vec<String>>>,
     js_errors: Arc<Mutex<Vec<String>>>,
-    /// This browser's own profile directory, removed when the renderer
-    /// is closed or dropped.
-    user_data_dir: std::path::PathBuf,
+    /// The browser to render with; `None` from its loss until another one
+    /// runs.
+    browser: Arc<BrowserSlot>,
+    /// The [`keep_running`] task, until the renderer is closed.
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+type BrowserSlot = watch::Sender<Option<Arc<Launched>>>;
+
+/// One browser process and what depends on it. A render keeps the one it
+/// started on, so a replaced browser goes away with its last render.
+struct Launched {
+    /// The connection to the browser, through `_relay`.
+    browser: Browser,
+    /// The browser's process, killed when dropped.
+    process: Browser,
+    /// Holds back the messages that are too large.
+    _relay: Relay,
+    /// Set once the connection is gone, before the commands waiting for an
+    /// answer are told.
+    lost: Arc<AtomicBool>,
+    /// The task that drives the connection.
+    handler: AbortHandle,
+    /// This browser's own profile directory.
+    _profile: ProfileDir,
     /// The way out of what belongs to no render, unless the operator
     /// configured a proxy. Each render has its own (`with_tab`).
     _egress: Option<EgressProxy>,
@@ -961,6 +1095,184 @@ struct Inner {
     mobile_stealth: String,
 }
 
+impl Launched {
+    /// Start a browser. The task returned ends when its connection does.
+    async fn start(config: &CdpConfig) -> Result<(Self, JoinHandle<()>)> {
+        let profile = ProfileDir(unique_user_data_dir());
+        // An operator's proxy decides for itself what it connects to.
+        let egress = match config.proxy {
+            Some(_) => None,
+            None => Some(
+                EgressProxy::start(config.allow_private_ips, Lookups::new())
+                    .await
+                    .map_err(|e| CdpError::LaunchFailed(format!("egress proxy: {e}")))?,
+            ),
+        };
+        let browser_config =
+            CdpRenderer::build_browser_config(config, &profile.0, egress.as_ref())?;
+
+        // chromiumoxide connects to the browser it launches: that connection
+        // is dropped for one through the relay.
+        let failed = |e: String| CdpError::LaunchFailed(e);
+        let (process, _) = Browser::launch(browser_config)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let relay = Relay::start(process.websocket_address(), max_message_bytes(config))
+            .await
+            .map_err(|e| failed(format!("relay: {e}")))?;
+        let handler_config = HandlerConfig {
+            viewport: None,
+            ..Default::default()
+        };
+        let (browser, mut handler) = Browser::connect_with_config(relay.url(), handler_config)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+
+        let lost = Arc::new(AtomicBool::new(false));
+        let connection_lost = lost.clone();
+        let task = tokio::spawn(async move {
+            while let Some(event) = handler.next().await {
+                match event {
+                    Ok(()) => {}
+                    // The stream itself never ends on a closed connection.
+                    Err(e @ chromiumoxide::error::CdpError::Ws(_)) => {
+                        warn!(error = %e, "Browser connection lost");
+                        break;
+                    }
+                    Err(e) => warn!(error = %e, "Browser handler error"),
+                }
+            }
+            connection_lost.store(true, Ordering::Release);
+        });
+        let mut launched = Self {
+            browser,
+            process,
+            _relay: relay,
+            lost,
+            handler: task.abort_handle(),
+            _profile: profile,
+            _egress: egress,
+            desktop_identity: None,
+            chrome_major: String::new(),
+            desktop_stealth: String::new(),
+            mobile_stealth: String::new(),
+        };
+
+        let browser_ua = launched.browser.user_agent().await.unwrap_or_default();
+        launched.desktop_identity = config
+            .user_agent
+            .is_none()
+            .then(|| BrowserIdentity::desktop(&browser_ua));
+        launched.chrome_major = chrome_major(&browser_ua).unwrap_or_else(|| "140".to_string());
+        launched.desktop_stealth = stealth_script(Some(&BrowserIdentity::desktop(&browser_ua)));
+        launched.mobile_stealth =
+            stealth_script(Some(&BrowserIdentity::mobile(&launched.chrome_major)));
+        Ok((launched, task))
+    }
+
+    /// Whether the browser answers a trivial command in time.
+    async fn responds(&self) -> bool {
+        let answer = tokio::time::timeout(PROBE_TIMEOUT, self.browser.version()).await;
+        matches!(answer, Ok(Ok(_)))
+    }
+
+    /// Whether the connection to the browser is gone.
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire) || self.handler.is_finished()
+    }
+
+    /// Give the browser up if it answers nothing at all. One that answers
+    /// is left alone, whatever failed: it has other renders.
+    async fn give_up_unless_responding(&self) {
+        if !self.responds().await && !self.is_lost() {
+            warn!("The browser does not answer any more; replacing it");
+            self.lost.store(true, Ordering::Release);
+            self.handler.abort();
+        }
+    }
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        self.handler.abort();
+    }
+}
+
+/// Longest a browser may take to answer a trivial command.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the browser is sent a trivial command: one that hangs answers
+/// nothing, and some closed connections are only noticed when written to.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// A browser lost sooner than this counts as a failed launch.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// Longest wait between two launches.
+const MAX_RELAUNCH_DELAY: Duration = Duration::from_secs(30);
+
+/// Longest a render waits for a browser that is being replaced.
+const RESTART_WAIT: Duration = Duration::from_secs(45);
+
+/// How long to wait before the next launch, after `failures` in a row.
+fn relaunch_delay(failures: u32) -> Duration {
+    match failures {
+        0 => Duration::ZERO,
+        n => Duration::from_secs(1 << (n - 1).min(10)).min(MAX_RELAUNCH_DELAY),
+    }
+}
+
+/// Replace the browser of `slot` each time it is lost (`handler` ends). It
+/// is the only place that does, so there is never more than one launch.
+async fn keep_running(config: CdpConfig, slot: Arc<BrowserSlot>, mut handler: JoinHandle<()>) {
+    let mut failures = 0;
+    let mut started = Instant::now();
+    loop {
+        loop {
+            tokio::select! {
+                _ = &mut handler => break,
+                () = tokio::time::sleep(HEARTBEAT_INTERVAL) => {
+                    let browser = slot.borrow().clone();
+                    if let Some(browser) = browser {
+                        // Asked twice: one slow answer is no failure.
+                        if !browser.responds().await {
+                            browser.give_up_unless_responding().await;
+                        }
+                    }
+                }
+            }
+        }
+        slot.send_replace(None);
+        if started.elapsed() >= STABLE_AFTER {
+            failures = 0;
+        }
+        loop {
+            tokio::time::sleep(relaunch_delay(failures)).await;
+            failures = failures.saturating_add(1);
+            match Launched::start(&config).await {
+                Ok((browser, task)) => {
+                    info!("Browser restarted");
+                    handler = task;
+                    started = Instant::now();
+                    slot.send_replace(Some(Arc::new(browser)));
+                    break;
+                }
+                Err(e) => warn!(error = %e, failures, "Could not restart the browser"),
+            }
+        }
+    }
+}
+
+/// A profile directory, removed with its browser.
+struct ProfileDir(std::path::PathBuf);
+
+impl Drop for ProfileDir {
+    fn drop(&mut self) {
+        // Best effort: the browser process may still be exiting.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A fresh, unique profile directory for one browser launch.
 ///
 /// chromiumoxide defaults every browser to the same
@@ -969,7 +1281,7 @@ struct Inner {
 /// Chrome's profile lock — and cookies/storage would persist across
 /// restarts. Each renderer gets its own directory instead.
 fn unique_user_data_dir() -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -985,66 +1297,35 @@ fn unique_user_data_dir() -> std::path::PathBuf {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // Best effort: the browser process may still be exiting.
-        let _ = std::fs::remove_dir_all(&self.user_data_dir);
+        if let Some(supervisor) = self.supervisor.lock().take() {
+            supervisor.abort();
+        }
     }
 }
 
 impl CdpRenderer {
     /// Create a new CDP renderer with the given configuration
     pub async fn new(config: CdpConfig, robots_cache: Option<Arc<RobotsCache>>) -> Result<Self> {
-        let user_data_dir = unique_user_data_dir();
-        // An operator's proxy decides for itself what it connects to.
-        let egress = match config.proxy {
-            Some(_) => None,
-            None => Some(
-                EgressProxy::start(config.allow_private_ips, Lookups::new())
-                    .await
-                    .map_err(|e| CdpError::LaunchFailed(format!("egress proxy: {e}")))?,
-            ),
-        };
-        let browser_config = Self::build_browser_config(&config, &user_data_dir, egress.as_ref())?;
-
-        let (browser, mut handler) = Browser::launch(browser_config)
-            .await
-            .map_err(|e| CdpError::LaunchFailed(e.to_string()))?;
-
-        // Spawn handler task
-        tokio::spawn(async move {
-            while let Some(event) = handler.next().await {
-                if let Err(e) = event {
-                    warn!(error = %e, "Browser handler error");
-                }
-            }
-        });
-
-        let semaphore = Arc::new(Semaphore::new(config.max_concurrent_pages));
-
-        let browser_ua = browser.user_agent().await.unwrap_or_default();
-        let desktop_identity = config
-            .user_agent
-            .is_none()
-            .then(|| BrowserIdentity::desktop(&browser_ua));
-        let chrome_major = chrome_major(&browser_ua).unwrap_or_else(|| "140".to_string());
-        let desktop_stealth = stealth_script(Some(&BrowserIdentity::desktop(&browser_ua)));
-        let mobile_stealth = stealth_script(Some(&BrowserIdentity::mobile(&chrome_major)));
-
+        let (browser, handler) = Launched::start(&config).await?;
+        let browser = Arc::new(watch::Sender::new(Some(Arc::new(browser))));
+        let supervisor = tokio::spawn(keep_running(config.clone(), browser.clone(), handler));
         Ok(Self {
             inner: Arc::new(Inner {
-                browser,
+                semaphore: Arc::new(Semaphore::new(config.max_concurrent_pages)),
                 config,
-                semaphore,
                 robots_cache,
                 console_logs: Arc::new(Mutex::new(Vec::new())),
                 js_errors: Arc::new(Mutex::new(Vec::new())),
-                user_data_dir,
-                _egress: egress,
-                desktop_identity,
-                chrome_major,
-                desktop_stealth,
-                mobile_stealth,
+                browser,
+                supervisor: Mutex::new(Some(supervisor)),
             }),
         })
+    }
+
+    /// Whether the browser runs now. A lost one is replaced on its own.
+    pub fn is_available(&self) -> bool {
+        let browser = self.inner.browser.borrow();
+        browser.as_ref().is_some_and(|b| !b.is_lost())
     }
 
     /// Create with default configuration
@@ -1062,8 +1343,7 @@ impl CdpRenderer {
         // include `--enable-automation`), see `cdp_stealth::LAUNCH_ARGS`.
         let mut builder = BrowserConfig::builder()
             .user_data_dir(user_data_dir)
-            .disable_default_args()
-            .args(LAUNCH_ARGS.iter().copied());
+            .disable_default_args();
 
         // (Previously ignored: `CHROME_PATH` never reached the launcher.)
         if let Some(ref path) = config.executable_path {
@@ -1080,78 +1360,72 @@ impl CdpRenderer {
             builder = builder.with_head();
         }
 
-        if config.disable_gpu {
-            // Keep WebGL available through the software rasterizer: a
-            // browser without WebGL at all is itself a bot tell (its
-            // SwiftShader vendor strings are masked by the stealth script).
-            builder = builder
-                .arg("--disable-gpu")
-                .arg("--enable-unsafe-swiftshader");
-        }
-
-        if config.no_sandbox {
-            builder = builder.arg("--no-sandbox");
-            builder = builder.arg("--disable-setuid-sandbox");
-        }
-
         // No chromiumoxide viewport emulation: it would emulate 800x600
         // *with touch* on every page (a desktop browser reporting touch
         // points is a bot tell). Each page gets desktop metrics of the
         // configured size, or mobile emulation, instead (`render_on_page`).
-        builder = builder.arg(format!(
-            "--window-size={},{}",
-            config.viewport_width, config.viewport_height
-        ));
         builder = builder.viewport(None);
 
-        // Set user agent via argument
+        for (name, value) in Self::launch_flags(config, egress) {
+            builder = match value {
+                Some(value) => builder.arg((name.as_str(), value.as_str())),
+                None => builder.arg(name),
+            };
+        }
+        builder
+            .build()
+            .map_err(|e| ScrapixError::Crawl(format!("Failed to build browser config: {}", e)))
+    }
+
+    /// The browser's command line flags, by name.
+    fn launch_flags(
+        config: &CdpConfig,
+        egress: Option<&EgressProxy>,
+    ) -> BTreeMap<String, Option<String>> {
+        let mut flags = BTreeMap::new();
+        for flag in LAUNCH_ARGS {
+            add_flag(&mut flags, flag);
+        }
+        if config.disable_gpu {
+            // Chrome offers no WebGL then. `--enable-unsafe-swiftshader`
+            // would, by running the shaders of untrusted pages in a process
+            // every render shares.
+            add_flag(&mut flags, "--disable-gpu");
+        }
+        if config.no_sandbox {
+            add_flag(&mut flags, "--no-sandbox");
+            add_flag(&mut flags, "--disable-setuid-sandbox");
+        }
+        let (width, height) = (config.viewport_width, config.viewport_height);
+        add_flag(&mut flags, &format!("--window-size={width},{height}"));
         if let Some(ref user_agent) = config.user_agent {
-            builder = builder.arg(format!("--user-agent={}", user_agent));
+            add_flag(&mut flags, &format!("--user-agent={user_agent}"));
+        }
+        for arg in &config.extra_args {
+            add_flag(&mut flags, arg);
         }
 
         // Everything goes through the operator's proxy, else the egress
-        // proxy. chromiumoxide adds the `--` itself: a name that already
-        // has it is a flag Chrome ignores.
+        // proxy. Last: no other flag replaces these.
         if let Some(proxy) = config
             .proxy
             .clone()
             .or_else(|| egress.map(EgressProxy::url))
         {
-            builder = builder.arg(("proxy-server", proxy.as_str()));
-        }
-        if egress.is_some() {
-            builder = builder.arg(("proxy-bypass-list", BYPASS_NOTHING));
-        }
-        if config.proxy.is_some() || egress.is_some() {
+            add_flag(&mut flags, &format!("--proxy-server={proxy}"));
             // WebRTC's UDP goes around a proxy otherwise. The flag's name
             // depends on the browser build.
             for flag in [
-                "webrtc-ip-handling-policy",
-                "force-webrtc-ip-handling-policy",
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             ] {
-                builder = builder.arg((flag, "disable_non_proxied_udp"));
+                add_flag(&mut flags, flag);
             }
         }
-
-        // Add extra arguments
-        for arg in &config.extra_args {
-            builder = builder.arg(arg.as_str());
+        if egress.is_some() {
+            add_flag(&mut flags, &format!("--proxy-bypass-list={BYPASS_NOTHING}"));
         }
-
-        // Memory and performance optimizations
-        builder = builder
-            .arg("--disable-dev-shm-usage")
-            .arg("--disable-extensions")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync")
-            .arg("--disable-translate")
-            .arg("--metrics-recording-only")
-            .arg("--mute-audio")
-            .arg("--no-first-run");
-
-        builder
-            .build()
-            .map_err(|e| ScrapixError::Crawl(format!("Failed to build browser config: {}", e)))
+        flags
     }
 
     /// Render a page and return the result
@@ -1235,7 +1509,10 @@ impl CdpRenderer {
                 },
             )
             .await?;
-        Ok(result.javascript_returns.pop().unwrap_or_default())
+        match result.javascript_returns.pop() {
+            Some(value) => Ok(serde_json::from_str(value.get())?),
+            None => Ok(serde_json::Value::Null),
+        }
     }
 
     /// Fetch a CrawlUrl and return a RawPage
@@ -1252,8 +1529,7 @@ impl CdpRenderer {
     /// A per-job `proxy` cannot be honored by the shared browser, so it is
     /// refused ([`BROWSER_PROXY_UNSUPPORTED`]) rather than silently ignored.
     ///
-    /// Note: `Network.setExtraHTTPHeaders` applies to every request the page
-    /// makes, including subresources on other hosts.
+    /// The headers go to the page's own host and to `header_domains` only.
     pub async fn fetch_with_options(
         &self,
         url: &CrawlUrl,
@@ -1265,6 +1541,7 @@ impl CdpRenderer {
         let req = PageOptions {
             user_agent: options.user_agent.clone(),
             extra_headers: options.extra_headers.clone(),
+            header_domains: options.header_domains.clone(),
             respect_robots: options.respect_robots,
             ..Default::default()
         };
@@ -1291,25 +1568,36 @@ impl CdpRenderer {
     /// renderer only kills it in the background). A browser that does not
     /// close within 2s is killed, and so are the renders still running (or
     /// closing their tab) after 2s.
-    pub async fn close(mut self) {
-        let slots = u32::try_from(self.inner.config.max_concurrent_pages).unwrap_or(u32::MAX);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.inner.semaphore.acquire_many(slots),
-        )
-        .await;
-        let Some(inner) = Arc::get_mut(&mut self.inner) else {
-            // A render is stuck: ask the browser to exit under it.
-            let _ = self.inner.browser.execute(CloseBrowserParams {}).await;
+    pub async fn close(self) {
+        let inner = &self.inner;
+        // First: the browser must not be replaced.
+        let supervisor = inner.supervisor.lock().take();
+        if let Some(supervisor) = supervisor {
+            supervisor.abort();
+            let _ = supervisor.await;
+        }
+        let slots = u32::try_from(inner.config.max_concurrent_pages).unwrap_or(u32::MAX);
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), inner.semaphore.acquire_many(slots)).await;
+        let Some(launched) = inner.browser.send_replace(None) else {
             return;
         };
-        let _ = tokio::time::timeout(Duration::from_secs(2), inner.browser.close()).await;
-        if tokio::time::timeout(Duration::from_secs(2), inner.browser.wait())
+        let mut launched = match Arc::try_unwrap(launched) {
+            Ok(launched) => launched,
+            Err(launched) => {
+                // A render is stuck: ask the browser to exit under it.
+                let _ = launched.browser.execute(CloseBrowserParams {}).await;
+                return;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), launched.browser.close()).await;
+        let process = &mut launched.process;
+        if tokio::time::timeout(Duration::from_secs(2), process.wait())
             .await
             .is_err()
         {
-            let _ = inner.browser.kill().await;
-            let _ = inner.browser.wait().await;
+            let _ = process.kill().await;
+            let _ = process.wait().await;
         }
     }
 
@@ -1317,6 +1605,24 @@ impl CdpRenderer {
     pub fn config(&self) -> &CdpConfig {
         &self.inner.config
     }
+}
+
+/// Add a `--name` or `--name=value` flag to `flags`, without its dashes:
+/// chromiumoxide writes them itself, and Chrome ignores a flag that has them
+/// twice. The last value of a flag counts, but lists of features add up.
+fn add_flag(flags: &mut BTreeMap<String, Option<String>>, flag: &str) {
+    let flag = flag.trim_start_matches('-');
+    let (name, value) = match flag.split_once('=') {
+        Some((name, value)) => (name, Some(value.to_string())),
+        None => (flag, None),
+    };
+    let value = match (flags.get(name), value) {
+        (Some(Some(earlier)), Some(value)) if name.ends_with("-features") => {
+            Some(format!("{earlier},{value}"))
+        }
+        (_, value) => value,
+    };
+    flags.insert(name.to_string(), value);
 }
 
 /// The error of a render that ran past its `timeout`.
@@ -1348,8 +1654,52 @@ impl Inner {
         result
     }
 
+    /// The browser that runs now, or the next one when it was lost: at most
+    /// [`RESTART_WAIT`], and not past `deadline`.
+    async fn running_browser(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Arc<Launched>> {
+        let mut browser = self.browser.subscribe();
+        let limit = tokio::time::Instant::now() + RESTART_WAIT;
+        let limit = deadline.map_or(limit, |deadline| deadline.min(limit));
+        let running = browser.wait_for(|b| b.as_ref().is_some_and(|b| !b.is_lost()));
+        let browser = match tokio::time::timeout_at(limit, running).await {
+            Ok(Ok(browser)) => browser.clone(),
+            _ => None,
+        };
+        browser.ok_or_else(|| CdpError::Restarting.into())
+    }
+
     async fn with_tab(
         &self,
+        url: &str,
+        req: &PageOptions,
+        deadline: Option<tokio::time::Instant>,
+        mut caller_gone: oneshot::Receiver<()>,
+    ) -> Result<RenderResult> {
+        let browser = tokio::select! {
+            browser = self.running_browser(deadline) => browser?,
+            _ = &mut caller_gone => {
+                return Err(ScrapixError::Crawl("render cancelled".to_string()));
+            }
+        };
+        let result = self
+            .with_tab_of(&browser, url, req, deadline, caller_gone)
+            .await;
+        match result {
+            // Whatever the render ran into, it is not the page's fault.
+            Err(e) if browser.is_lost() && !matches!(e, ScrapixError::Refused(_)) => {
+                debug!(url, error = %e, "Render lost with its browser");
+                Err(CdpError::ConnectionLost.into())
+            }
+            result => result,
+        }
+    }
+
+    async fn with_tab_of(
+        &self,
+        browser: &Launched,
         url: &str,
         req: &PageOptions,
         deadline: Option<tokio::time::Instant>,
@@ -1376,19 +1726,21 @@ impl Inner {
             new_context.proxy_server = Some(egress.url());
             new_context.proxy_bypass_list = Some(BYPASS_NOTHING.to_string());
         }
-        let context = self
-            .browser
-            .create_browser_context(new_context)
-            .await
-            .map_err(|e| {
-                CdpError::LaunchFailed(format!("Failed to create browser context: {e}"))
-            })?;
+        let context = match browser.browser.create_browser_context(new_context).await {
+            Ok(context) => context,
+            Err(e) => {
+                browser.give_up_unless_responding().await;
+                return Err(ScrapixError::Connection(format!(
+                    "Failed to create browser context: {e}"
+                )));
+            }
+        };
         let mut new_tab = CreateTargetParams::new("about:blank");
         new_tab.browser_context_id = Some(context.clone());
 
-        let (result, page) = match self.browser.new_page(new_tab).await {
+        let (result, page) = match browser.browser.new_page(new_tab).await {
             Ok(page) => {
-                let render = self.render_on_page(&page, url, req, lookups, start);
+                let render = self.render_on_page(browser, &page, url, req, lookups, start);
                 let render = async {
                     match deadline {
                         Some(deadline) => tokio::time::timeout_at(deadline, render)
@@ -1406,10 +1758,11 @@ impl Inner {
                 };
                 (result, Some(page))
             }
-            Err(e) => (
-                Err(CdpError::LaunchFailed(format!("Failed to create page: {e}")).into()),
-                None,
-            ),
+            Err(e) => {
+                browser.give_up_unless_responding().await;
+                let e = ScrapixError::Connection(format!("Failed to create page: {e}"));
+                (Err(e), None)
+            }
         };
 
         // The page is read: its connections end here, however long the
@@ -1417,7 +1770,7 @@ impl Inner {
         drop(egress);
         // Disposing the context closes every tab in it, popups included,
         // without running their `beforeunload` handlers.
-        if let Err(e) = self.browser.dispose_browser_context(context).await {
+        if let Err(e) = browser.browser.dispose_browser_context(context).await {
             warn!(error = %e, "Could not dispose of a render's browser context");
             if let Some(page) = page {
                 let _ = page.close().await;
@@ -1430,6 +1783,7 @@ impl Inner {
     /// document it ends on.
     async fn render_on_page(
         &self,
+        browser: &Launched,
         page: &Page,
         url: &str,
         req: &PageOptions,
@@ -1444,24 +1798,36 @@ impl Inner {
 
         // Page setup. Each step sets a separate piece of page state (init
         // scripts, blocked URLs, request interception, user agent, device
-        // metrics, cookies, extra headers), none reads what another wrote,
+        // metrics, cookies), none reads what another wrote,
         // and all of them are awaited before the navigation, so they are
         // sent together instead of one round trip after the other. Steps
         // whose order matters stay serial inside their own future (the
         // stealth script before `inject_script`, metrics before touch).
         let blocked = self.blocked_resources(req);
         let guard_requests = req.guard_requests;
+        let headers = SiteHeaders::new(url, &req.extra_headers, &req.header_domains);
+        let has_headers = headers.is_some();
         let interception = async {
-            if !guard_requests && !blocked.any() {
+            if !guard_requests && !has_headers && !blocked.any() {
                 return Ok(None);
             }
             let guard_mode = guard_requests.then_some(self.config.allow_private_ips);
-            match install_request_interception(page, &main_frame, guard_mode, lookups, blocked)
-                .await
+            match install_request_interception(
+                page,
+                &main_frame,
+                guard_mode,
+                lookups,
+                blocked,
+                headers,
+            )
+            .await
             {
                 Ok(interception) => Ok(Some(interception)),
-                // The guard is a security check: fail closed.
-                Err(e) if guard_requests => Err(ScrapixError::from(CdpError::NavigationFailed(e))),
+                // The guard is a security check: fail closed. A page asked
+                // for without its headers is another page.
+                Err(e) if guard_requests || has_headers => {
+                    Err(ScrapixError::from(CdpError::NavigationFailed(e)))
+                }
                 // Blocking alone is an optimization: render without it.
                 Err(e) => {
                     warn!(error = %e, "Could not block subresources on the page");
@@ -1469,7 +1835,7 @@ impl Inner {
                 }
             }
         };
-        // Per-job user agent, device and headers, set on this page only (the
+        // Per-job user agent and device, set on this page only (the
         // browser is shared by every job on the worker).
         let identity = async {
             if let Some(ua) = req.user_agent.as_deref() {
@@ -1477,11 +1843,11 @@ impl Inner {
                     .await
                     .map_err(|e| CdpError::NavigationFailed(format!("set user agent: {e}")))?;
             } else if req.mobile {
-                BrowserIdentity::mobile(&self.chrome_major)
+                BrowserIdentity::mobile(&browser.chrome_major)
                     .apply(page)
                     .await
                     .map_err(CdpError::NavigationFailed)?;
-            } else if let Some(identity) = &self.desktop_identity {
+            } else if let Some(identity) = &browser.desktop_identity {
                 identity
                     .apply(page)
                     .await
@@ -1518,31 +1884,15 @@ impl Inner {
             }
             Ok::<(), ScrapixError>(())
         };
-        let extra_headers = async {
-            if !req.extra_headers.is_empty() {
-                let headers: serde_json::Map<String, serde_json::Value> = req
-                    .extra_headers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                    .collect();
-                page.execute(SetExtraHttpHeadersParams::new(Headers::new(
-                    serde_json::Value::Object(headers),
-                )))
-                .await
-                .map_err(|e| CdpError::NavigationFailed(format!("set extra headers: {e}")))?;
-            }
-            Ok::<(), ScrapixError>(())
-        };
         let responses = DocumentResponses::watch(page, main_frame.clone());
-        let (scripts, (), responses, interception, identity, device, cookies, extra_headers) = tokio::join!(
-            self.setup_page(page, req.mobile),
+        let (scripts, (), responses, interception, identity, device, cookies) = tokio::join!(
+            self.setup_page(browser, page, req.mobile),
             block_link_local_urls(page),
             responses,
             interception,
             identity,
             device,
             cookies,
-            extra_headers,
         );
         scripts?;
         let responses = responses.map_err(CdpError::NavigationFailed)?;
@@ -1552,7 +1902,6 @@ impl Inner {
         identity?;
         device?;
         cookies?;
-        extra_headers?;
 
         // Navigate to URL
         let refused = async {
@@ -1580,7 +1929,7 @@ impl Inner {
                 Some((r, status))
             });
             let Some((response, status)) = answer else {
-                return Err(CdpError::NavigationFailed(e.to_string()).into());
+                return Err(navigation_error(&e));
             };
             check_render_final_url(&response.url, url, self.config.allow_private_ips).await?;
             return Ok(RenderResult {
@@ -1636,9 +1985,10 @@ impl Inner {
             })?
         };
 
+        let scale = if req.mobile { MOBILE_SCALE } else { 1.0 };
         // Read the page once, then check the URL that was read: nothing the
         // page does during the check can change what is returned.
-        let snapshot = capture_snapshot(page, req.screenshot, self.config.timeout).await?;
+        let snapshot = capture_snapshot(page, req.screenshot, scale, &self.config).await?;
         let final_url = snapshot.url;
         check_render_final_url(&final_url, url, self.config.allow_private_ips).await?;
         if final_url.starts_with("chrome-error:") {
@@ -1709,12 +2059,12 @@ impl Inner {
     }
 
     /// Setup page with configured options
-    async fn setup_page(&self, page: &Page, mobile: bool) -> Result<()> {
+    async fn setup_page(&self, browser: &Launched, page: &Page, mobile: bool) -> Result<()> {
         // Fingerprint patches, before any page script (every page).
         let stealth = if mobile {
-            &self.mobile_stealth
+            &browser.mobile_stealth
         } else {
-            &self.desktop_stealth
+            &browser.desktop_stealth
         };
         page.evaluate_on_new_document(stealth.as_str())
             .await
@@ -1744,7 +2094,7 @@ impl Inner {
         tokio::time::timeout(timeout, page.wait_for_navigation_response())
             .await
             .map_err(|_| CdpError::Timeout(label.to_string()))?
-            .map_err(|e| CdpError::NavigationFailed(e.to_string()))?;
+            .map_err(|e| navigation_error(&e))?;
         if settle {
             // Additional wait for network to settle
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1879,6 +2229,12 @@ impl CdpRendererBuilder {
         self
     }
 
+    /// Largest rendered HTML returned (see [`CdpConfig::max_html_bytes`]).
+    pub fn max_html_bytes(mut self, max: usize) -> Self {
+        self.config.max_html_bytes = max;
+        self
+    }
+
     pub fn robots_cache(mut self, cache: Arc<RobotsCache>) -> Self {
         self.robots_cache = Some(cache);
         self
@@ -1919,12 +2275,27 @@ mod tests {
         Some(builder.build().await.expect("launch test browser"))
     }
 
+    /// The browser `renderer` runs now.
+    fn running(renderer: &CdpRenderer) -> Arc<Launched> {
+        let browser = renderer.inner.browser.borrow().clone();
+        browser.expect("a running browser")
+    }
+
+    /// Stop the egress proxy of the browser itself.
+    fn drop_browser_proxy(renderer: &CdpRenderer) {
+        renderer.inner.browser.send_modify(|browser| {
+            let browser = browser.as_mut().and_then(Arc::get_mut);
+            browser.expect("no render runs")._egress = None;
+        });
+    }
+
     /// Tabs and browser contexts open in the browser.
     async fn open_tabs_and_contexts(renderer: &CdpRenderer) -> (usize, usize) {
         use chromiumoxide::cdp::browser_protocol::target::{
             GetBrowserContextsParams, GetTargetsParams,
         };
-        let browser = &renderer.inner.browser;
+        let launched = running(renderer);
+        let browser = &launched.browser;
         let targets = browser.execute(GetTargetsParams::default()).await.unwrap();
         let contexts = browser
             .execute(GetBrowserContextsParams::default())
@@ -2068,13 +2439,13 @@ mod tests {
         use wiremock::matchers::{path, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let Some(mut renderer) = test_renderer(2).await else {
+        let Some(renderer) = test_renderer(2).await else {
             eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
             return;
         };
         for browser_proxy in [true, false] {
             if !browser_proxy {
-                Arc::get_mut(&mut renderer.inner).unwrap()._egress = None;
+                drop_browser_proxy(&renderer);
             }
             let server = MockServer::start().await;
             // Every "internal" path, addressed by raw loopback IP (never public).
@@ -2199,13 +2570,12 @@ mod tests {
     async fn a_tab_outside_a_render_reaches_no_internal_address() {
         use wiremock::MockServer;
 
-        let Some(mut renderer) = test_renderer(1).await else {
+        let Some(renderer) = test_renderer(1).await else {
             eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
             return;
         };
         let server = MockServer::start().await;
-        let page = renderer
-            .inner
+        let page = running(&renderer)
             .browser
             .new_page("about:blank")
             .await
@@ -2216,7 +2586,7 @@ mod tests {
         let _ = page.goto(format!("{public}/public/page")).await;
         assert!(!asked_for(&server, "/public/page").await.is_empty());
 
-        Arc::get_mut(&mut renderer.inner).unwrap()._egress = None;
+        drop_browser_proxy(&renderer);
         let _ = page.goto(format!("{public}/public/unproxied")).await;
         assert!(asked_for(&server, "/public/unproxied").await.is_empty());
         renderer.close().await;
@@ -2230,8 +2600,7 @@ mod tests {
             eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
             return;
         };
-        let page = renderer
-            .inner
+        let page = running(&renderer)
             .browser
             .new_page("about:blank")
             .await
@@ -2242,15 +2611,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let value: String = page
-            .evaluate(CAPTURE_DOCUMENT)
+        let value: serde_json::Value = page
+            .evaluate(capture_script(1000))
             .await
             .unwrap()
             .into_value()
             .unwrap();
         assert_eq!(
-            parse_captured_document(&value).unwrap(),
-            (
+            parse_captured_document(&value, 1000).unwrap(),
+            Captured::Document(
                 "about:blank".to_string(),
                 "<html><head></head><body><p>one\ntwo</p></body></html>".to_string(),
                 Some("text/html".to_string())
@@ -2261,12 +2630,307 @@ mod tests {
 
     #[test]
     fn a_value_that_is_no_capture_is_an_error() {
-        assert!(parse_captured_document("").is_err());
-        assert!(parse_captured_document("https://example.com/\ntext/html").is_err());
+        let parse = |value: serde_json::Value| parse_captured_document(&value, 3);
+        assert!(parse(serde_json::Value::Null).is_err());
+        assert!(parse("".into()).is_err());
+        assert!(parse("https://example.com/\ntext/html".into()).is_err());
         assert_eq!(
-            parse_captured_document("https://example.com/\n\n").unwrap(),
-            ("https://example.com/".to_string(), String::new(), None)
+            parse("https://example.com/\n\n".into()).unwrap(),
+            Captured::Document("https://example.com/".to_string(), String::new(), None)
         );
+        // The limit is in bytes; the page counts UTF-16 units.
+        assert_eq!(parse(4.into()).unwrap(), Captured::TooLarge(4));
+        assert_eq!(parse("u\n\néé".into()).unwrap(), Captured::TooLarge(4));
+    }
+
+    #[test]
+    fn screenshots_are_bounded_in_size_and_area() {
+        // The usual pages are cut at the maximum height only.
+        assert_eq!(screenshot_size(1920.0, 1e6, 1.0), (1920.0, 16_384.0));
+        assert_eq!(screenshot_size(412.0, 1e6, MOBILE_SCALE), (412.0, 16_384.0));
+        assert_eq!(screenshot_size(1279.5, 99.5, 1.0), (1280.0, 100.0));
+        for scale in [1.0, MOBILE_SCALE] {
+            let (width, height) = screenshot_size(1e5, 1e5, scale);
+            assert_eq!(width, MAX_SCREENSHOT_WIDTH);
+            assert!(width * height * scale * scale <= MAX_SCREENSHOT_PIXELS);
+            assert!(height > 1000.0, "{height}");
+        }
+    }
+
+    #[test]
+    fn navigation_errors_that_may_pass_are_told_apart() {
+        use chromiumoxide::error::CdpError as Chrome;
+        let error = |text: &str| navigation_error(&Chrome::ChromeMessage(text.to_string()));
+        for text in [
+            "net::ERR_CONNECTION_RESET",
+            "net::ERR_CONNECTION_TIMED_OUT",
+            "net::ERR_NETWORK_CHANGED",
+            "net::ERR_NAME_NOT_RESOLVED",
+            "net::ERR_SOCKS_CONNECTION_FAILED",
+        ] {
+            let error = error(text);
+            assert!(matches!(error, ScrapixError::Connection(_)), "{error:?}");
+        }
+        for text in [
+            "net::ERR_CERT_DATE_INVALID",
+            "net::ERR_INVALID_URL",
+            "net::ERR_ABORTED",
+            "Cannot navigate to invalid URL",
+        ] {
+            let error = error(text);
+            assert!(matches!(error, ScrapixError::Crawl(_)), "{error:?}");
+        }
+        let timeout = navigation_error(&Chrome::Timeout);
+        assert!(matches!(timeout, ScrapixError::Timeout(_)), "{timeout:?}");
+        let lost = ScrapixError::from(CdpError::ConnectionLost);
+        assert!(matches!(lost, ScrapixError::Connection(_)), "{lost:?}");
+    }
+
+    #[test]
+    fn relaunches_are_spaced_out() {
+        assert_eq!(relaunch_delay(0), Duration::ZERO);
+        assert_eq!(relaunch_delay(1), Duration::from_secs(1));
+        assert_eq!(relaunch_delay(3), Duration::from_secs(4));
+        assert_eq!(relaunch_delay(u32::MAX), MAX_RELAUNCH_DELAY);
+    }
+
+    /// The names of the flags, as chromiumoxide takes them, and their values.
+    #[test]
+    fn launch_flags_are_named_without_their_dashes() {
+        let config = CdpConfig {
+            no_sandbox: true,
+            proxy: Some("http://proxy.test:3128".to_string()),
+            user_agent: Some("Bot/1.0 (a=b)".to_string()),
+            extra_args: vec![
+                "--window-size=800,600".to_string(),
+                "--disable-features=A,B".to_string(),
+                "disable-features=C".to_string(),
+                "--proxy-server=direct://".to_string(),
+            ],
+            ..Default::default()
+        };
+        let flags = CdpRenderer::launch_flags(&config, None);
+        assert!(flags.keys().all(|name| !name.starts_with('-')), "{flags:?}");
+        let value = |name: &str| flags.get(name).cloned();
+        assert_eq!(value("no-sandbox"), Some(None));
+        assert_eq!(value("disable-gpu"), Some(None));
+        // Off unless the operator asks for it.
+        assert_eq!(value("enable-unsafe-swiftshader"), None);
+        for (name, expected) in [
+            ("window-size", "800,600"),
+            ("user-agent", "Bot/1.0 (a=b)"),
+            ("disable-features", "A,B,C"),
+            ("proxy-server", "http://proxy.test:3128"),
+        ] {
+            assert_eq!(value(name), Some(Some(expected.to_string())), "{name}");
+        }
+        let flags = CdpRenderer::launch_flags(&CdpConfig::default(), None);
+        assert!(!flags.contains_key("no-sandbox"));
+    }
+
+    /// The process ID of the browser itself.
+    async fn browser_pid(renderer: &CdpRenderer) -> String {
+        use chromiumoxide::cdp::browser_protocol::system_info::GetProcessInfoParams;
+        let launched = running(renderer);
+        let info = launched
+            .browser
+            .execute(GetProcessInfoParams::default())
+            .await
+            .unwrap();
+        let processes = &info.result.process_info;
+        let browser = processes.iter().find(|p| p.r#type == "browser").unwrap();
+        browser.id.to_string()
+    }
+
+    fn signal(signal: &str, pid: &str) {
+        let sent = std::process::Command::new("kill")
+            .args([signal, pid])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    }
+
+    /// Wait until `done`, 20 s at most.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Serve a page that loads at `/fast` and one that does not at `/slow`.
+    async fn fast_and_slow() -> (wiremock::MockServer, String) {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let slow = "<html><body>slow<script src='/slow.js'></script></body></html>";
+        for (route, body, delay) in [
+            ("/fast", "<html><body>fast</body></html>", 0),
+            ("/slow", slow, 0),
+            ("/slow.js", "", 25),
+        ] {
+            let response = ResponseTemplate::new(200)
+                .set_body_raw(body, "text/html")
+                .set_delay(Duration::from_secs(delay));
+            Mock::given(path(route))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let base = server.uri().replace("127.0.0.1", "localhost");
+        (server, base)
+    }
+
+    /// The flags Chrome was really started with.
+    #[tokio::test]
+    async fn launch_flags_reach_the_browser() {
+        let Some(renderer) = test_renderer(1).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let pid = browser_pid(&renderer).await;
+        let command = std::process::Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &pid])
+            .output()
+            .unwrap();
+        let command = String::from_utf8_lossy(&command.stdout).to_string();
+        assert!(!command.contains(" ----"), "{command}");
+        for flag in [
+            " --disable-gpu",
+            " --disable-background-networking",
+            " --window-size=1920,1080",
+            " --proxy-server=socks5://127.0.0.1:",
+            " --proxy-bypass-list=<-loopback>",
+            " --webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ] {
+            assert!(command.contains(flag), "no{flag}: {command}");
+        }
+        renderer.close().await;
+    }
+
+    /// A browser that dies is replaced once, however many renders need it,
+    /// and `is_available` says when there is none.
+    #[tokio::test]
+    async fn a_dead_browser_is_replaced() {
+        let Some(renderer) = test_renderer(4).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let renderer = Arc::new(renderer);
+        let (_server, base) = fast_and_slow().await;
+        assert!(renderer.is_available());
+        let first = running(&renderer);
+        let old_profile = first._profile.0.clone();
+
+        let slow = format!("{base}/slow");
+        let lost = tokio::spawn({
+            let renderer = renderer.clone();
+            async move { renderer.render(&slow).await.map(|p| p.html) }
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let killed = Instant::now();
+        signal("-KILL", &browser_pid(&renderer).await);
+
+        // The render in flight fails at once, as one worth another try.
+        let error = lost.await.unwrap().unwrap_err();
+        assert!(matches!(error, ScrapixError::Connection(_)), "{error:?}");
+        assert!(killed.elapsed() < Duration::from_secs(5));
+        assert!(first.is_lost());
+        drop(first);
+
+        // The next ones wait for the new browser, and share it.
+        let mut launches = renderer.inner.browser.subscribe();
+        let fast = format!("{base}/fast");
+        let renders = futures::future::join_all((0..4).map(|_| renderer.render(&fast))).await;
+        for render in renders {
+            assert!(render.unwrap().html.contains("fast"));
+        }
+        assert!(renderer.is_available());
+        launches.mark_unchanged();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!launches.has_changed().unwrap(), "launched again");
+        assert!(!old_profile.exists(), "the old profile is left behind");
+        Arc::try_unwrap(renderer).ok().unwrap().close().await;
+    }
+
+    /// While no browser can be started there is none, a render says so
+    /// within its own time, and launches go on.
+    #[tokio::test]
+    async fn a_browser_that_cannot_restart_is_unavailable() {
+        let Some(renderer) = test_renderer(1).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let (_server, base) = fast_and_slow().await;
+        let supervisor = renderer.inner.supervisor.lock().take().unwrap();
+        supervisor.abort();
+        let _ = supervisor.await;
+        // The same renderer, whose browser is gone from its disk.
+        let broken = CdpConfig {
+            executable_path: Some("/nonexistent/chrome".to_string()),
+            ..renderer.inner.config.clone()
+        };
+        let ended = tokio::spawn(async {});
+        *renderer.inner.supervisor.lock() = Some(tokio::spawn(keep_running(
+            broken,
+            renderer.inner.browser.clone(),
+            ended,
+        )));
+        until("still available", || !renderer.is_available()).await;
+        let options = PageOptions {
+            timeout: Some(Duration::from_millis(500)),
+            ..Default::default()
+        };
+        let error = renderer
+            .render_page(&format!("{base}/fast"), &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ScrapixError::Connection(_)), "{error:?}");
+        assert!(!renderer.is_available());
+        renderer.close().await;
+    }
+
+    /// A browser that answers nothing is given up; one that failed a render
+    /// and answers keeps its other renders.
+    #[tokio::test]
+    async fn only_a_browser_that_does_not_answer_is_given_up() {
+        let Some(renderer) = test_renderer(1).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let browser = running(&renderer);
+        browser.give_up_unless_responding().await;
+        assert!(!browser.is_lost());
+        let pid = browser_pid(&renderer).await;
+        signal("-STOP", &pid);
+        browser.give_up_unless_responding().await;
+        assert!(browser.is_lost());
+        drop(browser);
+        until("not replaced", || renderer.is_available()).await;
+        assert_ne!(browser_pid(&renderer).await, pid);
+        renderer.close().await;
+    }
+
+    /// A browser that hangs is replaced though no render needs a new tab:
+    /// the renders in flight fail without waiting for their own limits.
+    #[tokio::test]
+    async fn a_browser_that_hangs_is_replaced_without_a_render() {
+        let Some(renderer) = test_renderer(1).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let browser = running(&renderer);
+        signal("-STOP", &browser_pid(&renderer).await);
+        let limit = HEARTBEAT_INTERVAL + 2 * PROBE_TIMEOUT + Duration::from_secs(5);
+        let started = Instant::now();
+        while !browser.is_lost() {
+            assert!(started.elapsed() < limit, "still waiting for it");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(browser);
+        until("not replaced", || renderer.is_available()).await;
+        renderer.close().await;
     }
 
     #[test]

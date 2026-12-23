@@ -65,6 +65,8 @@ job that fails (or completes empty) later:
 | An `index_uid` that is not 1 to 511 characters among `a-z`, `A-Z`, `0-9`, `-`, `_` | `400 validation_error` (`index_uid: ...`) |
 | `features.ai_summary` / `features.ai_extraction` enabled on a standalone server without an AI provider (a hosted crawl is accepted: a team without AI gets its pages indexed without enrichment, with a job warning) | `503 service_unavailable` |
 | `"crawler_type": "browser"` when the crawlers have no browser (`crawl_browser_available: false` in [`GET /health/services`](/api-reference/diagnostics)) | `503 render_js_unavailable` |
+| The job store does not answer, so the job cannot be saved | `503 service_unavailable`, with `Retry-After` |
+| A NUL character (`\u0000`) anywhere in the config | `400 validation_error` |
 | Concurrent-job limit of the plan reached (hosted) | `429 quota_exceeded` |
 
 ### Response
@@ -117,11 +119,11 @@ This prevents domain explosion during crawling.
 
 When `index_strategy` is `"replace"`, Scrapix:
 
-1. Writes the crawled pages to the target index as it goes
+1. Writes the crawled pages to the target index as it goes: new and old documents are served together until it completes
 2. On completion, checks that the new documents are in the index
 3. Deletes the documents of an earlier run whose pages no longer exist, and keeps those it could not check
 
-If the crawl fails or is cancelled before step 3, nothing is deleted. Cancelling or pausing it during step 3 stops the deletion. See [Replace and shared indexes](/configuration/crawl-configs#replace-and-shared-indexes) for what is kept.
+If the crawl fails or is cancelled before step 3, nothing is deleted, and what it already wrote stays. Cancelling or pausing it during step 3 stops the deletion. See [Replace and shared indexes](/configuration/crawl-configs#replace-and-shared-indexes) for what is kept.
 
 ### Example
 
@@ -214,14 +216,17 @@ The request body is identical to `POST /crawl`. The response is a full `JobStatu
 }
 ```
 
-If the job fails, the endpoint returns an error:
+If the crawl fails or is cancelled, the endpoint returns `422` with the code `job_failed`, never a `200`. `details.job_id` is the job, for `GET /job/{id}/status`:
 
 ```json
 {
-  "error": "Crawl failed: connection timeout on seed URL",
-  "code": "job_failed"
+  "error": "No page could be crawled (1 failures)",
+  "code": "job_failed",
+  "details": { "job_id": "550e8400-e29b-41d4-a716-446655440000" }
 }
 ```
+
+If the engine shuts down before the crawl ends, the answer is a `503` (`service_unavailable`), also with `details.job_id`. The job is kept: follow it after the restart rather than sending the request again, which would start a second crawl.
 
 ### Including results
 

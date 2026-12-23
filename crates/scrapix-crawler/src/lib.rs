@@ -62,6 +62,7 @@
 //! ```
 
 pub mod bot_protection;
+mod charset;
 pub mod dns;
 pub mod extractor;
 pub mod fetcher;
@@ -75,6 +76,8 @@ pub mod sitemap;
 pub mod cdp_actions;
 #[cfg(feature = "browser-cdp")]
 mod cdp_egress;
+#[cfg(feature = "browser-cdp")]
+mod cdp_relay;
 #[cfg(feature = "browser-cdp")]
 pub(crate) mod cdp_stealth;
 #[cfg(feature = "browser-cdp")]
@@ -113,7 +116,7 @@ pub use sitemap::{
 
 // CDP renderer re-exports
 #[cfg(feature = "browser-cdp")]
-pub use cdp_actions::{ACTIONS_BUDGET, ACTION_TIMEOUT};
+pub use cdp_actions::{ACTIONS_BUDGET, ACTION_TIMEOUT, MAX_JAVASCRIPT_RETURNS_BYTES};
 #[cfg(feature = "browser-cdp")]
 pub use renderer_cdp::{
     CdpConfig, CdpError, CdpRenderer, CdpRendererBuilder, PageOptions, RenderResult,

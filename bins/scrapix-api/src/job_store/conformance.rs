@@ -93,12 +93,13 @@ pub(super) async fn accounting_and_active_recovery(s: Arc<dyn JobStore>) {
     let active: Vec<String> = s
         .load_active_jobs()
         .await
+        .unwrap()
         .into_iter()
         .map(|j| j.job_id)
         .collect();
     assert!(active.contains(&"ac-run".to_string()));
     assert!(!active.contains(&"ac-done".to_string()));
-    let acc = s.load_active_job_accounting().await;
+    let acc = s.load_active_job_accounting().await.unwrap();
     assert!(acc
         .iter()
         .any(|(id, v)| id == "ac-run" && v == &json!({"dispatched": 3})));
@@ -178,7 +179,7 @@ pub(super) async fn delete_only_finished_owned_jobs(s: Arc<dyn JobStore>) {
     done.status = JobStatus::Completed;
     done.project_id = Some(project.into());
     s.insert_job(&done).await.unwrap();
-    s.store_result_page("dl-done", 1, "https://e.com/1", true, &json!({"n": 1}))
+    s.store_result_page("dl-done", 1, "https://e.com/1", true, &raw(json!({"n": 1})))
         .await
         .unwrap();
     let mut running = job("dl-run");
@@ -194,11 +195,16 @@ pub(super) async fn delete_only_finished_owned_jobs(s: Arc<dyn JobStore>) {
 
     assert!(s.delete_job("dl-done", Some(project)).await.unwrap());
     assert!(s.get_job("dl-done", None).await.is_none());
-    assert_eq!(s.result_pages("dl-done", 0, 10).await.unwrap(), (vec![], 0));
+    let (rows, total) = s.result_pages("dl-done", 0, 10).await.unwrap();
+    assert!(rows.is_empty() && total == 0);
     assert!(
         !s.delete_job("dl-done", None).await.unwrap(),
         "already gone"
     );
+}
+
+fn raw(value: serde_json::Value) -> Box<serde_json::value::RawValue> {
+    serde_json::value::to_raw_value(&value).unwrap()
 }
 
 pub(super) async fn job_results_pages_and_summary(s: Arc<dyn JobStore>) {
@@ -209,17 +215,21 @@ pub(super) async fn job_results_pages_and_summary(s: Arc<dyn JobStore>) {
             seq,
             &format!("https://e.com/{seq}"),
             true,
-            &json!({"n": seq}),
+            &raw(json!({"n": seq})),
         )
         .await
         .unwrap();
     }
     // duplicate seq is ignored
-    s.store_result_page("jr-1", 2, "https://e.com/2", true, &json!({"n": 99}))
+    s.store_result_page("jr-1", 2, "https://e.com/2", true, &raw(json!({"n": 99})))
         .await
         .unwrap();
     let (rows, total) = s.result_pages("jr-1", 1, 10).await.unwrap();
     assert_eq!(total, 3);
+    let rows: Vec<(u64, serde_json::Value)> = rows
+        .into_iter()
+        .map(|(seq, payload)| (seq, serde_json::from_str(payload.get()).unwrap()))
+        .collect();
     assert_eq!(rows, vec![(2, json!({"n": 2})), (3, json!({"n": 3}))]);
     assert_eq!(s.load_result_summary("jr-1").await.unwrap(), None);
     s.store_result_summary("jr-1", &json!({"v": 1}))

@@ -900,6 +900,14 @@ pub struct FetchFeedback {
     /// keeps the previous behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_ms: Option<u64>,
+    /// The job fetches through its own proxies: a refusal is aimed at them,
+    /// so the frontier slows this job down, not every job on the domain.
+    #[serde(default)]
+    pub proxied: bool,
+    /// `fetch_ms` is the time a browser took to render the page, not the
+    /// server's response time.
+    #[serde(default)]
+    pub rendered: bool,
     /// When the feedback was produced (ms since epoch)
     #[serde(default)]
     pub timestamp: i64,

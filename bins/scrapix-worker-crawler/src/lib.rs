@@ -24,6 +24,7 @@ pub mod job_fetch;
 pub mod outcome;
 pub mod page_history;
 mod publish;
+mod sitemaps;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -35,13 +36,13 @@ use scrapix_lifecycle::{
     shutdown_timeout_from_env, spawn_idle_watchdog, spawn_shutdown_deadline, spawn_wake_listener,
     wake_port_from_env,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tracing::{debug, info, warn};
 
 use scrapix_core::{CrawlUrl, UrlPatterns};
 use scrapix_crawler::{
-    is_non_page_url_for, url_allowed, ExtractorConfig, HttpFetcher, HttpFetcherBuilder,
-    RobotsConfig, SitemapConfig, SitemapParser, UrlExtractor,
+    is_non_page_url_for, sitemap::DiscoveryControl, url_allowed, ExtractorConfig, HttpFetcher,
+    HttpFetcherBuilder, RobotsConfig, SitemapConfig, SitemapParser, UrlExtractor,
 };
 #[cfg(feature = "browser")]
 use scrapix_crawler::{CdpRenderer, CdpRendererBuilder, LightpandaConfig, LightpandaRenderer};
@@ -58,6 +59,7 @@ use std::collections::HashSet;
 
 use crate::job_fetch::JobFetchShaper;
 use crate::publish::{send_concurrently, PublishedLinks, SEND_CONCURRENCY};
+use crate::sitemaps::{Cut, Discoveries, Owner, PendingDiscovery, Timing};
 
 /// Crawler worker for fetching web pages from the URL frontier
 #[derive(Parser, Debug)]
@@ -397,6 +399,8 @@ struct CrawlerWorker {
     /// sitemap seeds (Task 7: discovery used to be keyed by worker+domain
     /// only, so a second job on an already-seen domain got nothing).
     sitemap_seen: Arc<SitemapSeen>,
+    /// The sitemap discoveries started and not settled (see [`sitemaps`]).
+    discoveries: Discoveries,
     /// Jobs cancelled or finished (from `JOB_STATUS`): their messages are
     /// acked without work (spec R5).
     cancelled: Arc<CancelledJobs>,
@@ -459,6 +463,15 @@ impl SitemapSeen {
         inner.set.insert(key.clone());
         inner.order.push_back(key);
         true
+    }
+
+    /// Forget a pair whose discovery was not started.
+    fn forget(&self, job_id: &str, domain: &str) {
+        let key = (job_id.to_string(), domain.to_string());
+        let mut inner = self.inner.lock();
+        if inner.set.remove(&key) {
+            inner.order.retain(|seen| *seen != key);
+        }
     }
 }
 
@@ -675,6 +688,7 @@ impl CrawlerWorker {
                 .allow_private_ips(args.allow_private_ips)
                 .timeout(Duration::from_secs(args.browser_timeout))
                 .max_concurrent_pages(args.browser_concurrency)
+                .max_html_bytes(args.max_body_size_mb * 1024 * 1024)
                 .headless(args.browser_headless);
 
             if let Some(ref chrome_path) = args.chrome_path {
@@ -712,6 +726,7 @@ impl CrawlerWorker {
                     max_connections: args.lightpanda_connections,
                     timeout: Duration::from_secs(args.browser_timeout),
                     allow_private_ips: args.allow_private_ips,
+                    max_html_bytes: args.max_body_size_mb * 1024 * 1024,
                     ..LightpandaConfig::default()
                 };
                 match LightpandaRenderer::new(config, Some(fetcher_robots_cache.clone())).await {
@@ -793,6 +808,7 @@ impl CrawlerWorker {
             shaper: JobFetchShaper::default(),
             crawl_history,
             sitemap_seen: Arc::new(SitemapSeen::new(SITEMAP_SEEN_CAPACITY)),
+            discoveries: Discoveries::new(Timing::new(shutdown_timeout_from_env())),
             cancelled: Arc::new(CancelledJobs::default()),
             control_consumer: None,
             published_links: PublishedLinks::default(),
@@ -863,6 +879,7 @@ impl CrawlerWorker {
 
         // Cleanup
         self.shutdown.store(true, Ordering::Relaxed);
+        self.finish_discoveries().await;
         metrics_handle.abort();
         if let Some(h) = control_handle {
             h.abort();
@@ -921,8 +938,8 @@ impl CrawlerWorker {
     /// `sitemap_seen`'s one-shot dedup slot for the pair), so the caller
     /// must call it at most once per page, before publishing that page's
     /// `PageCrawled` (R-18): the result is exactly what `PageCrawled`'s
-    /// `sitemap_pending` flag must carry, and true here obligates the
-    /// caller to spawn [`Self::maybe_discover_sitemaps`], which then
+    /// `sitemap_pending` flag must carry, and once that event may be out the
+    /// caller must have [`Self::discover_sitemaps`] run, which then
     /// guarantees a matching `SitemapPublished`.
     ///
     /// `parent.job.sitemap.enabled` (when the message carries a job spec)
@@ -950,7 +967,8 @@ impl CrawlerWorker {
     }
 
     /// Run `(job_id, domain)`'s sitemap discovery and publish every accepted
-    /// URL to the frontier as a child of `parent`.
+    /// URL to the frontier as a child of `parent`. Without an `owner` (it has
+    /// too many), nothing is read and it is settled as incomplete.
     ///
     /// Only called after [`Self::sitemap_discovery_should_run`] returned
     /// true for this exact `parent`, so this method's only job is to run
@@ -962,9 +980,8 @@ impl CrawlerWorker {
     /// can balance (R-18). This is why the actual discovery work lives in
     /// [`Self::run_sitemap_discovery`], which never returns an `Err`: every
     /// failure mode collapses to a `0` count instead, so there is exactly
-    /// one exit path from this function and it always publishes. This
-    /// method itself cannot fail either — it always returns the discovered
-    /// count, publish failures included (they're logged, not propagated).
+    /// one exit path from this function and it always publishes (again and
+    /// again when the send fails, see [`Self::publish_settled`]).
     ///
     /// Sitemap URLs are derived from `parent` via `UrlMessage::child`, so
     /// they carry every job-scoped field (job spec, limits, features, ...).
@@ -975,15 +992,35 @@ impl CrawlerWorker {
     /// link extraction uses, and by [`is_non_page_url_for`] honoring the
     /// job's PDF/document opt-ins, so a PDF (or `.docx`, ...) sitemap entry
     /// is kept when the job enables that format.
-    async fn maybe_discover_sitemaps(
-        &self,
-        domain: &str,
-        origin: &str,
-        parent: &UrlMessage,
-    ) -> usize {
+    async fn discover_sitemaps(&self, discovery: &PendingDiscovery, owner: Option<&Owner>) {
+        let PendingDiscovery {
+            origin,
+            domain,
+            parent,
+        } = discovery;
         let job_id = parent.job_id.as_str();
 
-        let (published, incomplete) = self.run_sitemap_discovery(domain, origin, parent).await;
+        let turn = match owner {
+            Some(owner) => self
+                .discovery_turn(job_id, owner)
+                .await
+                .map(|turn| (owner, turn)),
+            None => Err(Cut::Deadline),
+        };
+        let (published, incomplete) = match turn {
+            Ok((owner, _turn)) => self.run_sitemap_discovery(discovery, owner).await,
+            Err(reason) => {
+                if reason != Cut::JobOver {
+                    warn!(
+                        domain,
+                        job_id,
+                        ?reason,
+                        "Sitemaps not read: too many others were before them"
+                    );
+                }
+                (Vec::new(), true)
+            }
+        };
         let discovered_count = published.len();
 
         if discovered_count > 0 {
@@ -1018,18 +1055,10 @@ impl CrawlerWorker {
             timestamp,
             incomplete,
         };
-        match self.publish_event(job_id, &sitemap_published).await {
-            // The entries are sent and counted: pages linking to them need
-            // not publish them again.
-            Ok(()) => self.record_published_links(job_id, &published),
-            Err(e) => warn!(
-                domain,
-                error = %e,
-                "Failed to publish SitemapPublished event; this job's work accounting may never balance for this domain"
-            ),
-        }
-
-        discovered_count
+        self.publish_settled(job_id, &sitemap_published).await;
+        // The entries are sent and counted: pages linking to them need not
+        // publish them again.
+        self.record_published_links(job_id, &published);
     }
 
     /// Fetch, filter and publish this domain's sitemap URLs to the
@@ -1038,17 +1067,24 @@ impl CrawlerWorker {
     /// whether entries may be missing from them because a sitemap was not
     /// read whole or an entry could not be sent.
     ///
+    /// The sitemaps are read until [`Self::discovery_cut`]; what they gave
+    /// up to there is published, unless the job is over.
+    ///
     /// Never fails outward: a missing parser, a fetch error, an empty
     /// result, or every entry being filtered out all collapse to `0`, so
-    /// [`Self::maybe_discover_sitemaps`] can always publish
+    /// [`Self::discover_sitemaps`] can always publish
     /// `SitemapPublished` afterward without an extra branch for "did
     /// discovery even run".
     async fn run_sitemap_discovery(
         &self,
-        domain: &str,
-        origin: &str,
-        parent: &UrlMessage,
+        discovery: &PendingDiscovery,
+        owner: &Owner,
     ) -> (Vec<u64>, bool) {
+        let PendingDiscovery {
+            origin,
+            domain,
+            parent,
+        } = discovery;
         let explicit_urls: &[String] = match parent.job.as_ref() {
             Some(job) => job.sitemap.urls.as_slice(),
             None => &[],
@@ -1059,29 +1095,45 @@ impl CrawlerWorker {
             None => return (Vec::new(), false),
         };
 
-        let mut incomplete = false;
-        let sitemap_entries = if !explicit_urls.is_empty() {
-            let mut all_urls = Vec::new();
-            for url in explicit_urls {
-                let sitemap = sitemap_parser.read(url).await;
-                incomplete |= sitemap.incomplete;
-                all_urls.extend(sitemap.urls);
+        let (stop, stopped) = watch::channel(false);
+        let control = DiscoveryControl {
+            stop: stopped,
+            files: self.discoveries.files(owner),
+        };
+        let read = async {
+            if !explicit_urls.is_empty() {
+                let read = sitemap_parser.read_all_with(explicit_urls, control).await;
+                return (read.urls, read.incomplete);
             }
-            all_urls
-        } else {
             // Use the same full discovery as /map: fetch robots.txt, follow
             // all sub-sitemaps, on the page's own scheme and port.
-            match sitemap_parser.discover(origin).await {
-                Ok(found) => {
-                    incomplete = found.incomplete;
-                    found.urls
-                }
+            match sitemap_parser.discover_with(origin, control).await {
+                Ok(found) => (found.urls, found.incomplete),
                 Err(e) => {
                     debug!(domain, error = %e, "Sitemap discovery failed");
-                    return (Vec::new(), false);
+                    (Vec::new(), false)
                 }
             }
         };
+        tokio::pin!(read);
+        let mut cut = None;
+        let (sitemap_entries, mut incomplete) = loop {
+            tokio::select! {
+                biased;
+                read = &mut read => break read,
+                reason = self.discovery_cut(&parent.job_id, self.discoveries.timing.read), if cut.is_none() => {
+                    cut = Some(reason);
+                    let _ = stop.send(true);
+                }
+            }
+        };
+        match cut {
+            Some(Cut::JobOver) => return (Vec::new(), true),
+            Some(reason) => {
+                warn!(domain, job_id = %parent.job_id, ?reason, "Sitemaps not read to the end");
+            }
+            None => {}
+        }
 
         info!(
             domain,
@@ -1214,9 +1266,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     // Idle watchdog: if no URLs processed for IDLE_EXIT_MINUTES (default 10),
     // exit cleanly so the platform can suspend this machine to zero cost.
-    let idle_metrics = worker.metrics.clone();
+    // Sitemaps being read count as work.
+    let idle_worker = worker.clone();
+    let sitemap_ticks = AtomicU64::new(0);
     let idle_handle = spawn_idle_watchdog(
-        move || idle_metrics.urls_processed.load(Ordering::Relaxed),
+        move || {
+            let tick = u64::from(idle_worker.discoveries.any());
+            let ticks = sitemap_ticks.fetch_add(tick, Ordering::Relaxed) + tick;
+            idle_worker.metrics.urls_processed.load(Ordering::Relaxed) + ticks
+        },
         idle_minutes_from_env(10.0),
         worker.shutdown.clone(),
     );

@@ -182,7 +182,7 @@ just content   # cargo watch for content only
 
 Start a crawl:
 ```bash
-scrapix crawl -p examples/simple-crawl.json
+scrapix crawl examples/simple-crawl.json
 ```
 
 ## Docker Compose
@@ -210,17 +210,17 @@ Use these commands to quickly analyze system state during debugging (requires AP
 ```bash
 # System-wide stats (jobs, domains tracked, success rate)
 scrapix stats
-scrapix stats -o json
+scrapix stats --json
 
 # Recent errors with status codes and domain breakdown
 scrapix errors --last 20
 scrapix errors --job <job_id>
-scrapix errors -o json
+scrapix errors --json
 
 # Per-domain statistics (requests, success rate, avg latency)
 scrapix domains --top 20
 scrapix domains --filter wikipedia
-scrapix domains -o json
+scrapix domains --json
 
 # Check API health
 scrapix health
@@ -276,7 +276,7 @@ scrapix analytics error-dist --hours 24
 scrapix analytics job-stats --job-id abc123
 
 # JSON output
-scrapix analytics kpis -o json
+scrapix analytics kpis --json
 ```
 
 ### REST API
@@ -546,7 +546,8 @@ and the restarted engine finalizes those jobs again.
   when absent).
 - Error code → status (`ApiError::into_response`): `quota_exceeded` 429,
   `fetch_error` 502, `render_js_unavailable` 503, `forbidden` 403, `timeout`
-  504, `analytics_unavailable` 404 (`/analytics/v0/*` without ClickHouse).
+  504, `analytics_unavailable` 404 (`/analytics/v0/*` without ClickHouse),
+  `job_failed` 422 (`POST /crawl/sync` of a crawl that failed or was cancelled).
 - `POST /job/{id}/pause` / `POST /job/{id}/resume` — the frontier stops
   dispatching a paused job's URLs (in-flight pages finish, and links they
   discover keep being **admitted** into the queue, just not dispatched); a
@@ -637,6 +638,25 @@ frontier, politeness state (and the frontier's admission/dedup state, via
 `FrontierStore`) is shared across every frontier instance, so more than one
 frontier instance can run at once (each holds a per-job dispatch lease).
 
+Jobs on one site share its pace: a pass starts the jobs in a random order, so
+each gets a share of the slots. What a job receives through its own `proxy`
+(`FetchFeedback.proxied`: 429, 5xx, `Retry-After`) backs off that job alone, on
+top of the domain's pace, and a proxied or browser-rendered success
+(`rendered`) never lengthens the shared delay
+(`crates/scrapix-frontier/src/politeness.rs`, mirrored in the Lua scripts).
+
+### Sitemap discovery
+
+A site's discovery is a task of the crawler that fetched its first page, started
+once that page's event is sent (`bins/scrapix-worker-crawler/src/sitemaps.rs`),
+and always ends with one `SitemapPublished`. It ends with what it has
+(`incomplete`) after 4 minutes, 2,000 files or 200 MB, after 15 minutes waiting
+for its turn, or 15 s after the worker is asked to stop; and with its job. One
+project (else one job) runs 8 of the worker's 32 discoveries and reads 4 of its
+16 files at once, which bounds memory and keeps a project from holding back
+the others. Nothing is durable: a crawler that is killed loses its running
+discoveries, and those jobs end `FailStalled` unless the page is redelivered.
+
 ### `/metrics`
 
 The engine (`scrapix-api`) exposes unauthenticated Prometheus text-format
@@ -668,7 +688,8 @@ Auth: `Bearer { token }`, `Headers { headers }` (validated against
 `Content-Type`/`Host`/`X-Scrapix-*` collisions), or
 `Hmac { secret, algorithm: "sha256", header }` sending
 `header: sha256=<hex hmac-sha256 of the body>`. `timeout_ms` is clamped to
-1000–30000ms. Up to 3 attempts total (1s then 5s backoff); a 4xx response is
+1000–30000ms. A job of any kind has at most 50 webhooks (400
+`validation_error`). Up to 3 attempts total (1s then 5s backoff); a 4xx response is
 terminal, a network error or 5xx retries. `crawl_failed` is also how
 cancellation is reported (`data.error == "cancelled"`); `batch_sent` is
 accepted in a hook's `events` list but never fires — there is no "batch
@@ -784,7 +805,7 @@ GROUP BY date ORDER BY date;
 | `KAFKA_BROKERS` | Kafka/Redpanda broker addresses |
 | `MEILISEARCH_URL` | Meilisearch server URL (API: ignored in hosted mode, warned; tenants use their Lab-registered targets) |
 | `MEILISEARCH_API_KEY` | Meilisearch API key |
-| `REDIS_URL` | Redis/DragonflyDB URL (frontier store, politeness, incremental crawls). Crawler and content workers must share it for incremental crawls: the crawler keeps the page history per tenant, destination and URL, the content worker records the pages Meilisearch accepted, and a page is answered from its history (304) only when its documents are still in the index |
+| `REDIS_URL` | Redis/DragonflyDB URL (frontier store, politeness, incremental crawls). Crawler and content workers must share it for incremental crawls: the crawler keeps the page history per tenant, destination and URL, the content worker records the pages Meilisearch accepted (one split by `block_split` once its old sections are deleted, `crates/scrapix-storage/src/follow_up.rs`), and a page is answered from its history (304) only when its documents are still in the index |
 | `CLICKHOUSE_URL` | ClickHouse HTTP URL (enables analytics API) |
 | `CLICKHOUSE_DATABASE` | ClickHouse database name (default: scrapix) |
 | `CLICKHOUSE_USER` | ClickHouse username |
@@ -848,8 +869,8 @@ This section is a guide for using the Scrapix CLI to test, benchmark, and review
 |------|---------|
 | Start infrastructure | `scrapix infra up` |
 | Stop infrastructure | `scrapix infra down` |
-| Run distributed crawl | `scrapix crawl -p config.json` |
-| Run standalone crawl | `scrapix local -p config.json` |
+| Run distributed crawl | `scrapix crawl config.json` |
+| Run standalone crawl | `scrapix local config.json` |
 | Check system status | `scrapix stats` |
 | View errors | `scrapix errors --last 20` |
 | View domain stats | `scrapix domains --top 10` |
@@ -889,8 +910,8 @@ For testing parser/extractor changes without starting Kafka/Meilisearch:
 
 ```bash
 # Standalone crawl - fetches, parses, outputs result directly
-scrapix local -c '{"start_urls":["https://example.com"],"index_uid":"test"}'
-scrapix local -p config.json --output results.json
+scrapix local '{"start_urls":["https://example.com"],"index_uid":"test"}'
+scrapix local config.json --output results.json
 ```
 
 This bypasses the distributed system entirely. Useful for:
@@ -913,7 +934,7 @@ KAFKA_BROKERS=localhost:19092 cargo run --release --bin scrapix-worker-crawler &
 KAFKA_BROKERS=localhost:19092 MEILISEARCH_URL=http://localhost:7700 MEILISEARCH_API_KEY=masterKey cargo run --release --bin scrapix-worker-content &
 
 # 3. Submit a crawl job
-scrapix crawl -p examples/simple-crawl.json
+scrapix crawl examples/simple-crawl.json
 
 # 4. Monitor progress
 scrapix status <job_id>

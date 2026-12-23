@@ -24,6 +24,7 @@ use axum::{
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
@@ -199,16 +200,73 @@ pub(crate) fn parse_batch_body(body: Value) -> Result<ParsedBatch, ApiError> {
     })
 }
 
-/// The batch's shared options as shown in the job's `config`: header
-/// values are masked (typically auth tokens).
+const MASK: &str = "***";
+
+/// Options stored as they are. Any other key but `actions` is left out.
+const STORED_OPTIONS: &[&str] = &[
+    "formats",
+    "only_main_content",
+    "include_links",
+    "render_js",
+    "timeout_ms",
+    "exclude_selectors",
+    "include_selectors",
+    "extract",
+    "ai",
+    "screenshot",
+    "mobile",
+    "parsers",
+    // Their values are masked.
+    "headers",
+    "cookies",
+];
+
+/// The batch's shared options as stored and shown in the job's `config`,
+/// without what can hold a secret: header and cookie values, typed text and
+/// scripts.
 fn redacted_options(options: &Map<String, Value>) -> Value {
-    let mut v = Value::Object(options.clone());
-    if let Some(headers) = v.get_mut("headers").and_then(|h| h.as_object_mut()) {
-        for value in headers.values_mut() {
-            *value = Value::String("***".to_string());
-        }
+    let mut stored: Map<String, Value> = options
+        .iter()
+        .filter(|(key, _)| STORED_OPTIONS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Some(headers) = stored.get_mut("headers").and_then(|h| h.as_object_mut()) {
+        headers.values_mut().for_each(|v| *v = MASK.into());
     }
-    v
+    if let Some(cookies) = stored.get_mut("cookies") {
+        *cookies = keep_fields(cookies, &["name", "domain", "path", "secure", "http_only"]);
+    }
+    if let Some(actions) = options.get("actions") {
+        let shown = ["type", "ms", "selector", "direction", "amount", "key"];
+        stored.insert("actions".to_string(), keep_fields(actions, &shown));
+    }
+    Value::Object(stored)
+}
+
+/// The items of `list` with every field masked but `shown`.
+fn keep_fields(list: &Value, shown: &[&str]) -> Value {
+    let masked = |item: &Value| match item {
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                let shown = shown.contains(&key.as_str());
+                (key.clone(), if shown { value.clone() } else { MASK.into() })
+            })
+            .collect::<Value>(),
+        // Fields given by position.
+        _ => MASK.into(),
+    };
+    match list {
+        Value::Array(items) => items.iter().map(masked).collect(),
+        _ => Value::Null,
+    }
+}
+
+/// Redact the `config` of a stored batch job, whatever version wrote it.
+pub(crate) fn redact_stored_config(config: &mut Value) {
+    if let Some(options) = config.get_mut("options") {
+        *options = options.as_object().map_or(Value::Null, redacted_options);
+    }
 }
 
 /// Scrape many URLs as one job
@@ -314,11 +372,26 @@ pub(crate) struct UrlOutcome {
     pub source_url: String,
     /// The result, typed (for bookkeeping)
     pub item: JobResultItem,
-    /// The result as stored and served (every `/scrape` field)
-    pub payload: Value,
+    /// The result as stored and served (every `/scrape` field), as text (see
+    /// `ScrapeActionsResult`)
+    pub payload: Box<RawValue>,
     pub duration_ms: u64,
     /// Stop scraping the remaining URLs (out of credits).
     pub out_of_credits: bool,
+}
+
+/// The payload of a scraped URL: its response, with the values its scripts
+/// returned still as text.
+#[derive(Serialize)]
+struct ScrapedPayload<'a> {
+    #[serde(flatten)]
+    response: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions: Option<crate::ScrapeActionsResult>,
+}
+
+fn raw(payload: &impl Serialize) -> Box<RawValue> {
+    to_raw_value(payload).unwrap_or_else(|_| RawValue::NULL.to_owned())
 }
 
 fn error_outcome(index: usize, url: &str, code: &str, message: String) -> UrlOutcome {
@@ -333,7 +406,7 @@ fn error_outcome(index: usize, url: &str, code: &str, message: String) -> UrlOut
         }),
         ..Default::default()
     };
-    let payload = serde_json::to_value(&item).unwrap_or(Value::Null);
+    let payload = raw(&item);
     UrlOutcome {
         index,
         source_url: url.to_string(),
@@ -372,7 +445,8 @@ pub(crate) async fn scrape_one(
             out.duration_ms = duration_ms;
             out
         }
-        Ok(Ok(response)) => {
+        Ok(Ok(mut response)) => {
+            let actions = response.actions.take();
             let mut payload = serde_json::to_value(&response).unwrap_or(Value::Null);
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("source_url".into(), Value::String(url.to_string()));
@@ -397,6 +471,10 @@ pub(crate) async fn scrape_one(
             // Read from the payload in place: only the fields the item
             // has are copied, not the whole result.
             let item = JobResultItem::deserialize(&payload).unwrap_or_default();
+            let payload = raw(&ScrapedPayload {
+                response: &payload,
+                actions,
+            });
             UrlOutcome {
                 index,
                 source_url: url.to_string(),
@@ -675,7 +753,11 @@ mod tests {
                 .unwrap();
             assert_eq!(page.job_type, JobKind::BatchScrape);
             let empty = page.data.is_empty();
-            out.extend(page.data);
+            out.extend(
+                page.data
+                    .iter()
+                    .map(|item| serde_json::from_str::<Value>(item.get()).unwrap()),
+            );
             match page.next {
                 // A running job always hands back a cursor: stop polling
                 // once a page comes back empty.
@@ -726,6 +808,52 @@ mod tests {
         assert_eq!(parsed.sample.url, "https://a.test/1");
         let redacted = redacted_options(&parsed.options);
         assert_eq!(redacted["headers"]["Authorization"], "***");
+    }
+
+    #[test]
+    fn stored_options_hold_no_secret() {
+        let parsed = parse_batch_body(serde_json::json!({
+            "urls": ["https://a.test/1"],
+            "render_js": true,
+            "cookies": [
+                {"name": "session", "value": "s3cret", "domain": "a.test"},
+                ["session", "s3cret"]
+            ],
+            "actions": [
+                {"type": "write", "selector": "#password", "text": "s3cret"},
+                {"type": "press", "key": "Enter"},
+                {"type": "execute_javascript", "script": "login('s3cret')"}
+            ],
+            "made_up": {"token": "s3cret"}
+        }))
+        .unwrap();
+        let stored = redacted_options(&parsed.options);
+        assert!(!stored.to_string().contains("s3cret"), "{stored}");
+        assert_eq!(stored["cookies"][0]["name"], "session");
+        assert_eq!(stored["actions"][0]["selector"], "#password");
+        assert_eq!(stored["actions"][1]["key"], "Enter");
+        assert_eq!(stored["render_js"], true);
+        // The runner still has the real ones.
+        assert_eq!(parsed.options["cookies"][0]["value"], "s3cret");
+    }
+
+    /// The status masks the options whatever version stored them.
+    #[test]
+    fn the_status_of_an_older_batch_shows_no_secret() {
+        let mut job = scrapix_core::JobState::new("j", "");
+        job.config = Some(serde_json::json!({
+            "job_type": "batch_scrape",
+            "urls_count": 1,
+            "options": {
+                "formats": ["markdown"],
+                "cookies": [{"name": "session", "value": "s3cret"}],
+                "actions": [{"type": "write", "selector": "#p", "text": "s3cret"}]
+            }
+        }));
+        let status = serde_json::to_value(crate::JobStatusResponse::from(job)).unwrap();
+        assert!(!status.to_string().contains("s3cret"), "{status}");
+        assert_eq!(status["config"]["urls_count"], 1);
+        assert_eq!(status["config"]["options"]["formats"][0], "markdown");
     }
 
     #[tokio::test]
@@ -783,12 +911,29 @@ mod tests {
             "{}",
             error.message
         );
-        assert_eq!(blocked.payload["error"]["code"], "bot_protection");
+        let payload: Value = serde_json::from_str(blocked.payload.get()).unwrap();
+        assert_eq!(payload["error"]["code"], "bot_protection");
 
         let plain = scrape_one(&state, &None, &options, 1, &format!("{base}/forbidden")).await;
         let error = plain.item.error.expect("an error");
         assert_eq!(error.code, "http_error");
         assert_eq!(error.message, "HTTP 403");
+    }
+
+    /// What the scripts of a page returned is stored without being parsed.
+    #[test]
+    fn a_result_keeps_the_scripts_values_as_text() {
+        let values = r#"[1e2,{"b":1,"a":[null]}]"#;
+        let payload = raw(&ScrapedPayload {
+            response: &serde_json::json!({"success": true, "url": "https://a.test"}),
+            actions: Some(crate::ScrapeActionsResult {
+                javascript_returns: serde_json::from_str(values).unwrap(),
+            }),
+        });
+        assert!(payload.get().contains(values), "{}", payload.get());
+        let parsed: Value = serde_json::from_str(payload.get()).unwrap();
+        assert_eq!(parsed["url"], "https://a.test");
+        assert_eq!(parsed["actions"]["javascript_returns"][1]["b"], 1);
     }
 
     /// SCR-74 acceptance: a 100-URL batch against a local server, with
@@ -1028,7 +1173,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(state.get_job(&response.job_id).unwrap().pages_crawled, held);
 
-        state.resume(&response.job_id).unwrap();
+        state.resume(&response.job_id, None).unwrap();
         let job = wait_terminal(&state, &response.job_id).await;
         assert_eq!(job.status, JobStatus::Completed);
         assert_eq!(job.pages_crawled, 20);

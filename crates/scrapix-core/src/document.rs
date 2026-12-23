@@ -452,7 +452,7 @@ pub struct JobState {
     /// sanctioned way this field's secrets leave the process is an actual
     /// HTTP delivery. `Vec::default()` (empty) is used on deserialize.
     #[serde(skip)]
-    pub webhooks: Vec<crate::config::WebhookConfig>,
+    pub webhooks: Vec<std::sync::Arc<crate::config::WebhookConfig>>,
 }
 
 impl JobState {

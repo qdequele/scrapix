@@ -11,7 +11,11 @@ mod conformance;
 pub mod postgres;
 pub mod sqlite;
 
+use serde_json::value::RawValue;
+use std::time::Duration;
+
 use scrapix_core::{JobState, JobStatus};
+use tracing::warn;
 
 pub use postgres::PgJobStore;
 pub use sqlite::SqliteJobStore;
@@ -55,6 +59,36 @@ pub(crate) fn str_to_status(s: &str) -> JobStatus {
     }
 }
 
+/// Waits between the attempts of a [`read_at_startup`].
+pub(crate) const STARTUP_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+/// Read what startup cannot do without, retrying after each of `delays`
+/// while the store fails.
+pub(crate) async fn read_at_startup<T, F>(
+    what: &str,
+    delays: &[Duration],
+    read: impl Fn() -> F,
+) -> Result<T, StoreError>
+where
+    F: std::future::Future<Output = Result<T, StoreError>>,
+{
+    for delay in delays {
+        match read().await {
+            Err(StoreError::Other(e)) => {
+                warn!(error = %e, retry_in = ?delay, "Failed to read {what} from the job store");
+                tokio::time::sleep(*delay).await;
+            }
+            done => return done,
+        }
+    }
+    read().await
+}
+
 /// Persistence for crawl/engine job state and engine-job results.
 ///
 /// Methods returning `Result` hand the error back so the caller can retry
@@ -83,9 +117,11 @@ pub trait JobStore: Send + Sync {
         entries: &[(String, serde_json::Value)],
     ) -> Result<(), StoreError>;
     /// Active (pending/running/paused) jobs, for startup recovery.
-    async fn load_active_jobs(&self) -> Vec<JobState>;
+    async fn load_active_jobs(&self) -> Result<Vec<JobState>, StoreError>;
     /// Persisted accounting of running/paused jobs, for startup recovery.
-    async fn load_active_job_accounting(&self) -> Vec<(String, serde_json::Value)>;
+    async fn load_active_job_accounting(
+        &self,
+    ) -> Result<Vec<(String, serde_json::Value)>, StoreError>;
     /// One job, scoped to `project_id` when given.
     async fn get_job(&self, job_id: &str, project_id: Option<&str>) -> Option<JobState>;
     /// Jobs newest first, scoped to `project_id` and to `status` (a
@@ -111,7 +147,7 @@ pub trait JobStore: Send + Sync {
         seq: u64,
         url: &str,
         success: bool,
-        payload: &serde_json::Value,
+        payload: &RawValue,
     ) -> Result<(), StoreError>;
     /// Store (replace) the summary of an extract job.
     async fn store_result_summary(
@@ -124,11 +160,42 @@ pub trait JobStore: Send + Sync {
         &self,
         job_id: &str,
     ) -> Result<Option<serde_json::Value>, StoreError>;
-    /// Pages with seq > `after`, ascending, at most `limit`; plus the total page count.
+    /// Pages with seq > `after`, ascending, at most `limit`; plus the total
+    /// page count. They stay text: what a script of a page returned can take a
+    /// hundred times more once parsed, and a read has up to 100 pages.
     async fn result_pages(
         &self,
         job_id: &str,
         after: u64,
         limit: usize,
-    ) -> Result<(Vec<(u64, serde_json::Value)>, u64), StoreError>;
+    ) -> Result<(Vec<(u64, Box<RawValue>)>, u64), StoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test]
+    async fn a_startup_read_is_retried_then_given_up() {
+        for (failures, read) in [(0, Ok(1)), (2, Ok(3)), (99, Err(5))] {
+            let calls = AtomicU32::new(0);
+            let answer = read_at_startup("x", &[Duration::ZERO; 4], || async {
+                let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if n > failures {
+                    Ok(n)
+                } else {
+                    Err(StoreError::Other("reset".into()))
+                }
+            })
+            .await;
+            match read {
+                Ok(n) => assert_eq!(answer.unwrap(), n),
+                Err(n) => {
+                    assert!(answer.is_err());
+                    assert_eq!(calls.load(Ordering::Relaxed), n);
+                }
+            }
+        }
+    }
 }

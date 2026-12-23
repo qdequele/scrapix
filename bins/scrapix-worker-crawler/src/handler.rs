@@ -29,6 +29,7 @@ use crate::job_fetch::{headers_allowed_for, is_proxy_failure};
 use crate::outcome::{classify, is_retryable, Outcome};
 use crate::page_history::PageRecord;
 use crate::publish::{is_message_too_large, send_concurrently, serialized_len, SEND_CONCURRENCY};
+use crate::sitemaps::PendingDiscovery;
 use crate::CrawlerWorker;
 
 /// `PageSkipped` reason of a page that answered 304 to an incremental crawl.
@@ -146,10 +147,12 @@ fn fetch_feedback(
         msg.message_id.clone(),
         msg.url.url.clone(),
     );
+    fb.proxied = via_proxy;
     match result {
         None => {}
         Some(Ok(FetchResult::Fetched(page))) => {
             fb.status = Some(page.status);
+            fb.rendered = page.js_rendered;
             if matches!(page.status, 429 | 503) {
                 fb.retry_after_ms = page
                     .headers
@@ -388,6 +391,10 @@ impl CrawlerWorker {
             debug!(url = %url.url, "Host not in allowed_domains; not sending job headers");
             options.extra_headers.clear();
         }
+        // In a browser they also go with what the page loads from these.
+        if !options.extra_headers.is_empty() {
+            options.header_domains = allowed_domains.to_vec();
+        }
 
         #[cfg(feature = "browser")]
         if self.has_browser() {
@@ -616,8 +623,10 @@ impl CrawlerWorker {
         // whether to wait for a matching `SitemapPublished` — and because
         // deciding is itself the (one-shot) dedup side effect, so it must
         // happen at most once per page, and only for a page that is
-        // reported `PageCrawled` (past the failures above).
-        let sitemap_pending = self.start_sitemap_discovery(msg, &page_final_url);
+        // reported `PageCrawled` (past the failures above). The discovery
+        // itself starts with that event, not before: a page that must be
+        // redelivered first would run it twice.
+        let discovery = self.claim_sitemap_discovery(msg, &page_final_url);
 
         let target_urls: Vec<String> = discovered_urls.iter().map(|u| u.url.clone()).collect();
         if let Some(ref graph) = self.link_graph {
@@ -686,8 +695,13 @@ impl CrawlerWorker {
             pagerank_links_sent,
             history_saved,
         );
-        raw_page_sent?;
-        let links_sent = links_sent?;
+        let links_sent = match raw_page_sent.and(links_sent) {
+            Ok(links_sent) => links_sent,
+            Err(e) => {
+                self.release_sitemap_discovery(discovery);
+                return Err(e);
+            }
+        };
         drop(raw_page_msg);
 
         // `PageCrawled` is the page's accounting event: published only once
@@ -704,9 +718,10 @@ impl CrawlerWorker {
             links_published: links_sent.len() as u64,
             url_message_id: msg.message_id.clone(),
             js_rendered,
-            sitemap_pending,
+            sitemap_pending: discovery.is_some(),
         };
-        self.publish_outcome(msg, links_sent, &event).await
+        self.publish_outcome_and_discover(msg, links_sent, &event, discovery)
+            .await
     }
 
     async fn send_raw_page(
@@ -901,18 +916,25 @@ impl CrawlerWorker {
             .unwrap_or_else(|| msg.url.url.clone());
         let links = self.stored_links(msg, record);
         debug!(url = %msg.url.url, links = links.len(), "Page not modified (304), following its stored links");
-        let sitemap_pending = self.start_sitemap_discovery(msg, &page_url);
-        let links_sent = self.publish_links(msg, links).await?;
+        let discovery = self.claim_sitemap_discovery(msg, &page_url);
+        let links_sent = match self.publish_links(msg, links).await {
+            Ok(links_sent) => links_sent,
+            Err(e) => {
+                self.release_sitemap_discovery(discovery);
+                return Err(e);
+            }
+        };
         let event = skipped_event(
             msg,
             NOT_MODIFIED,
             Skip {
                 links_published: links_sent.len() as u64,
                 not_modified: true,
-                sitemap_pending,
+                sitemap_pending: discovery.is_some(),
             },
         );
-        self.publish_outcome(msg, links_sent, &event).await
+        self.publish_outcome_and_discover(msg, links_sent, &event, discovery)
+            .await
     }
 
     /// The links to follow from a 304 page's history `record`, re-filtered by
@@ -1056,34 +1078,52 @@ impl CrawlerWorker {
         Ok(keys)
     }
 
-    /// Start `(job, host)`'s one-time sitemap discovery for a page served
-    /// at `page_url`, on that page's scheme, host and port. Returns whether
-    /// this message owns it (the `sitemap_pending` its event must carry).
+    /// Claim `(job, host)`'s one-time sitemap discovery for a page served
+    /// at `page_url`, on that page's scheme, host and port. `Some` when this
+    /// message owns it (the `sitemap_pending` its event must carry): it is
+    /// then started by [`Self::publish_outcome_and_discover`], or released.
     ///
-    /// Sitemap discovery runs in the background so it never delays the
-    /// fetch. Once `sitemap_pending` is true, `maybe_discover_sitemaps`
-    /// guarantees a `SitemapPublished` for `msg.message_id` on every path
-    /// (disabled parser, no sitemaps, fetch error) and cannot itself fail,
-    /// so accounting never waits forever for it.
-    fn start_sitemap_discovery(self: &Arc<Self>, msg: &UrlMessage, page_url: &str) -> bool {
-        let Some(parsed) = url::Url::parse(page_url).ok() else {
-            return false;
-        };
-        let Some(domain) = parsed.host_str().map(str::to_string) else {
-            return false;
-        };
-        let origin = parsed.origin().ascii_serialization();
-        if !self.sitemap_discovery_should_run(&msg.job_id, &domain, msg) {
-            return false;
+    /// Once started, `discover_sitemaps` publishes a `SitemapPublished` for
+    /// `msg.message_id` on every path (disabled parser, no sitemaps, fetch
+    /// error, worker stop), so accounting never waits forever for it.
+    fn claim_sitemap_discovery(
+        &self,
+        msg: &UrlMessage,
+        page_url: &str,
+    ) -> Option<PendingDiscovery> {
+        let parsed = url::Url::parse(page_url).ok()?;
+        let domain = parsed.host_str()?.to_string();
+        self.sitemap_discovery_should_run(&msg.job_id, &domain, msg)
+            .then(|| PendingDiscovery {
+                origin: parsed.origin().ascii_serialization(),
+                domain,
+                parent: msg.clone(),
+            })
+    }
+
+    /// Give back a claim whose page could not be published: the page is
+    /// redelivered, or another one of the host claims it.
+    fn release_sitemap_discovery(&self, discovery: Option<PendingDiscovery>) {
+        if let Some(PendingDiscovery { domain, parent, .. }) = discovery {
+            self.sitemap_seen.forget(&parent.job_id, &domain);
         }
-        let worker = self.clone();
-        let parent = msg.clone();
-        tokio::spawn(async move {
-            worker
-                .maybe_discover_sitemaps(&domain, &origin, &parent)
-                .await;
-        });
-        true
+    }
+
+    /// [`Self::publish_outcome`], then start the page's sitemap discovery
+    /// (apart from the page, see [`crate::sitemaps`]). Also after an error:
+    /// the event may be out, and the job then waits for the discovery.
+    async fn publish_outcome_and_discover(
+        self: &Arc<Self>,
+        msg: &UrlMessage,
+        links_sent: Vec<u64>,
+        event: &CrawlEvent,
+        discovery: Option<PendingDiscovery>,
+    ) -> scrapix_core::Result<()> {
+        let published = self.publish_outcome(msg, links_sent, event).await;
+        if let Some(discovery) = discovery {
+            self.start_discovery(discovery);
+        }
+        published
     }
 
     /// Transient failure: re-queue with `retry_count + 1` and a
@@ -1184,6 +1224,7 @@ impl CrawlerWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sitemaps::Timing;
     use crate::Args;
     use clap::Parser;
     use scrapix_core::JobSpec;
@@ -2219,6 +2260,224 @@ mod tests {
         }
     }
 
+    /// A page without links, and a sitemap index of two sitemaps with one
+    /// URL each: the second one answers after `delay`.
+    async fn site_with_slow_sitemap(delay: Duration) -> MockServer {
+        let server = MockServer::start().await;
+        mount_html(&server, "/", "<p>home</p>".to_string()).await;
+        let base = url(&server, "");
+        for (at, body, delay) in [
+            (
+                "/sitemap.xml",
+                format!("<sitemapindex><sitemap><loc>{base}/s1.xml</loc></sitemap><sitemap><loc>{base}/s2.xml</loc></sitemap></sitemapindex>"),
+                Duration::ZERO,
+            ),
+            (
+                "/s1.xml",
+                format!("<urlset><url><loc>{base}/one</loc></url></urlset>"),
+                Duration::ZERO,
+            ),
+            (
+                "/s2.xml",
+                format!("<urlset><url><loc>{base}/two</loc></url></urlset>"),
+                delay,
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(body)
+                        .set_delay(delay),
+                )
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    fn settled(events: &[CrawlEvent], id: &str) -> Option<(usize, bool)> {
+        events.iter().find_map(|e| match e {
+            CrawlEvent::SitemapPublished {
+                count,
+                url_message_id,
+                incomplete,
+                ..
+            } if url_message_id == id => Some((*count, *incomplete)),
+            _ => None,
+        })
+    }
+
+    fn is_settled(event: &CrawlEvent) -> bool {
+        matches!(event, CrawlEvent::SitemapPublished { .. })
+    }
+
+    async fn worker_with_timing(bus: &ChannelBus, timing: Timing) -> Arc<CrawlerWorker> {
+        let mut w = Arc::into_inner(worker_with_sitemaps(bus).await).unwrap();
+        w.discoveries.timing = timing;
+        Arc::new(w)
+    }
+
+    fn timing() -> Timing {
+        Timing::new(Duration::from_secs(90))
+    }
+
+    /// A stopping worker settles its discoveries with what they found, and
+    /// the job balances.
+    #[tokio::test]
+    async fn a_stopping_worker_settles_its_discoveries() {
+        let server = site_with_slow_sitemap(Duration::from_secs(20)).await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let grace = Duration::from_millis(500);
+        let w = worker_with_timing(&bus, Timing { grace, ..timing() }).await;
+        let msg = message(url(&server, "/"), None);
+        let (ack, acked) = tracked_ack();
+        w.handle_message(msg.clone(), ack).await;
+        assert!(acked.load(Ordering::SeqCst));
+        assert!(w.discoveries.any());
+
+        w.shutdown.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        w.finish_discoveries().await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!w.discoveries.any());
+        let events: Vec<CrawlEvent> = drain(&t.events).await;
+        assert_eq!(settled(&events, &msg.message_id), Some((1, true)));
+        assert_eq!(drain::<UrlMessage>(&t.frontier).await.len(), 1);
+
+        let mut accounting = scrapix_queue::JobAccounting::default();
+        accounting.seeds_published = 1;
+        for event in &events {
+            accounting.apply(event);
+        }
+        accounting.content_outcomes = 1;
+        // The seed and the entry went through the frontier.
+        accounting.crawl_outcomes += 1;
+        accounting.apply(&CrawlEvent::FrontierProgress {
+            job_id: msg.job_id.clone(),
+            instance_id: "f".into(),
+            received: 2,
+            admitted: 2,
+            dispatched: 2,
+            rejected: 0,
+            dropped: 0,
+            queued: 0,
+            timestamp: 1,
+        });
+        assert!(accounting.is_balanced(), "{accounting:?}");
+    }
+
+    /// One that ends soon is read whole before the worker stops.
+    #[tokio::test]
+    async fn a_stopping_worker_lets_a_short_discovery_end() {
+        let server = site_with_slow_sitemap(Duration::from_secs(1)).await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let w = worker_with_sitemaps(&bus).await;
+        let msg = message(url(&server, "/"), None);
+        w.shutdown.store(true, Ordering::SeqCst);
+        w.handle_message(msg.clone(), tracked_ack().0).await;
+        w.finish_discoveries().await;
+        let events: Vec<CrawlEvent> = drain(&t.events).await;
+        assert_eq!(settled(&events, &msg.message_id), Some((2, false)));
+    }
+
+    #[tokio::test]
+    async fn a_discovery_ends_at_its_deadline_with_what_it_found() {
+        let server = site_with_slow_sitemap(Duration::from_secs(20)).await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let read = Duration::from_millis(500);
+        let w = worker_with_timing(&bus, Timing { read, ..timing() }).await;
+        let msg = message(url(&server, "/"), None);
+        w.handle_message(msg.clone(), tracked_ack().0).await;
+        let events = wait_for_event(&t.events, Duration::from_secs(5), is_settled).await;
+        assert_eq!(settled(&events, &msg.message_id), Some((1, true)));
+    }
+
+    /// A cancelled job's sitemaps are not read further, nor published.
+    #[tokio::test]
+    async fn a_discovery_ends_with_its_job() {
+        let server = site_with_slow_sitemap(Duration::from_secs(20)).await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let w = worker_with_sitemaps(&bus).await;
+        let msg = message(url(&server, "/"), None);
+        w.handle_message(msg.clone(), tracked_ack().0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.cancelled.insert("job-1");
+        let events = wait_for_event(&t.events, Duration::from_secs(5), is_settled).await;
+        assert_eq!(settled(&events, &msg.message_id), Some((0, true)));
+        assert!(drain::<UrlMessage>(&t.frontier).await.is_empty());
+    }
+
+    /// A discovery on `server` started by a page of `account`'s job.
+    fn discovery_of(account: &str, server: &MockServer) -> PendingDiscovery {
+        let mut parent = message(url(server, "/"), None).account(account);
+        parent.job_id = format!("job-of-{account}");
+        PendingDiscovery {
+            origin: url(server, ""),
+            domain: "localhost".into(),
+            parent,
+        }
+    }
+
+    /// However many slow discoveries one tenant has, another's is read at
+    /// once; its own wait their turn, then are settled unread.
+    #[tokio::test]
+    async fn a_tenant_with_many_slow_sitemaps_does_not_hold_back_another() {
+        let slow = site_with_slow_sitemap(Duration::from_secs(20)).await;
+        let quick = site_with_slow_sitemap(Duration::ZERO).await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let limits = Timing {
+            wait: Duration::from_millis(1_500),
+            read: Duration::from_secs(4),
+            ..timing()
+        };
+        let w = worker_with_timing(&bus, limits).await;
+        for _ in 0..200 {
+            w.start_discovery(discovery_of("a", &slow));
+        }
+        let mine = discovery_of("b", &quick);
+        let id = mine.parent.message_id.clone();
+        w.start_discovery(mine);
+
+        let mut events = wait_for_event(&t.events, Duration::from_millis(1_400), is_settled).await;
+        assert_eq!(settled(&events, &id), Some((2, false)), "{events:?}");
+
+        // All of the first tenant's are settled, once each.
+        w.shutdown.store(true, Ordering::SeqCst);
+        w.finish_discoveries().await;
+        events.extend(drain::<CrawlEvent>(&t.events).await);
+        let ids: std::collections::HashSet<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                CrawlEvent::SitemapPublished { url_message_id, .. } => Some(url_message_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), 201);
+        assert_eq!(events.iter().filter(|e| is_settled(e)).count(), 201);
+    }
+
+    /// The host's discovery is claimed once, and again only when the page
+    /// that claimed it could not be published.
+    #[tokio::test]
+    async fn a_released_sitemap_discovery_can_be_claimed_again() {
+        let bus = ChannelBus::new();
+        let w = worker_with_sitemaps(&bus).await;
+        let msg = message("https://a.test/x".into(), None);
+        let claim = || w.claim_sitemap_discovery(&msg, "https://a.test/x");
+        let first = claim();
+        assert!(first.is_some());
+        assert!(claim().is_none());
+        w.release_sitemap_discovery(first);
+        assert!(claim().is_some());
+        assert!(claim().is_none());
+    }
+
     /// R-18: even when the domain's sitemap discovery finds nothing (here,
     /// neither `robots.txt` nor `sitemap.xml` are mounted, so both fetches
     /// 404), the crawler still publishes `SitemapPublished { count: 0 }` for
@@ -2654,6 +2913,31 @@ mod tests {
         let fb = feedback_for(&bus, &msg).await;
         assert_eq!(fb.status, Some(429));
         assert_eq!(fb.retry_after_ms, Some(120_000));
+    }
+
+    /// The frontier is told when an answer came through the job's proxies.
+    #[tokio::test]
+    async fn feedback_says_whether_the_job_uses_its_own_proxies() {
+        let proxy = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "600"))
+            .mount(&proxy)
+            .await;
+        let bus = ChannelBus::new();
+        let job = JobSpec {
+            proxy: Some(proxy_spec(vec![proxy.uri()])),
+            ..JobSpec::default()
+        };
+        let w = worker(&bus).await;
+        let msg = message("http://localhost/p".to_string(), Some(job));
+        w.handle_message(msg.clone(), tracked_ack().0).await;
+        let fb = feedback_for(&bus, &msg).await;
+        assert_eq!((fb.status, fb.proxied), (Some(429), true), "{fb:?}");
+        assert_eq!(fb.retry_after_ms, Some(600_000));
+
+        let direct = message(url(&proxy, "/p"), None);
+        w.handle_message(direct.clone(), tracked_ack().0).await;
+        assert!(!feedback_for(&bus, &direct).await.proxied);
     }
 
     #[tokio::test]

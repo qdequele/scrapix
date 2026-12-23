@@ -37,7 +37,7 @@ Scrape a single URL and return extracted content in the requested formats.
 | `formats` | string[] | `markdown`, `content`, `metadata` | Output formats to include (see below) |
 | `only_main_content` | boolean | `true` | Use readability algorithm to extract main content only |
 | `include_links` | boolean | `false` | Include discovered links in response |
-| `timeout_ms` | integer | `30000` | Time allowed to load the page, in milliseconds, browser rendering included. Page `actions` get their own 30 s budget on top. Past it the request fails with `timeout` |
+| `timeout_ms` | integer | `30000` | Time allowed to load the page, in milliseconds, browser rendering included. Page `actions` get their own 30 s budget on top. Past it the request fails with `timeout`. In the browser, a page gets at most 30 s to load, whatever this says |
 | `headers` | object | `{}` | Custom HTTP headers to send |
 | `exclude_selectors` | string[] | `[]` | CSS selectors to remove before extraction (at most 100) |
 | `include_selectors` | string[] | `[]` | CSS selectors to keep (extract only from these, at most 100). The matched elements come out in page order, each once: one inside another matched element is not repeated |
@@ -81,7 +81,8 @@ base64-encoded PNG in the `screenshot` field:
 ```
 
 - `full_page: true` (default) captures the whole scrollable page. Very long
-  pages are cropped to 16,384 px.
+  pages are cropped to 16,384 px, and wide ones to 4,096 px. A page wider than
+  about 2,900 px is cropped sooner in height, to 48 million pixels in all.
 - `full_page: false` captures only the viewport (1920×1080 by default).
 - The screenshot is taken after the page loaded, from the same page load whose
   HTML is extracted.
@@ -139,7 +140,10 @@ non-serializable values (DOM nodes) come back as `null` / `{}`:
 **Limits.** At most 50 actions per request. Each action has a 10 second
 timeout (a `wait` with `ms` gets its own duration), and all actions together
 must finish within 30 seconds. A click, key press or script that navigates
-waits (up to 5s) for the new page to load.
+waits (up to 5s) for the new page to load. The values the scripts of a request
+return may take 10 MB of JSON in all, less when a value is made of very many
+small ones (about 90,000 objects of one field), nested at most 100 deep: past it
+the action fails.
 
 **Errors.** The first failing action stops the request with a `422`
 `action_error` naming the action — its content is not returned and the
@@ -159,8 +163,8 @@ Invalid actions (unknown `type`, a `wait` with neither or both of `ms` and
 
 **Network safety.** Pages driven by actions stay under the same SSRF rules as
 the page itself: every request the page makes — navigations triggered by a
-click or a script, redirects, `fetch`/XHR, subresources — is blocked when it
-targets a private or internal address.
+click or a script, redirects, `fetch`/XHR, WebSockets, popups, subresources — is
+blocked when it targets a private or internal address.
 
 ### Mobile emulation
 
@@ -210,8 +214,8 @@ ever visible to another request.
 Pages rendered in the browser see a regular desktop Chrome rather than an
 automated headless one: `navigator.webdriver` is `undefined`, the user agent
 and client hints carry no `HeadlessChrome` marker, and `navigator.plugins`,
-`navigator.languages`, `window.chrome` and the WebGL vendor/renderer strings
-have realistic values.
+`navigator.languages` and `window.chrome` have realistic values. WebGL is not
+available: a page that needs it renders as in a browser without it.
 
 ### Custom CSS Extraction
 
@@ -252,7 +256,14 @@ A selector definition supports:
 | `mode` | string or object | `"text"` | `"text"`, `"html"`, `"outer_html"`, `"list"`, `"first"`, `"count"`, `"list_of_objects"` or `{"attribute": "<name>"}` |
 | `attribute` | string | none | With `text`, `first` or `list`: read this attribute instead of the text (`{"mode": "list", "attribute": "src"}`) |
 | `default` | any | `null` | Value when nothing matches |
-| `transform` | array | `[]` | Transforms applied to the value (`"trim"`, `"lowercase"`, ...) |
+| `transform` | array | `[]` | Transforms applied to the value, in order (`"trim"`, `"lowercase"`, `{"regex": "..."}`, `"parse_number"`, ...) |
+
+`parse_number` reads both `1,299.00` and `1.299,00` as 1299. When a value has
+one kind of separator only, a comma is a decimal mark (`12,99` is 12.99)
+unless it separates thousands (`1,299` is 1299), and a dot is always a decimal
+mark (`1.299` is 1.299). To read `1.299` as 1299, put
+`{"replace": {"from": ".", "to": ""}}` before it. A value that is no number
+gives `null`.
 
 ### AI Enrichment
 

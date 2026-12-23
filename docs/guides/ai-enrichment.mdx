@@ -277,10 +277,6 @@ curl "http://localhost:7700/indexes/blog/search" \
 When ClickHouse is configured, AI usage (tokens, latency, provider) is tracked per request:
 
 ```bash
-# Check AI usage analytics
-scrapix analytics ai-usage --hours 24
-
-# Or via API
 curl "http://localhost:8080/analytics/v0/pipes/ai_usage.json?hours=24"
 ```
 

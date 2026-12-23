@@ -75,6 +75,10 @@
 //! (harmless), and a pending id is never satisfied by any settlement other
 //! than its own.
 //!
+//! A discovery starts with its page's event, and normally runs once. Only a
+//! page redelivered after that (its worker was killed) runs it again: see
+//! `sitemap_runs`.
+//!
 //! ## Empty `url_message_id` and rolling deploys
 //!
 //! An old worker that hasn't been upgraded yet publishes outcome events with
@@ -122,7 +126,7 @@
 //! may pass and a sitemap that was not read whole: the pages they lead to are
 //! missing from this run only.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -269,11 +273,14 @@ pub struct JobAccounting {
     /// docs for why identity, not just count, is tracked. Persisted (not
     /// `#[serde(skip)]`): see the module-level "Memory" docs.
     pub pending_sitemaps: HashSet<String>,
-    /// `url_message_id`s of observed `SitemapPublished` events. Also
-    /// doubles as the dedup set for `links_published` accumulation (a
-    /// redelivered `SitemapPublished` for an id already in this set does
-    /// not re-add its `count`). See `pending_sitemaps`.
+    /// `url_message_id`s of observed `SitemapPublished` events. See
+    /// `pending_sitemaps`, and `sitemap_runs` for how `count` is added.
     pub settled_sitemaps: HashSet<String>,
+    /// `timestamp`s of the `SitemapPublished` events counted per
+    /// `url_message_id`. A page redelivered to another worker runs its
+    /// discovery again and the frontier receives the entries twice, so each
+    /// run counts; a redelivery of the event itself has the same timestamp.
+    pub sitemap_runs: HashMap<String, BTreeSet<i64>>,
     /// High-water mark of the events-topic position of the last event folded
     /// in (maintained by the caller, not by `apply`). Persisted with the
     /// snapshot so that, after a restart, events redelivered from before the
@@ -415,17 +422,26 @@ impl JobAccounting {
             CrawlEvent::SitemapPublished {
                 count,
                 url_message_id,
+                timestamp,
                 incomplete,
                 ..
             } => {
                 self.sitemap_incomplete |= *incomplete;
-                // `first_time` both dedupes the `links_published` add (a
-                // redelivered SitemapPublished must not double-count its
-                // links) and records the id in `settled_sitemaps` as a side
-                // effect (an empty id is never inserted, matching how an
-                // empty-id `pending_sitemaps` entry is never created
-                // either — see above).
-                if Self::first_time(&mut self.settled_sitemaps, url_message_id) {
+                // An empty id is never recorded, matching how an empty-id
+                // `pending_sitemaps` entry is never created either.
+                let first = Self::first_time(&mut self.settled_sitemaps, url_message_id);
+                let new_run = match self.sitemap_runs.get_mut(url_message_id) {
+                    Some(runs) => runs.insert(*timestamp),
+                    None => {
+                        if first && !url_message_id.is_empty() {
+                            self.sitemap_runs
+                                .insert(url_message_id.clone(), BTreeSet::from([*timestamp]));
+                        }
+                        // Settled before the runs were kept: counted already.
+                        first
+                    }
+                };
+                if new_run {
                     self.links_published += *count as u64;
                 }
             }
@@ -1109,6 +1125,48 @@ mod tests {
         a.apply(&sitemap_published("m1", 3)); // redelivered
         assert_eq!(a.links_published, 3);
         assert_eq!(a.settled_sitemaps.len(), 1);
+    }
+
+    /// A discovery that ran twice sent its entries twice: each run counts, or
+    /// the surplus received would hide links still on their way.
+    #[test]
+    fn a_discovery_run_again_counts_its_entries_again() {
+        let run = |timestamp| CrawlEvent::SitemapPublished {
+            job_id: "j".into(),
+            count: 100,
+            url_message_id: "m1".into(),
+            timestamp,
+            incomplete: false,
+        };
+        let mut a = JobAccounting {
+            seeds_published: 1,
+            ..Default::default()
+        };
+        for event in [
+            crawled_with("m1", 0, true),
+            indexed("m1"),
+            run(5),
+            run(9),
+            run(9),
+            // 80 links the frontier has not received yet.
+            crawled("m2", 80),
+            indexed("m2"),
+        ] {
+            a.apply(&event);
+        }
+        for i in 0..100 {
+            a.apply(&failed(&format!("s{i}")));
+        }
+        a.apply(&progress("f1", 201, 102, 0));
+        assert!(!a.is_balanced());
+        a.apply(&progress("f1", 281, 102, 0));
+        assert!(a.is_balanced());
+
+        // A snapshot that knows the id only: the run was counted.
+        let mut old = JobAccounting::default();
+        old.settled_sitemaps.insert("m1".into());
+        old.apply(&run(5));
+        assert_eq!(old.links_published, 0);
     }
 
     /// Events with an empty `url_message_id` (old workers, pre-upgrade) are

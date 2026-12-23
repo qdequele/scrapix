@@ -47,7 +47,7 @@ Extraction runs as a job: `POST /extract` returns a `job_id`, and you poll `GET 
 | `only_main_content` | boolean | `true` | Only use each page's main content |
 | `timeout_ms` | integer | `30000` | Per-page fetch timeout |
 | `headers` | object | `{}` | Custom HTTP headers for the page fetches |
-| `webhooks` | object[] | `[]` | Webhook subscriptions, same format as a crawl's |
+| `webhooks` | object[] | `[]` | Webhook subscriptions, at most 50, same format as a crawl's |
 
 ### Response
 

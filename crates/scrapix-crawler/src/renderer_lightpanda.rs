@@ -48,9 +48,9 @@ use scrapix_core::{CrawlUrl, RawPage, Result, ScrapixError};
 
 use crate::fetcher::FetchOptions;
 use crate::renderer_cdp::{
-    check_render_final_url, check_render_target, parse_captured_document, CdpRenderer,
-    DocumentResponses, RenderResult, BROWSER_PROXY_UNSUPPORTED, CAPTURE_DOCUMENT,
-    LINK_LOCAL_URL_PATTERNS,
+    capture_script, check_render_final_url, check_render_target, document_too_large,
+    navigation_error, parse_captured_document, Captured, CdpRenderer, DocumentResponses,
+    RenderResult, BROWSER_PROXY_UNSUPPORTED, LINK_LOCAL_URL_PATTERNS,
 };
 use crate::robots::RobotsCache;
 
@@ -76,6 +76,21 @@ pub struct LightpandaConfig {
     pub allow_private_ips: bool,
     /// See [`DEFAULT_MIN_TEXT_CHARS`].
     pub min_text_chars: usize,
+    /// Largest rendered HTML returned, in bytes.
+    pub max_html_bytes: usize,
+}
+
+/// Headers any host may see. Lightpanda sends a page's extra headers with
+/// every request it makes, whichever host it goes to.
+const SHAREABLE_HEADERS: &[&str] = &["accept", "accept-language", "dnt", "user-agent"];
+
+/// Whether `headers` hold nothing that only the rendered site may receive.
+fn all_shareable(headers: &[(String, String)]) -> bool {
+    headers.iter().all(|(name, _)| {
+        SHAREABLE_HEADERS
+            .iter()
+            .any(|shareable| name.eq_ignore_ascii_case(shareable))
+    })
 }
 
 impl Default for LightpandaConfig {
@@ -86,6 +101,7 @@ impl Default for LightpandaConfig {
             timeout: Duration::from_secs(30),
             allow_private_ips: false,
             min_text_chars: DEFAULT_MIN_TEXT_CHARS,
+            max_html_bytes: 10 * 1024 * 1024,
         }
     }
 }
@@ -342,6 +358,9 @@ impl LightpandaRenderer {
 
     /// Render `url` after the SSRF and (unless `respect_robots` is
     /// `Some(false)`) robots.txt checks.
+    ///
+    /// A render with headers that are not for every host is an error, one
+    /// Chrome takes over.
     #[instrument(skip(self, extra_headers), fields(url = %url))]
     pub async fn render(
         &self,
@@ -350,6 +369,12 @@ impl LightpandaRenderer {
         extra_headers: &[(String, String)],
         respect_robots: Option<bool>,
     ) -> Result<LightpandaRender> {
+        if !all_shareable(extra_headers) {
+            return Err(ScrapixError::Crawl(
+                "custom headers need Chrome: Lightpanda sends them to every host a page loads from"
+                    .to_string(),
+            ));
+        }
         let robots = if respect_robots == Some(false) {
             None
         } else {
@@ -431,18 +456,22 @@ impl LightpandaRenderer {
         })
         .await
         .map_err(|_| ScrapixError::Timeout("Lightpanda page load timeout".to_string()))?
-        .map_err(|e| ScrapixError::Crawl(format!("Lightpanda navigation failed: {e}")))?;
+        .map_err(|e| navigation_error(&e))?;
 
         // Read the URL and the HTML together, then check that URL: nothing
         // the page does during the check can change what is returned.
-        let captured: String = page
-            .evaluate(CAPTURE_DOCUMENT)
+        let max_bytes = self.config.max_html_bytes;
+        let captured: serde_json::Value = page
+            .evaluate(capture_script(max_bytes))
             .await
             .map_err(|e| page_error(e.to_string()))?
             .into_value()
             .map_err(|e| page_error(e.to_string()))?;
         let (final_url, html, document_type) =
-            parse_captured_document(&captured).map_err(page_error)?;
+            match parse_captured_document(&captured, max_bytes).map_err(page_error)? {
+                Captured::Document(url, html, content_type) => (url, html, content_type),
+                Captured::TooLarge(size) => return Err(document_too_large(size, max_bytes)),
+            };
         check_render_final_url(&final_url, url, self.config.allow_private_ips).await?;
 
         let status = match page.execute(GetPageStatus {}).await {
@@ -748,6 +777,20 @@ mod tests {
         assert_eq!(visible_text_chars(&html), elements);
         let took = start.elapsed();
         assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn only_harmless_headers_are_shareable() {
+        let headers = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|name| (name.to_string(), "x".to_string()))
+                .collect()
+        };
+        assert!(all_shareable(&headers(&[])));
+        assert!(all_shareable(&headers(&["Accept-Language", "accept"])));
+        assert!(!all_shareable(&headers(&["Accept", "Authorization"])));
+        assert!(!all_shareable(&headers(&["X-Api-Key"])));
     }
 
     #[test]

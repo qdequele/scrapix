@@ -3,7 +3,7 @@ use colored::Colorize;
 use tabled::Table;
 
 use crate::client::ApiClient;
-use crate::output::{print_info, print_json, print_success};
+use crate::output::{print_info, print_json, print_success, truncate};
 use crate::types::{ApiKeyRecord, ApiKeyRow, CreateApiKeyRequest};
 
 pub async fn handle_api_keys_list(client: &ApiClient, json: bool) -> Result<()> {
@@ -20,11 +20,7 @@ pub async fn handle_api_keys_list(client: &ApiClient, json: bool) -> Result<()> 
         let rows: Vec<ApiKeyRow> = keys
             .iter()
             .map(|k| ApiKeyRow {
-                id: if k.id.len() > 8 {
-                    format!("{}...", &k.id[..8])
-                } else {
-                    k.id.clone()
-                },
+                id: truncate(&k.id, 8),
                 name: k.name.clone(),
                 prefix: k.prefix.clone(),
                 revoked: if k.revoked.unwrap_or(false) {

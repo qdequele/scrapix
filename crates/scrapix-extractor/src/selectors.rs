@@ -455,12 +455,7 @@ impl SelectorExtractor {
                 }
                 Transform::ParseNumber => {
                     if let Value::String(s) = &value {
-                        // Remove non-numeric chars except . and -
-                        let cleaned: String = s
-                            .chars()
-                            .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
-                            .collect();
-                        if let Ok(n) = cleaned.parse::<f64>() {
+                        if let Ok(n) = number_in(s).parse::<f64>() {
                             if n.fract() == 0.0 {
                                 Value::Number((n as i64).into())
                             } else {
@@ -545,27 +540,23 @@ impl SelectorExtractor {
                         // Limit regex pattern length to prevent ReDoS
                         if pattern.len() > 1024 {
                             warn!("Regex pattern too long ({} chars), skipping", pattern.len());
-                            return Value::Null;
-                        }
-                        match regex::RegexBuilder::new(pattern)
-                            .size_limit(1 << 20) // 1 MB compiled size limit
-                            .dfa_size_limit(1 << 20)
-                            .build()
-                        {
-                            Ok(re) => {
-                                if let Some(caps) = re.captures(s) {
-                                    if let Some(m) = caps.get(1) {
-                                        return Value::String(m.as_str().to_string());
-                                    } else if let Some(m) = caps.get(0) {
-                                        return Value::String(m.as_str().to_string());
-                                    }
+                            Value::Null
+                        } else {
+                            match regex::RegexBuilder::new(pattern)
+                                .size_limit(1 << 20) // 1 MB compiled size limit
+                                .dfa_size_limit(1 << 20)
+                                .build()
+                            {
+                                Ok(re) => re
+                                    .captures(s)
+                                    .and_then(|caps| caps.get(1).or_else(|| caps.get(0)))
+                                    .map_or(Value::Null, |m| Value::String(m.as_str().to_string())),
+                                Err(e) => {
+                                    warn!("Invalid or too complex regex pattern: {}", e);
+                                    Value::Null
                                 }
                             }
-                            Err(e) => {
-                                warn!("Invalid or too complex regex pattern: {}", e);
-                            }
                         }
-                        Value::Null
                     } else {
                         value
                     }
@@ -574,6 +565,55 @@ impl SelectorExtractor {
         }
         value
     }
+}
+
+/// The digits, sign and decimal point of the number in `text`, to parse.
+///
+/// A dot alone is a decimal point (`1.299` is 1.299). A comma alone is a
+/// decimal mark (`12,99`) unless it splits the number in thousands (`1,299`
+/// is 1299). With both, the last one is the decimal mark (`1.299,00`,
+/// `1,299.00`). Only a comma or a dot between two digits counts, and commas
+/// that fit neither use are dropped.
+fn number_in(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let between_digits = |mark: u8| -> Vec<usize> {
+        let mark_at = |window: &[u8]| {
+            window[0].is_ascii_digit() && window[1] == mark && window[2].is_ascii_digit()
+        };
+        let marks = bytes.windows(3).enumerate();
+        marks
+            .filter(|(_, w)| mark_at(w))
+            .map(|(i, _)| i + 1)
+            .collect()
+    };
+    // Whether each of `marks` is followed by exactly three digits, and the
+    // first comes after one to three that do not start with a zero.
+    let thousands = |marks: &[usize]| {
+        let digits = |bytes: &mut dyn Iterator<Item = &u8>| {
+            bytes.take(4).take_while(|b| b.is_ascii_digit()).count()
+        };
+        marks.first().is_some_and(|&first| {
+            let before = digits(&mut bytes[..first].iter().rev());
+            before <= 3 && bytes[first - before] != b'0'
+        }) && marks
+            .iter()
+            .all(|&mark| digits(&mut bytes[mark + 1..].iter()) == 3)
+    };
+
+    let commas = between_digits(b',');
+    let dots = between_digits(b'.');
+    let decimal_comma = match (commas.as_slice(), dots.last()) {
+        (&[comma], None) if !thousands(&commas) => Some(comma),
+        (&[comma], Some(&dot)) if dot < comma && thousands(&dots) => Some(comma),
+        _ => None,
+    };
+    let number = bytes.iter().enumerate().filter_map(|(i, &b)| match b {
+        b'0'..=b'9' | b'-' => Some(char::from(b)),
+        b',' if decimal_comma == Some(i) => Some('.'),
+        b'.' if decimal_comma.is_none() => Some('.'),
+        _ => None,
+    });
+    number.collect()
 }
 
 /// Every element `selectors` match in `document`, combined: each
@@ -970,5 +1010,62 @@ mod tests {
 
         assert_eq!(result.values.get("title").unwrap(), "Title");
         assert_eq!(result.values.get("content").unwrap(), "Content");
+    }
+
+    fn transformed(text: &str, transform: Vec<Transform>) -> Value {
+        SelectorExtractor::new().apply_transforms(Value::String(text.to_string()), &transform)
+    }
+
+    #[test]
+    fn transforms_after_a_regex_are_applied() {
+        let regex = |pattern: &str| Transform::Regex(pattern.to_string());
+        assert_eq!(
+            transformed(
+                "Price: 19.90 USD",
+                vec![regex("([0-9.]+)"), Transform::ParseNumber]
+            ),
+            serde_json::json!(19.9)
+        );
+        assert_eq!(
+            transformed("Ref: ABC", vec![regex("Ref:.*"), Transform::Lowercase]),
+            serde_json::json!("ref: abc")
+        );
+        for pattern in ["([0-9]+)", "(", &"a".repeat(2_000)] {
+            assert_eq!(
+                transformed("none", vec![regex(pattern), Transform::Trim]),
+                Value::Null
+            );
+        }
+    }
+
+    #[test]
+    fn numbers_are_read_with_either_decimal_mark() {
+        let cases = [
+            ("12,99 €", 12.99),
+            ("12,9", 12.9),
+            ("-12,99", -12.99),
+            ("1.299,00 €", 1299.0),
+            ("1.234.567,89", 1_234_567.89),
+            ("1\u{a0}299,50 €", 1299.5),
+            ("1'299.50", 1299.5),
+            ("0,125", 0.125),
+            ("2,3456", 2.3456),
+            // As before: a comma before three digits separates thousands.
+            ("1,299", 1299.0),
+            ("$1,299.00", 1299.0),
+            ("1,299,000", 1_299_000.0),
+            ("12,34,567.5", 1_234_567.5),
+            ("19.90", 19.9),
+            ("1.299", 1.299),
+            ("19.90, in stock", 19.9),
+            ("12,99 €.", 12.99),
+        ];
+        for (text, number) in cases {
+            let value = transformed(text, vec![Transform::ParseNumber]);
+            assert_eq!(value.as_f64(), Some(number), "{text}");
+        }
+        for text in ["", "n/a", "1.2.3"] {
+            assert_eq!(transformed(text, vec![Transform::ParseNumber]), Value::Null);
+        }
     }
 }

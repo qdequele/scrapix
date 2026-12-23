@@ -44,7 +44,8 @@ fn domain_robots_url(domain: &str) -> Result<(Url, String)> {
 /// Configuration for robots.txt handling
 #[derive(Debug, Clone)]
 pub struct RobotsConfig {
-    /// User agent to match in robots.txt
+    /// User agent robots.txt is fetched with. Its product token (`Scrapix`
+    /// for `Scrapix/1.0 (...)`) is what `User-agent` groups are matched on.
     pub user_agent: String,
     /// Cache TTL for robots.txt files
     pub cache_ttl: Duration,
@@ -258,13 +259,7 @@ impl RobotsCache {
         let domain = key.as_str();
 
         let robots_content = self.get_robots(domain, &parsed).await?;
-        let path = parsed.path();
-
-        // The robotstxt crate has no parsed form to keep: it matches while
-        // it parses, so each check re-reads the (shared, uncopied) body.
-        let mut matcher = DefaultMatcher::default();
-        let allowed =
-            matcher.one_agent_allowed_by_robots(&robots_content, &config.user_agent, path);
+        let allowed = robots_allow(&robots_content, &config.user_agent, &parsed);
 
         debug!(url, allowed, "Robots.txt check");
         Ok(allowed)
@@ -510,30 +505,83 @@ pub(crate) async fn read_capped_text(mut response: reqwest::Response) -> String 
         .unwrap_or_default()
 }
 
-/// Parse the crawl delay `user_agent` gets from robots.txt content
+/// The leading letters, `-` and `_` of a user agent or of a `User-agent:`
+/// value: the part robots.txt groups are matched on (`Scrapix/1.0 (...)` is
+/// `Scrapix`).
+fn leading_token(user_agent: &str) -> &str {
+    let end = user_agent
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == '-' || c == '_'))
+        .unwrap_or(user_agent.len());
+    &user_agent[..end]
+}
+
+/// The product token `user_agent` obeys in robots.txt, also for the
+/// `Mozilla/5.0 (compatible; Name/1.0)` form. A user agent without one (a
+/// browser's) is returned whole: only `*` groups match it.
+fn product_token(user_agent: &str) -> &str {
+    let named = match user_agent.split_once("compatible;") {
+        Some((prefix, rest)) if prefix.starts_with("Mozilla/") => rest.trim_start(),
+        _ => user_agent,
+    };
+    match leading_token(named) {
+        "" | "Mozilla" => user_agent,
+        token => token,
+    }
+}
+
+/// Whether the rules in `robots` let `user_agent` fetch `url`.
+fn robots_allow(robots: &str, user_agent: &str, url: &Url) -> bool {
+    // The robotstxt crate has no parsed form to keep: it matches while it
+    // parses, so each check re-reads the (shared, uncopied) body. It takes
+    // the path and the query out of the URL itself.
+    DefaultMatcher::default().one_agent_allowed_by_robots(
+        robots,
+        product_token(user_agent),
+        url.as_str(),
+    )
+}
+
+/// The crawl delay `user_agent` gets from robots.txt content, in ms: that of
+/// the groups naming it, else (when none does) that of the `*` groups.
 fn parse_crawl_delay(user_agent: &str, content: &str) -> Option<u64> {
-    let mut in_user_agent_section = false;
-    let user_agent_lower = user_agent.to_lowercase();
+    let token = product_token(user_agent);
+    let (mut in_named, mut in_any) = (false, false);
+    // A `User-agent` line after a rule starts a new group.
+    let mut in_rules = false;
+    let mut is_named = false;
+    let (mut named, mut any) = (None, None);
 
     for line in content.lines() {
-        let line = line.trim().to_lowercase();
-
-        if line.starts_with("user-agent:") {
-            let agent = line.trim_start_matches("user-agent:").trim();
-            in_user_agent_section = agent == "*" || agent == user_agent_lower;
-        } else if in_user_agent_section && line.starts_with("crawl-delay:") {
-            let delay_str = line.trim_start_matches("crawl-delay:").trim();
-            if let Ok(delay) = delay_str.parse::<f64>() {
-                if delay < 0.0 || delay.is_nan() || delay.is_infinite() {
-                    return None;
-                }
-                // Convert seconds to milliseconds
-                return Some((delay * 1000.0) as u64);
+        let line = line.split('#').next().unwrap_or_default();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.eq_ignore_ascii_case("user-agent") {
+            if in_rules {
+                (in_named, in_any, in_rules) = (false, false, false);
+            }
+            in_any |= value == "*";
+            in_named |= leading_token(value).eq_ignore_ascii_case(token);
+            is_named |= in_named;
+            continue;
+        }
+        in_rules = true;
+        if key.eq_ignore_ascii_case("crawl-delay") {
+            let Ok(secs) = value.parse::<f64>() else {
+                continue;
+            };
+            let delay = (secs >= 0.0 && secs.is_finite()).then_some((secs * 1000.0) as u64);
+            if in_named {
+                named.get_or_insert(delay);
+            }
+            if in_any {
+                any.get_or_insert(delay);
             }
         }
     }
 
-    None
+    if is_named { named } else { any }.flatten()
 }
 
 #[cfg(test)]
@@ -586,6 +634,22 @@ mod tests {
         let cache = RobotsCache::new(config).unwrap();
         let content = "User-agent: Scrapix\nCrawl-delay: 5\nUser-agent: *\nCrawl-delay: 1";
         assert_eq!(cache.parse_crawl_delay(content), Some(5000));
+    }
+
+    #[test]
+    fn product_token_of_a_user_agent() {
+        for (user_agent, token) in [
+            ("Scrapix", "Scrapix"),
+            ("Scrapix/1.0 (compatible; +https://a.test)", "Scrapix"),
+            (
+                "Mozilla/5.0 (compatible; My-Bot/2.1; +https://a.test)",
+                "My-Bot",
+            ),
+            ("Mozilla/5.0 (X11) Gecko", "Mozilla/5.0 (X11) Gecko"),
+            ("9bot", "9bot"),
+        ] {
+            assert_eq!(product_token(user_agent), token);
+        }
     }
 
     #[test]
@@ -664,6 +728,83 @@ mod fetch_tests {
             .mount(&server)
             .await;
         server
+    }
+
+    async fn serving(robots: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/robots.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(robots))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The crawler worker's default user agent.
+    const WORKER_USER_AGENT: &str =
+        "Scrapix/1.0 (compatible; +https://github.com/qdequele/scrapix)";
+
+    fn worker_cache() -> RobotsCache {
+        RobotsCache::new(RobotsConfig {
+            user_agent: WORKER_USER_AGENT.to_string(),
+            ..config()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_group_naming_the_crawler_applies_to_it() {
+        // (robots.txt, allowed, crawl delay)
+        for (robots, allowed, delay) in [
+            ("User-agent: Scrapix\nDisallow: /", false, None),
+            ("User-agent: scrapix/2.0\nDisallow: /", false, None),
+            // Its own group replaces the `*` one, rules and delay.
+            (
+                "User-agent: *\nDisallow: /\nCrawl-delay: 9\n\nUser-agent: Scrapix\nAllow: /\n",
+                true,
+                None,
+            ),
+            (
+                "User-agent: *\nCrawl-delay: 1\n\nUser-agent: Scrapix\nUser-agent: other\nCrawl-delay: 5 # s\n",
+                true,
+                Some(5000),
+            ),
+            // No group names it: `*` applies.
+            (
+                "User-agent: other\nAllow: /\nCrawl-delay: 7\n\nUser-agent: *\nDisallow: /\nCrawl-delay: 2\n",
+                false,
+                Some(2000),
+            ),
+            ("User-agent: other\nDisallow: /", true, None),
+        ] {
+            let server = serving(robots).await;
+            let cache = worker_cache();
+            let url = page(&server, "/x");
+            assert_eq!(cache.is_allowed(&url).await.unwrap(), allowed, "{robots}");
+            assert_eq!(cache.cached_crawl_delay(&url), Some(delay), "{robots}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rules_on_query_strings_apply() {
+        let server = serving(
+            "User-agent: *\nDisallow: /*?sort=\nDisallow: /page\nAllow: /page?id=\nDisallow: /exact$\n",
+        )
+        .await;
+        let cache = worker_cache();
+        for (at, allowed) in [
+            ("/list?sort=price", false),
+            ("/list", true),
+            ("/list#?sort=price", true),
+            ("/page", false),
+            ("/page?id=3", true),
+            ("/exact", false),
+            ("/exact?a=1", true),
+            ("/go?to=https://b.test/page", true),
+        ] {
+            let url = page(&server, at);
+            assert_eq!(cache.is_allowed(&url).await.unwrap(), allowed, "{at}");
+        }
     }
 
     #[tokio::test]
@@ -1094,11 +1235,7 @@ impl PersistentRobotsCache {
         let domain = key.as_str();
 
         let robots_content = self.get_robots(domain, &parsed).await?;
-        let path = parsed.path();
-
-        let mut matcher = DefaultMatcher::default();
-        let allowed =
-            matcher.one_agent_allowed_by_robots(&robots_content, &self.config.user_agent, path);
+        let allowed = robots_allow(&robots_content, &self.config.user_agent, &parsed);
 
         debug!(url, allowed, "Robots.txt check");
         Ok(allowed)
@@ -1123,7 +1260,9 @@ impl PersistentRobotsCache {
             if !entry.is_expired(self.config.cache_ttl) {
                 // Promote to L1 cache
                 self.update_memory_cache(domain, &entry);
-                return Ok(entry.crawl_delay_ms.or(self.config.default_crawl_delay_ms));
+                return Ok(self
+                    .parse_crawl_delay(&entry.content)
+                    .or(self.config.default_crawl_delay_ms));
             }
         }
 
@@ -1241,27 +1380,7 @@ impl PersistentRobotsCache {
 
     /// Parse crawl delay from robots.txt
     fn parse_crawl_delay(&self, content: &str) -> Option<u64> {
-        let mut in_user_agent_section = false;
-        let user_agent_lower = self.config.user_agent.to_lowercase();
-
-        for line in content.lines() {
-            let line = line.trim().to_lowercase();
-
-            if line.starts_with("user-agent:") {
-                let agent = line.trim_start_matches("user-agent:").trim();
-                in_user_agent_section = agent == "*" || agent == user_agent_lower;
-            } else if in_user_agent_section && line.starts_with("crawl-delay:") {
-                let delay_str = line.trim_start_matches("crawl-delay:").trim();
-                if let Ok(delay) = delay_str.parse::<f64>() {
-                    if delay < 0.0 || delay.is_nan() || delay.is_infinite() {
-                        return None;
-                    }
-                    return Some((delay * 1000.0) as u64);
-                }
-            }
-        }
-
-        None
+        parse_crawl_delay(&self.config.user_agent, content)
     }
 
     /// Parse sitemap URLs from robots.txt
@@ -1287,7 +1406,8 @@ impl PersistentRobotsCache {
             CachedRobotsMemory {
                 content: entry.content.clone(),
                 cached_at: Instant::now(),
-                crawl_delay_ms: entry.crawl_delay_ms,
+                // Not the stored one: it may come from an older version.
+                crawl_delay_ms: self.parse_crawl_delay(&entry.content),
                 sitemaps: entry.sitemaps.clone(),
             },
         );

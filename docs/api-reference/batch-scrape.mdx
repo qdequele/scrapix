@@ -29,7 +29,7 @@ Unlike crawls, batch scrapes do not follow links, do not use the Kafka pipeline 
 |-------|------|---------|-------------|
 | `urls` | string[] | **required** | URLs to scrape, 1 to 1000 |
 | `concurrency` | integer | `10` | URLs scraped at once (max `25`) |
-| `webhooks` | object[] | `[]` | Webhook subscriptions, same format as a crawl's [`webhooks`](/configuration/crawl-configs). Events: `crawl_started`, `page_crawled`, `page_error`, `crawl_completed`, `crawl_failed` (a cancel is delivered as `crawl_failed` with `error: "cancelled"`) |
+| `webhooks` | object[] | `[]` | Webhook subscriptions, at most 50, same format as a crawl's [`webhooks`](/configuration/crawl-configs). Events: `crawl_started`, `page_crawled`, `page_error`, `crawl_completed`, `crawl_failed` (a cancel is delivered as `crawl_failed` with `error: "cancelled"`) |
 | *any `/scrape` option* | | | `formats`, `only_main_content`, `include_links`, `render_js`, `timeout_ms`, `headers`, `exclude_selectors`, `include_selectors`, `extract`, `ai`, ... — applied to every URL |
 
 The options are validated up front (`400` for an invalid option). An invalid URL in `urls` does not reject the batch: it becomes a failed result item.
@@ -92,7 +92,7 @@ A failed URL never fails the batch. Error codes: `fetch_error` (network, DNS, TL
 
 ### Job status
 
-`GET /job/{id}/status` reports the batch like a crawl, with `job_type: "batch_scrape"`: `pages_crawled` counts the URLs scraped successfully, `errors` the failed ones, `max_pages` and `start_urls` the submitted URLs. `index_uid` is empty.
+`GET /job/{id}/status` reports the batch like a crawl, with `job_type: "batch_scrape"`: `pages_crawled` counts the URLs scraped successfully, `errors` the failed ones, `max_pages` and `start_urls` the submitted URLs. `index_uid` is empty. Its `config` shows the batch's options with header and cookie values, the `text` of `write` actions and scripts masked (`***`).
 
 ### Cancel, pause and resume
 

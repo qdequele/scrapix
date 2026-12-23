@@ -78,6 +78,20 @@
 //!   credit banked so far.
 //! - a domain never requested before starts with no credit.
 //!
+//! ## Proxied and rendered fetches
+//!
+//! Jobs share a domain's pace, so only what says something about the domain
+//! itself may slow it for all of them:
+//!
+//! - a 429, an error or a `Retry-After` received through a job's own proxies
+//!   is about their addresses: it backs off that job alone, by the same
+//!   rules. The job then waits for its own delay *and* the
+//!   domain's, so it never gets more than its share of the domain's rate;
+//! - the time of a success through a proxy, or of a browser render, counts
+//!   the proxy or the page's scripts: it can shorten the domain's delay, not
+//!   lengthen it. The in-flight slots such fetches hold still slow a domain
+//!   that answers slowly.
+//!
 //! [`PolitenessScheduler`] keeps this state in memory (one frontier
 //! instance); `RedisPoliteness` (feature `redis-store`) shares it between
 //! instances. Both implement [`PolitenessStore`].
@@ -386,6 +400,11 @@ pub struct FetchReport<'a> {
     /// How long the fetch took (ms). On success the domain's delay moves
     /// toward `fetch_ms / concurrent_per_domain` (see [`adapt_on_success`]).
     pub fetch_ms: Option<u64>,
+    /// The job fetches through its own proxies (see the module docs,
+    /// "Proxied and rendered fetches")
+    pub proxied: bool,
+    /// `fetch_ms` is a browser's render time
+    pub rendered: bool,
 }
 
 /// Politeness state behind the frontier dispatcher: in memory
@@ -460,6 +479,50 @@ struct Slot {
     started: Instant,
 }
 
+/// How long an idle [`Backoff`] is kept.
+pub(crate) const BACKOFF_TTL: Duration = Duration::from_secs(3600);
+
+/// The backoff of one job on one domain, from what it received through its
+/// own proxies.
+struct Backoff {
+    /// Delay between two requests of the job (0: none of its own)
+    delay_ms: u64,
+    /// What `delay_ms` is measured from: the job's last grant, or the
+    /// refusal that raised the delay
+    last: Instant,
+    paused_until: Option<Instant>,
+    consecutive_errors: u32,
+    updated: Instant,
+}
+
+impl Backoff {
+    fn new(now: Instant) -> Self {
+        Self {
+            delay_ms: 0,
+            last: now,
+            paused_until: None,
+            consecutive_errors: 0,
+            updated: now,
+        }
+    }
+
+    fn pause_left(&self, now: Instant) -> Option<Duration> {
+        self.paused_until.filter(|t| *t > now).map(|t| t - now)
+    }
+
+    /// When the job's next request is due by its own delay.
+    fn due(&self) -> Option<Instant> {
+        (self.delay_ms > 0).then(|| self.last + Duration::from_millis(self.delay_ms))
+    }
+
+    /// Whether it still says something, now or for the next error.
+    fn is_live(&self, now: Instant) -> bool {
+        (self.delay_ms > 0 || self.consecutive_errors > 0 || self.pause_left(now).is_some())
+            && (now.saturating_duration_since(self.updated) < BACKOFF_TTL
+                || self.pause_left(now).is_some())
+    }
+}
+
 /// Per-domain scheduling state
 struct DomainState {
     /// Virtual last request time (`None`: never requested): the time of the
@@ -483,6 +546,8 @@ struct DomainState {
     paused_until: Option<Instant>,
     /// Consecutive errors (for adaptive rate limiting)
     consecutive_errors: u32,
+    /// Jobs backed off on their own, by job id
+    backoffs: HashMap<String, Backoff>,
 }
 
 impl DomainState {
@@ -497,6 +562,7 @@ impl DomainState {
             paused: false,
             paused_until: None,
             consecutive_errors: 0,
+            backoffs: HashMap::new(),
         }
     }
 
@@ -652,6 +718,52 @@ impl PolitenessScheduler {
             state.last_request = Some(now);
             state.last_grant = Some(now);
         });
+    }
+
+    /// Apply what `r` says of the job's own proxies to that job's backoff.
+    /// `owned`: the slot was still held.
+    fn back_off_job(
+        &self,
+        state: &mut DomainState,
+        r: &FetchReport<'_>,
+        owned: bool,
+        now: Instant,
+        retry_after: Option<Duration>,
+    ) {
+        let shared_ms = state.delay_ms;
+        let max_ms = self.config.max_delay_ms;
+        state.backoffs.retain(|_, b| b.is_live(now));
+        let job = state
+            .backoffs
+            .entry(r.job_id.to_string())
+            .or_insert_with(|| Backoff::new(now));
+        job.updated = now;
+        let mut pause = retry_after;
+        match r.signal {
+            FetchSignal::Success if owned => {
+                job.consecutive_errors = 0;
+                job.delay_ms = job.delay_ms * 9 / 10;
+                if job.delay_ms <= shared_ms {
+                    job.delay_ms = 0;
+                }
+            }
+            FetchSignal::RateLimited | FetchSignal::Error if owned => {
+                job.consecutive_errors += 1;
+                if r.signal == FetchSignal::RateLimited || job.consecutive_errors >= 3 {
+                    let raised = (job.delay_ms.max(shared_ms) as f64 * 1.5) as u64;
+                    job.delay_ms = raised.min(max_ms);
+                    job.last = now;
+                }
+                if job.consecutive_errors >= 10 {
+                    pause = pause.max(Some(Duration::from_millis(max_ms)));
+                }
+            }
+            _ => {}
+        }
+        job.paused_until = job.paused_until.max(pause.map(|d| now + d));
+        if !job.is_live(now) {
+            state.backoffs.remove(r.job_id);
+        }
     }
 
     fn on_success(&self, state: &mut DomainState, fetch_ms: Option<u64>) {
@@ -831,7 +943,12 @@ impl PolitenessScheduler {
             .entry(req.domain.to_string())
             .or_insert_with(|| DomainState::new(self.config.default_delay_ms));
         state.expire(ttl, now);
-        if let Some(left) = state.pause_left(now) {
+        let mut backoff = state.backoffs.remove(req.job_id).filter(|b| b.is_live(now));
+        let job_pause = backoff.as_ref().and_then(|b| b.pause_left(now));
+        if let Some(left) = state.pause_left(now).max(job_pause) {
+            if let Some(backoff) = backoff {
+                state.backoffs.insert(req.job_id.to_string(), backoff);
+            }
             return Grants {
                 granted: 0,
                 next: Acquire::Wait(left),
@@ -871,7 +988,8 @@ impl PolitenessScheduler {
             let real_due = state
                 .last_request
                 .map(|last| state.last_grant.map_or(last, |real| real.max(last)) + real_gap);
-            if let Some(due) = due.max(real_due).filter(|due| *due > now) {
+            let job_due = backoff.as_ref().and_then(Backoff::due);
+            if let Some(due) = due.max(real_due).max(job_due).filter(|due| *due > now) {
                 break Acquire::Wait(due - now);
             }
             let Some(token) = req.tokens.get(granted) else {
@@ -883,6 +1001,10 @@ impl PolitenessScheduler {
                 (None, _) => now,
             });
             state.last_grant = Some(now);
+            if let Some(backoff) = &mut backoff {
+                backoff.last = now;
+                backoff.updated = now;
+            }
             state.in_flight.push(Slot {
                 token: Some(token.clone()),
                 started: now,
@@ -893,6 +1015,9 @@ impl PolitenessScheduler {
             job_held += 1;
             granted += 1;
         };
+        if let Some(backoff) = backoff {
+            state.backoffs.insert(req.job_id.to_string(), backoff);
+        }
         Grants { granted, next }
     }
 
@@ -935,17 +1060,29 @@ impl PolitenessScheduler {
             // failure seen by every instance is not counted N times.
             if owned {
                 match r.signal {
-                    FetchSignal::Success => self.on_success(state, r.fetch_ms),
+                    FetchSignal::Success => {
+                        let before = state.delay_ms;
+                        self.on_success(state, r.fetch_ms);
+                        if r.proxied || r.rendered {
+                            state.delay_ms = state.delay_ms.min(before);
+                        }
+                    }
+                    // Counted for the job alone, below.
+                    _ if r.proxied => {}
                     FetchSignal::RateLimited => self.on_error(r.domain, state, true, now),
                     FetchSignal::Error => self.on_error(r.domain, state, false, now),
                     FetchSignal::NoRequest => {}
                 }
             }
-            if let Some(until) = r.retry_until_ms {
-                let left = until - now_ms;
-                if left > 0 {
-                    state.pause_for(Duration::from_millis(left as u64), now);
-                }
+            let retry_after = r
+                .retry_until_ms
+                .map(|until| until - now_ms)
+                .filter(|left| *left > 0)
+                .map(|left| Duration::from_millis(left as u64));
+            if r.proxied {
+                self.back_off_job(state, r, owned, now, retry_after);
+            } else if let Some(retry_after) = retry_after {
+                state.pause_for(retry_after, now);
             }
         });
     }
@@ -1080,7 +1217,114 @@ mod tests {
             robots_checked: false,
             retry_until_ms: None,
             fetch_ms: None,
+            proxied: false,
+            rendered: false,
         }
+    }
+
+    #[test]
+    fn a_refusal_through_a_jobs_proxies_backs_off_that_job_alone() {
+        let p = PolitenessScheduler::new(PolitenessConfig {
+            concurrent_per_domain: 8,
+            default_delay_ms: 100,
+            min_delay_ms: 25,
+            ..Default::default()
+        });
+        let l = JobLimits::default();
+        let start = Instant::now();
+        let ask = |job: &str, token: &str, at_ms: u64| {
+            let tokens = [token.to_string()];
+            let slots = SlotsRequest {
+                domain: "a.test",
+                job_id: job,
+                tokens: &tokens,
+                limits: l,
+            };
+            p.acquire_many_at(&slots, start + Duration::from_millis(at_ms))
+                .into_single()
+                .0
+        };
+        let tell = |r: FetchReport<'_>, at_ms: u64| {
+            p.apply_report_at(&r, start + Duration::from_millis(at_ms), at_ms as i64);
+        };
+        let proxied = |token, signal| FetchReport {
+            proxied: true,
+            ..report("a.test", "proxied", token, signal)
+        };
+
+        assert_eq!(ask("proxied", "p1", 0), Acquire::Granted);
+        tell(proxied("p1", FetchSignal::RateLimited), 10);
+        // The other job keeps the domain's pace, the proxied one waits for
+        // 150 ms after the refusal, then between two requests of its own.
+        assert_eq!(ask("other", "o1", 100), Acquire::Granted);
+        assert_eq!(ask("other", "o2", 200), Acquire::Granted);
+        assert_eq!(
+            ask("proxied", "p2", 200),
+            Acquire::Wait(Duration::from_millis(100)),
+            "never faster than the domain's pace"
+        );
+        assert_eq!(ask("proxied", "p2", 300), Acquire::Granted);
+        assert_eq!(ask("other", "o3", 400), Acquire::Granted);
+        assert_eq!(
+            ask("proxied", "p3", 430),
+            Acquire::Wait(Duration::from_millis(70))
+        );
+
+        // A Retry-After pauses the job, not the domain.
+        tell(
+            FetchReport {
+                retry_until_ms: Some(600_500),
+                ..proxied("p2", FetchSignal::RateLimited)
+            },
+            500,
+        );
+        assert_eq!(ask("other", "o4", 500), Acquire::Granted);
+        assert_eq!(
+            ask("proxied", "p3", 600),
+            Acquire::Wait(Duration::from_millis(599_900))
+        );
+
+        // Received directly, it pauses the domain.
+        tell(
+            FetchReport {
+                retry_until_ms: Some(60_000),
+                ..report("a.test", "other", "o4", FetchSignal::RateLimited)
+            },
+            600,
+        );
+        assert_eq!(
+            ask("other", "o5", 1_000),
+            Acquire::Wait(Duration::from_secs(59))
+        );
+    }
+
+    #[test]
+    fn a_proxy_or_a_render_never_lengthens_the_shared_delay() {
+        let p = PolitenessScheduler::new(PolitenessConfig {
+            concurrent_per_domain: 8,
+            default_delay_ms: 100,
+            min_delay_ms: 25,
+            ..Default::default()
+        });
+        let l = JobLimits::default();
+        let mut token = 0;
+        let mut delay_after = |fetch_ms, proxied, rendered| {
+            token += 1;
+            let token = format!("t{token}");
+            p.with_state("a.test", |s| s.last_request = None);
+            assert_eq!(p.acquire(&req("a.test", "j", &token, l)), Acquire::Granted);
+            p.apply_report(&FetchReport {
+                fetch_ms: Some(fetch_ms),
+                proxied,
+                rendered,
+                ..report("a.test", "j", &token, FetchSignal::Success)
+            });
+            p.effective_delay_ms("a.test")
+        };
+        assert_eq!(delay_after(8_000, false, true), 100);
+        assert_eq!(delay_after(8_000, true, false), 100);
+        assert_eq!(delay_after(200, false, true), 90);
+        assert_eq!(delay_after(8_000, false, false), 545);
     }
 
     /// A grant reports the effective delay it was checked against (what

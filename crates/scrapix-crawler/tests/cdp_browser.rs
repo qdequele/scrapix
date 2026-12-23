@@ -60,6 +60,14 @@ async fn renderer_with(
     )
 }
 
+/// What the scripts of a render returned.
+fn returned(result: &scrapix_crawler::RenderResult) -> Vec<serde_json::Value> {
+    let returns = result.javascript_returns.iter();
+    returns
+        .map(|value| serde_json::from_str(value.get()).unwrap())
+        .collect()
+}
+
 /// Serve `html` at `route` and return the page URL (on `localhost`).
 async fn serve(server: &MockServer, route: &str, html: &str) -> String {
     Mock::given(method("GET"))
@@ -181,7 +189,7 @@ async fn every_action_type_runs_in_order() {
     let result = r.render_page(&url, &opts).await.unwrap();
 
     assert_eq!(
-        result.javascript_returns,
+        returned(&result),
         vec![
             serde_json::json!(1),
             serde_json::json!({"title": "Actions", "q": "héllo wörld"}),
@@ -335,7 +343,7 @@ async fn request_guard_blocks_internal_targets_from_actions() {
         )
         .await
         .unwrap();
-    let fetched = result.javascript_returns[0].as_str().unwrap().to_string();
+    let fetched = returned(&result)[0].as_str().unwrap().to_string();
     assert!(fetched.starts_with("blocked"), "{fetched}");
     assert!(
         !result.html.contains("top-secret"),
@@ -444,12 +452,12 @@ async fn fingerprint(
         script: "window.__fp".into(),
     });
     let result = r.render_page(url, &opts).await.unwrap();
-    (result.javascript_returns[0].clone(), result.html)
+    (returned(&result).swap_remove(0), result.html)
 }
 
 /// The page's own (pre-load) script sees a regular desktop Chrome:
 /// `navigator.webdriver` is undefined, no "HeadlessChrome" anywhere, and
-/// plausible plugins, languages, `window.chrome` and WebGL strings.
+/// plausible plugins, languages and `window.chrome`.
 #[tokio::test]
 async fn stealth_fingerprint_looks_like_desktop_chrome() {
     let Some(r) = renderer().await else { return };
@@ -472,19 +480,8 @@ async fn stealth_fingerprint_looks_like_desktop_chrome() {
     assert!(brands.contains("Google Chrome"), "{brands}");
     assert_eq!(fp["maxTouchPoints"], 0, "desktop has no touch");
     assert_eq!(fp["uaMobile"], false);
-    // WebGL is available (software rasterizer) and reports a real GPU.
-    let vendor = fp["webglVendor"].as_str().expect("WebGL available");
-    assert!(!vendor.contains("SwiftShader"), "{vendor}");
-    let renderer = fp["webglRenderer"].as_str().unwrap();
-    assert!(!renderer.contains("SwiftShader"), "{renderer}");
-    assert!(renderer.starts_with("ANGLE ("), "{renderer}");
-    assert!(
-        fp["getParameterSource"]
-            .as_str()
-            .unwrap()
-            .contains("[native code]"),
-        "patched getParameter still looks native"
-    );
+    // No shader of a page runs in the browser: there is no WebGL.
+    assert!(fp["getParameterSource"].is_null(), "{fp}");
     // The request header matches navigator.userAgent.
     let header_ua = pre(&html, "ua");
     assert!(!header_ua.contains("Headless"), "{header_ua}");
@@ -556,7 +553,7 @@ async fn cookies_are_sent_and_isolated() {
     assert!(sent.contains("sid=abc123"), "cookie header: {sent}");
     assert!(sent.contains("theme=dark"), "cookie header: {sent}");
     // HttpOnly cookies are not visible to the page's script.
-    assert_eq!(result.javascript_returns[0], "set_by_page=1");
+    assert_eq!(returned(&result)[0], "set_by_page=1");
 
     // A later render starts from an empty jar.
     let result = r.render(&url).await.unwrap();
@@ -894,7 +891,7 @@ async fn request_guard_still_applies_with_resource_blocking() {
     let mut opts = with_actions(vec![Action::ExecuteJavascript { script }]);
     opts.screenshot = Some(ScreenshotOptions { full_page: false });
     let result = r.render_page(&url, &opts).await.unwrap();
-    let fetched = result.javascript_returns[0].as_str().unwrap().to_string();
+    let fetched = returned(&result)[0].as_str().unwrap().to_string();
     assert!(fetched.starts_with("blocked"), "{fetched}");
     assert!(result.screenshot.is_some());
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1405,5 +1402,377 @@ async fn a_document_left_open_by_a_script_is_returned() {
     .await;
     let result = r.render(&url).await.unwrap();
     assert!(result.html.contains("written later"), "{}", result.html);
+    r.close().await;
+}
+
+/// The values of header `name` the server got on requests for `route`.
+async fn header_seen(server: &MockServer, route: &str, name: &str) -> Vec<Option<String>> {
+    let requests = server.received_requests().await.unwrap_or_default();
+    requests
+        .iter()
+        .filter(|r| r.url.path() == route)
+        .map(|r| {
+            r.headers
+                .get(name)
+                .map(|v| v.to_str().unwrap_or_default().to_string())
+        })
+        .collect()
+}
+
+/// A job's headers are credentials as often as not: they go to the site
+/// being rendered (redirects within it included) and to the job's own
+/// domains, never to the other hosts its pages load from or lead to.
+#[tokio::test]
+async fn extra_headers_stay_on_the_rendered_site() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let own = server.uri().replace("127.0.0.1", "localhost");
+    let other = server.uri().replace("127.0.0.1", "other.localhost");
+    for (route, mime) in [
+        ("/own.js", "application/javascript"),
+        ("/other.js", "application/javascript"),
+        ("/other-data", "text/plain"),
+        ("/landing", "text/html"),
+    ] {
+        Mock::given(path(route))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("access-control-allow-origin", "*")
+                    .set_body_raw("/* x */", mime),
+            )
+            .mount(&server)
+            .await;
+    }
+    let url = serve(
+        &server,
+        "/page",
+        &format!(
+            "<html><body><p>private docs</p><script src='{own}/own.js'></script>\
+             <script src='{other}/other.js'></script>\
+             <script>fetch('{other}/other-data').then(r => r.text())\
+             .then(() => document.body.append('done'))</script></body></html>"
+        ),
+    )
+    .await;
+    for (route, to) in [
+        ("/hop", "/page".to_string()),
+        ("/away", format!("{other}/landing")),
+    ] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", to))
+            .mount(&server)
+            .await;
+    }
+    let options = FetchOptions {
+        extra_headers: vec![
+            ("Authorization".into(), "Bearer t".into()),
+            ("X-Api-Key".into(), "k".into()),
+        ],
+        ..Default::default()
+    };
+    let hop = url.replace("/page", "/hop");
+    r.fetch_with_options(&CrawlUrl::seed(&hop), &options)
+        .await
+        .unwrap();
+    let _ = r
+        .fetch_with_options(&CrawlUrl::seed(format!("{own}/away")), &options)
+        .await;
+    for (name, value) in [("authorization", "Bearer t"), ("x-api-key", "k")] {
+        for route in ["/hop", "/page", "/own.js", "/away"] {
+            let seen = header_seen(&server, route, name).await;
+            assert!(!seen.is_empty(), "{route} was not requested");
+            assert!(
+                seen.iter().all(|v| v.as_deref() == Some(value)),
+                "{route} {name}: {seen:?}"
+            );
+        }
+        for route in ["/other.js", "/other-data", "/landing"] {
+            let seen = header_seen(&server, route, name).await;
+            assert!(!seen.is_empty(), "{route} was not requested");
+            assert!(seen.iter().all(Option::is_none), "{route} {name}: {seen:?}");
+        }
+    }
+    r.close().await;
+}
+
+/// A page wider than any screen is cropped, whatever its height.
+#[tokio::test]
+async fn screenshots_are_capped_in_both_directions() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let shot = PageOptions {
+        screenshot: Some(ScreenshotOptions { full_page: true }),
+        ..Default::default()
+    };
+    let wide = serve(
+        &server,
+        "/wide",
+        "<html><body style='margin:0'><div style='width:20000px;height:100px'>wide</div></body></html>",
+    )
+    .await;
+    let (w, _) = png_size(
+        &r.render_page(&wide, &shot)
+            .await
+            .unwrap()
+            .screenshot
+            .expect("screenshot"),
+    );
+    assert!(w <= 4096, "width {w}");
+    r.close().await;
+}
+
+/// A page that grows without limit is refused, not returned.
+#[tokio::test]
+async fn an_oversized_document_is_refused() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let url = serve(
+        &server,
+        "/big",
+        "<html><body><script>document.body.textContent = 'x'.repeat(30e6)</script></body></html>",
+    )
+    .await;
+    let error = r.render(&url).await.map(|p| p.html.len()).unwrap_err();
+    assert!(
+        matches!(&error, ScrapixError::Crawl(m) if m.contains("too large")),
+        "{error:?}"
+    );
+    r.close().await;
+}
+
+/// Failures that may pass are told apart from the page's own: a crawl
+/// retries the first kind.
+#[tokio::test]
+async fn a_dropped_connection_and_a_timeout_are_transient() {
+    let Some(r) = renderer_with(|b| b.timeout(Duration::from_secs(2))).await else {
+        return;
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dropping = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+    let error = r
+        .render(&format!("http://localhost:{port}/"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ScrapixError::Connection(_)), "{error:?}");
+    dropping.abort();
+
+    let body = "<html><body><script src='/late.js'></script></body></html>";
+    let server = MockServer::start().await;
+    let url = serve(&server, "/slow", body).await;
+    Mock::given(path("/late.js"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .mount(&server)
+        .await;
+    let error = r.render(&url).await.unwrap_err();
+    assert!(matches!(error, ScrapixError::Timeout(_)), "{error:?}");
+    r.close().await;
+}
+
+/// Extra headers come on top of what the browser sends by itself: cookies,
+/// user agent and client hints stay.
+#[tokio::test]
+async fn extra_headers_keep_the_browsers_own() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let url = serve_echo(&server).await;
+    let options = PageOptions {
+        extra_headers: vec![("X-Test".into(), "added".into())],
+        cookies: serde_json::from_value(serde_json::json!([{ "name": "s", "value": "abc" }]))
+            .unwrap(),
+        mobile: true,
+        ..Default::default()
+    };
+    let html = r.render_page(&url, &options).await.unwrap().html;
+    assert_eq!(pre(&html, "xtest"), "added");
+    assert!(pre(&html, "cookie").contains("s=abc"), "{html}");
+    assert!(pre(&html, "ua").contains("Android"), "{html}");
+    r.close().await;
+}
+
+/// The job's own domains get its headers too.
+#[tokio::test]
+async fn extra_headers_go_to_the_jobs_domains() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let other = server.uri().replace("127.0.0.1", "other.localhost");
+    serve(&server, "/lib.js", "/* x */").await;
+    let page = format!("<html><body>x<script src='{other}/lib.js'></script></body></html>");
+    let url = serve(&server, "/page", &page).await;
+    for (domains, expected) in [
+        (vec![], None),
+        (vec!["other.localhost".to_string()], Some("k".to_string())),
+    ] {
+        let before = header_seen(&server, "/lib.js", "x-api-key").await.len();
+        let options = FetchOptions {
+            extra_headers: vec![("X-Api-Key".into(), "k".into())],
+            header_domains: domains,
+            ..Default::default()
+        };
+        r.fetch_with_options(&CrawlUrl::seed(&url), &options)
+            .await
+            .unwrap();
+        let seen = header_seen(&server, "/lib.js", "x-api-key")
+            .await
+            .split_off(before);
+        assert_eq!(seen, [expected]);
+    }
+    r.close().await;
+}
+
+/// Popups and WebSockets a script action opens are under the same rules as
+/// the page.
+#[tokio::test]
+async fn scripts_reach_no_internal_address_by_popup_or_websocket() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let internal = server.uri();
+    let sockets = internal.replace("http", "ws");
+    let url = serve(&server, "/page", "<html><body>x</body></html>").await;
+    let script = format!(
+        "await new Promise(done => {{
+           window.open('{internal}/popup');
+           const socket = new WebSocket('{sockets}/socket');
+           socket.onopen = () => done('open');
+           socket.onerror = () => done('refused');
+         }})"
+    );
+    let options = with_actions(actions(serde_json::json!([
+        { "type": "execute_javascript", "script": script },
+        { "type": "wait", "ms": 1000 }
+    ])));
+    let result = r.render_page(&url, &options).await.unwrap();
+    assert_eq!(returned(&result), ["refused"]);
+    let requests = server.received_requests().await.unwrap();
+    let paths: Vec<_> = requests.iter().map(|r| r.url.path()).collect();
+    assert!(
+        !paths.contains(&"/popup") && !paths.contains(&"/socket"),
+        "{paths:?}"
+    );
+    r.close().await;
+}
+
+/// What a page or a script makes the browser say is limited: a script that
+/// returns too much fails, alone or with the ones before it, and anything
+/// else that large is dropped. The browser and its other renders go on.
+#[tokio::test]
+async fn oversized_script_values_are_refused() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let url = serve(&server, "/page", "<html><body>x</body></html>").await;
+    let run = |scripts: &[&str]| {
+        let scripts: Vec<_> = scripts
+            .iter()
+            .map(|s| serde_json::json!({ "type": "execute_javascript", "script": s }))
+            .collect();
+        with_actions(actions(scripts.into()))
+    };
+    for (scripts, failed) in [
+        (vec!["'x'.repeat(5e7)"], 0),
+        (vec!["return ['x'.repeat(6e6)]", "'x'.repeat(6e6)"], 1),
+        // Within 10 MB of JSON, a gigabyte once parsed.
+        (vec!["Array.from({length: 1.2e6}, () => ({a: 0}))"], 0),
+        (
+            vec!["1", "let a = []; for (let i = 0; i < 200; i++) a = [a]; a"],
+            1,
+        ),
+    ] {
+        let error = r.render_page(&url, &run(&scripts)).await.unwrap_err();
+        assert!(
+            matches!(&error, ScrapixError::Action { index, message, .. }
+                if *index == failed && message.contains("at most 10 MB")),
+            "{error:?}"
+        );
+    }
+    // Text that is not ASCII takes more room on the way than in the answer.
+    let options = run(&[
+        "console.log('x'.repeat(5e7)); 'logged'",
+        "'\u{65e5}'.repeat(3e6)",
+    ]);
+    let result = r.render_page(&url, &options).await.unwrap();
+    let returned = returned(&result);
+    assert_eq!(returned[0], "logged");
+    assert_eq!(returned[1].as_str().map(str::len), Some(9_000_000));
+    r.close().await;
+}
+
+/// Values keep their type and shape, whatever the page redefined.
+#[tokio::test]
+async fn script_values_keep_their_shape() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    let plain = serve(&server, "/plain", "<html><body>x</body></html>").await;
+    let hostile = serve(
+        &server,
+        "/hostile",
+        "<html><body>x<script>
+         JSON.stringify = () => 'fake'; JSON.parse = () => 'fake';
+         Object.prototype.toJSON = () => 'fake'; Array.prototype.toJSON = () => 'fake';
+         String.prototype.toString = () => 'fake'; Array.prototype.join = () => 'fake';
+         </script></body></html>",
+    )
+    .await;
+    let scripts = [
+        ("1.5", serde_json::json!(1.5)),
+        ("'a\"b\\n'", serde_json::json!("a\"b\n")),
+        ("null", serde_json::json!(null)),
+        ("undefined", serde_json::json!(null)),
+        ("NaN", serde_json::json!("NaN")),
+        ("10n", serde_json::json!("10n")),
+        ("[1, [], {}, true]", serde_json::json!([1, [], {}, true])),
+        (
+            "({b: {c: null}, a: 'x'})",
+            serde_json::json!({"b": {"c": null}, "a": "x"}),
+        ),
+        (
+            "(async () => ({done: 1}))()",
+            serde_json::json!({"done": 1}),
+        ),
+        ("return [document.title]", serde_json::json!([""])),
+        ("document.body", serde_json::json!({})),
+    ];
+    let (scripts, expected): (Vec<_>, Vec<_>) = scripts.into_iter().unzip();
+    let all: Vec<_> = scripts
+        .iter()
+        .map(|s| serde_json::json!({ "type": "execute_javascript", "script": s }))
+        .collect();
+    let options = with_actions(actions(all.into()));
+    let result = r.render_page(&plain, &options).await.unwrap();
+    assert_eq!(returned(&result), expected);
+    let result = r.render_page(&hostile, &options).await.unwrap();
+    assert_eq!(returned(&result), expected);
+    r.close().await;
+}
+
+/// Frames with long names and `data:` URLs, and requests with large bodies:
+/// the page loads, and each request goes out whole.
+#[tokio::test]
+async fn long_events_do_not_disturb_a_page() {
+    let Some(r) = renderer().await else { return };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/upload"))
+        .respond_with(|request: &Request| {
+            ResponseTemplate::new(200).set_body_string(request.body.len().to_string())
+        })
+        .mount(&server)
+        .await;
+    let page = format!(
+        "<html><body>x<iframe name='{}' src='data:text/html,{}'></iframe></body></html>",
+        "n".repeat(200_000),
+        "y".repeat(300_000),
+    );
+    let url = serve(&server, "/page", &page).await;
+    let options = with_actions(actions(serde_json::json!([{
+        "type": "execute_javascript",
+        "script": "const sent = await Promise.all([1, 2, 3].map(async n => \
+            (await fetch('/upload', {method: 'POST', body: 'x'.repeat(n * 2e6)})).text())); sent",
+    }])));
+    let result = r.render_page(&url, &options).await.unwrap();
+    assert_eq!(
+        returned(&result),
+        [serde_json::json!(["2000000", "4000000", "6000000"])]
+    );
+    assert_eq!(result.status, 200);
     r.close().await;
 }

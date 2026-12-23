@@ -111,7 +111,7 @@ A standalone engine never talks to the Meilisearch Lab. Hosted deployments
 
 ```bash
 # Using the CLI
-cargo run --bin scrapix -- crawl -f examples/simple-crawl.json
+cargo run --bin scrapix -- crawl examples/simple-crawl.json
 
 # Or using curl
 curl -X POST http://localhost:8080/crawl \
@@ -299,24 +299,24 @@ After changing the spec, run `just sdk-generate` (CI fails on stale generated co
 
 ```bash
 # Start a crawl job
-scrapix crawl -f config.json
-scrapix crawl --start-url https://example.com --index-uid my-index
+scrapix crawl config.json
+scrapix crawl --inline '{"start_urls":["https://example.com"],"index_uid":"my-index"}'
 
 # Start a sync crawl (wait for completion)
-scrapix crawl -f config.json --sync
+scrapix crawl config.json --sync
 
 # Check job status
-scrapix status <job_id>
-scrapix status <job_id> --watch  # Poll continuously
+scrapix job <job_id>
+scrapix job <job_id> --watch  # Poll continuously
 
 # Stream job events
-scrapix events <job_id>
+scrapix job <job_id> --events
 
 # List recent jobs
 scrapix jobs --limit 20
 
 # Cancel a job
-scrapix cancel <job_id>
+scrapix job <job_id> cancel
 ```
 
 ## Configuration

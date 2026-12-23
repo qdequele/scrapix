@@ -17,9 +17,9 @@
 //!   advance for `idle_minutes`. Lets Kafka-consumer workers exit cleanly
 //!   when idle so the platform can suspend them to zero cost.
 //! - [`spawn_shutdown_deadline`] with [`shutdown_timeout_from_env`]: bounds
-//!   the whole graceful shutdown (`SHUTDOWN_TIMEOUT_SECS`, default 90 s), so
-//!   a worker always exits before its orchestrator's SIGKILL (ECS sends it
-//!   120 s after SIGTERM by default). Anything not acked by then was never
+//!   the whole graceful shutdown (`SHUTDOWN_TIMEOUT_SECS`, default 75 s), so
+//!   a service always exits before the SIGKILL of systemd (90 s after SIGTERM
+//!   by default) or ECS (120 s). Anything not acked by then was never
 //!   committed and is redelivered.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -241,8 +241,9 @@ pub fn wake_port_from_env() -> u16 {
         .unwrap_or(8081)
 }
 
-/// Default for [`shutdown_timeout_from_env`].
-pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
+/// Default for [`shutdown_timeout_from_env`]: below systemd's default
+/// `TimeoutStopSec` (90 s), so that the process ends by itself.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Time kept back from the shutdown budget for what follows the consumer
 /// drain (the final offset commit, producer flush, storage flush), see
@@ -339,11 +340,11 @@ mod shutdown_deadline_tests {
     }
 
     #[test]
-    fn default_budget_stays_well_under_the_ecs_stop_timeout() {
-        assert!(DEFAULT_SHUTDOWN_TIMEOUT < Duration::from_secs(120));
+    fn default_budget_stays_well_under_the_systemd_stop_timeout() {
+        assert!(DEFAULT_SHUTDOWN_TIMEOUT <= Duration::from_secs(90 - 10));
         assert_eq!(
             consumer_drain_timeout(DEFAULT_SHUTDOWN_TIMEOUT),
-            Duration::from_secs(75)
+            Duration::from_secs(60)
         );
         assert_eq!(
             consumer_drain_timeout(Duration::from_secs(10)),

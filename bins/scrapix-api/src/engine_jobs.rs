@@ -47,9 +47,22 @@ pub(crate) fn clone_account_ctx(ctx: &Option<AccountContext>) -> Option<AccountC
     })
 }
 
-/// Validate and normalize webhook subscriptions (same rules as crawl jobs).
+/// Validate and normalize the webhook subscriptions of a job of any kind.
 pub(crate) fn validate_webhooks(hooks: &mut [WebhookConfig]) -> Result<(), ApiError> {
+    let max = webhooks::MAX_WEBHOOKS_PER_JOB;
+    if hooks.len() > max {
+        return Err(ApiError::new(
+            format!(
+                "webhooks: a job can have at most {max} webhooks, got {}",
+                hooks.len()
+            ),
+            "validation_error",
+        ));
+    }
     for hook in hooks.iter_mut() {
+        // Clamp (never reject) an out-of-range timeout: a hook author asking
+        // for a 10-minute timeout is a config mistake, not something worth a
+        // 400, but an unbounded one is a risk for the shared slots.
         hook.timeout_ms = webhooks::clamp_timeout_ms(hook.timeout_ms);
         webhooks::validate_webhook_config(hook)
             .map_err(|msg| ApiError::new(format!("webhooks: {msg}"), "validation_error"))?;
@@ -62,6 +75,15 @@ pub(crate) fn validate_webhooks(hooks: &mut [WebhookConfig]) -> Result<(), ApiEr
 pub(crate) struct PlanCheck {
     pub max_depth: Option<u32>,
     pub js_rendering: bool,
+}
+
+impl PlanCheck {
+    /// Resuming a job: only the concurrent-job limit, the rest was checked
+    /// when it was created.
+    pub(crate) const RESUME: Self = Self {
+        max_depth: None,
+        js_rendering: false,
+    };
 }
 
 static LIMITS_MISSING_WARNED: std::sync::Once = std::sync::Once::new();
@@ -171,7 +193,7 @@ pub(crate) async fn start_job(
     job.max_pages = Some(start_urls.len() as u64);
     job.start_urls = start_urls;
     job.config = Some(config);
-    job.webhooks = webhooks;
+    job.webhooks = webhooks.into_iter().map(Arc::new).collect();
     job.start();
     state.insert_job(job.clone());
 

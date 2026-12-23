@@ -30,8 +30,9 @@ migrations (tracked in `_sqlx_migrations`, source at
 ## Optional: A Dedicated Postgres
 
 Set `DATABASE_URL` to a `postgres://` or `postgresql://` URL to use Postgres
-instead of SQLite — useful if you already run Postgres, want a shared job
-store across multiple engine replicas, or want managed backups.
+instead of SQLite — useful if you already run Postgres or want managed
+backups. It does not allow several API instances: running jobs live in the
+API's memory, so run one.
 
 ```bash
 export DATABASE_URL=postgres://scrapix:scrapix@localhost:5433/scrapix

@@ -8,7 +8,6 @@ metadata:
   name: scrapix-api
   namespace: scrapix
 spec:
-  replicas: 2
   template:
     spec:
       containers:
@@ -20,15 +19,6 @@ spec:
             limits:
               cpu: "1000m"
               memory: "1Gi"
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                labelSelector:
-                  matchLabels:
-                    app.kubernetes.io/name: scrapix-api
-                topologyKey: kubernetes.io/hostname
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -111,7 +101,6 @@ metadata:
   name: redpanda
   namespace: scrapix
 spec:
-  replicas: 3
   template:
     spec:
       containers:
@@ -123,13 +112,6 @@ spec:
             limits:
               cpu: "4000m"
               memory: "8Gi"
-      affinity:
-        podAntiAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - labelSelector:
-                matchLabels:
-                  app.kubernetes.io/name: redpanda
-              topologyKey: kubernetes.io/hostname
   volumeClaimTemplates:
     - metadata:
         name: data

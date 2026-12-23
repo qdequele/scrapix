@@ -602,9 +602,13 @@ mod tests {
             "<menu><li>m<br>n</li></menu>",
         ];
         for page in pages {
+            // The legacy cleanup lost the indentation of list items.
+            let lines = |markdown: String| -> Vec<String> {
+                markdown.lines().map(|l| l.trim().to_string()).collect()
+            };
             assert_eq!(
-                html_to_markdown(page),
-                legacy::html_to_markdown(page),
+                lines(html_to_markdown(page)),
+                lines(legacy::html_to_markdown(page)),
                 "{page}"
             );
         }

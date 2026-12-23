@@ -81,8 +81,8 @@ use scrapix_queue::{
 use scrapix_storage::accepted_pages::{page_key, MAX_ACCEPTED_DOCUMENTS};
 use scrapix_storage::meilisearch::{json_len, IndexConfigurations};
 use scrapix_storage::{
-    AcceptedPage, AcceptedPages, DocAck, JsonDocument, MeilisearchStorage,
-    MeilisearchStorageBuilder, RedisStorage,
+    AcceptedPage, AcceptedPages, DocAck, FollowUp, FollowedUp, IndexedPageDocuments, JobProblem,
+    JsonDocument, MeilisearchStorage, MeilisearchStorageBuilder, RedisStorage,
 };
 
 use in_hand::PagesInHand;
@@ -616,7 +616,9 @@ struct IndexedNotice {
     /// Held by skipped/failed pages until published (see
     /// [`MAX_QUEUED_OUTCOMES`]).
     slot: Option<OwnedSemaphorePermit>,
-    /// Recorded once the page's `DocumentIndexed` is published.
+    /// Recorded once the page's `DocumentIndexed` is published. The record of
+    /// a page whose old sections may have to go waits for that instead, see
+    /// [`ContentWorker::replacing`].
     accepted: Option<AcceptedRecord>,
 }
 
@@ -629,18 +631,19 @@ struct AcceptedRecord {
 
 impl AcceptedRecord {
     /// Best effort: without the record the page is fetched in full by the
-    /// next crawl.
-    async fn save(self) {
+    /// next crawl. Returns whether it is recorded.
+    async fn save(self) -> bool {
         match tokio::time::timeout(
             RECORD_ACCEPTED_TIMEOUT,
             self.pages.save(&self.key, &self.page),
         )
         .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => return true,
             Ok(Err(e)) => debug!(error = %e, "Failed to record an accepted page"),
             Err(_) => debug!("Timed out recording an accepted page"),
         }
+        false
     }
 }
 
@@ -661,6 +664,9 @@ struct PageTracker {
     notice: parking_lot::Mutex<Option<IndexedNotice>>,
     tx: mpsc::UnboundedSender<IndexedNotice>,
     pending: Arc<AtomicU64>,
+    job_id: Arc<str>,
+    /// Told once every document of a split page is accepted.
+    replaces: parking_lot::Mutex<Option<(Arc<FollowUp>, IndexedPageDocuments)>>,
 }
 
 impl PageTracker {
@@ -687,6 +693,10 @@ impl PageTracker {
         let Some(mut notice) = self.notice.lock().take() else {
             return;
         };
+        let replaces = self.replaces.lock().take();
+        if let (None, Some((follow_up, page))) = (&error, replaces) {
+            follow_up.page_accepted(page);
+        }
         if let Some(error) = error {
             notice.accepted = None;
             if let CrawlEvent::DocumentIndexed {
@@ -848,7 +858,8 @@ impl Destination {
                     drop(memory);
                     on_accept.done(None);
                 }))
-                .on_reject(move |reason| on_reject.done(Some(reason)));
+                .on_reject(move |reason| on_reject.done(Some(reason)))
+                .for_job(tracker.job_id.clone());
                 (doc, ack)
             })
             .collect::<Vec<_>>();
@@ -975,6 +986,8 @@ struct CachedStorage {
     /// A periodic flush of this storage is running (the next tick skips it,
     /// so a slow Meilisearch only delays its own tenant).
     flushing: Arc<AtomicBool>,
+    /// Same for what follows the accepted documents.
+    following: Arc<AtomicBool>,
 }
 
 /// Clears a flag when dropped (also on panic or cancellation).
@@ -1599,6 +1612,7 @@ impl ContentWorker {
                         waiting: waiting.clone(),
                         last_used: Instant::now(),
                         flushing: Arc::new(AtomicBool::new(false)),
+                        following: Arc::new(AtomicBool::new(false)),
                     },
                 );
                 (storage, waiting)
@@ -1631,8 +1645,9 @@ impl ContentWorker {
 
     /// One periodic flush tick: start a flush of every storage with
     /// buffered documents, unless its previous flush is still running, and
-    /// drop the storages idle for `idle_after`. Does not wait for the
-    /// flushes, so the tick cadence holds whatever a Meilisearch does.
+    /// drop the storages idle for `idle_after`. Also starts what is due for
+    /// the documents already accepted. Does not wait for any of it, so the
+    /// tick cadence holds whatever a Meilisearch does.
     async fn flush_tick(&self, idle_after: Duration) {
         let mut cache = self.storage_cache.lock().await;
         let now = Instant::now();
@@ -1641,7 +1656,7 @@ impl ContentWorker {
         // flight: with an empty buffer it holds nothing.
         cache.retain(|key, cached| {
             let idle = Arc::strong_count(&cached.storage) == 1
-                && cached.storage.pending_count() == 0
+                && cached.storage.is_idle()
                 && now.duration_since(cached.last_used) >= idle_after;
             if idle {
                 info!(url = %key.url, index = %key.index_uid, "Dropped idle Meilisearch storage");
@@ -1649,6 +1664,34 @@ impl ContentWorker {
             !idle
         });
         for (key, cached) in cache.iter() {
+            if cached.storage.follow_up_due() && !cached.following.swap(true, Ordering::AcqRel) {
+                let running = ClearOnDrop(cached.following.clone());
+                let (index_uid, storage) = (key.index_uid.clone(), cached.storage.clone());
+                let producer = self.producer.clone();
+                let accepted_pages = self.accepted_pages.clone();
+                tokio::spawn(async move {
+                    let _running = running;
+                    let FollowedUp { problems, clean } = storage.follow_up(&index_uid).await;
+                    if let Some(pages) = accepted_pages {
+                        for (key, page) in clean {
+                            let pages = pages.clone();
+                            // Redis is down: no use trying the others.
+                            if !(AcceptedRecord { pages, key, page }).save().await {
+                                break;
+                            }
+                        }
+                    }
+                    for JobProblem { job_id, message } in problems {
+                        warn!(job_id = %job_id, warning = %message, "Job warning");
+                        let event = CrawlEvent::JobWarning {
+                            job_id: job_id.clone(),
+                            message,
+                            timestamp: now_ms(),
+                        };
+                        publish_with_retry(&producer, &job_id, &event).await;
+                    }
+                });
+            }
             if cached.storage.pending_count() == 0 {
                 continue;
             }
@@ -1962,7 +2005,7 @@ impl ContentWorker {
                     ocr_pages,
                     ai_usage,
                 };
-                let tracker = self.page_tracker(&msg, &docs, page, ack);
+                let tracker = self.page_tracker(&msg, &docs, page, ack, target.as_ref());
                 if catch_panic(self.index_page(&msg, docs, &tracker, active, target, room))
                     .await
                     .is_err()
@@ -2169,6 +2212,7 @@ impl ContentWorker {
         docs: &[Document],
         page: IndexedPage,
         ack: Ack,
+        target: Option<&Target>,
     ) -> Arc<PageTracker> {
         let IndexedPage {
             document_id,
@@ -2176,6 +2220,15 @@ impl ContentWorker {
             ocr_pages,
             ai_usage,
         } = page;
+        let mut accepted = self.accepted_record(msg, docs);
+        let replaces = target.and_then(|(storage, _)| {
+            let page_id = docs.first()?.parent_document_id.as_deref()?;
+            storage.followed().page_started(page_id, &msg.job_id);
+            let mut page = self.replacing(msg, docs)?;
+            page.records
+                .extend(accepted.take().map(|record| (record.key, record.page)));
+            Some((storage.followed().clone(), page))
+        });
         Arc::new(PageTracker {
             remaining: std::sync::atomic::AtomicUsize::new(docs.len()),
             error: parking_lot::Mutex::new(None),
@@ -2196,10 +2249,30 @@ impl ContentWorker {
                 metric: NoticeMetric::Indexed(docs.len() as u64),
                 ack,
                 slot: None,
-                accepted: self.accepted_record(msg, docs),
+                accepted,
             })),
             tx: self.indexed_tx.clone(),
             pending: self.pending_notices.clone(),
+            job_id: msg.job_id.as_str().into(),
+            replaces: parking_lot::Mutex::new(replaces),
+        })
+    }
+
+    /// What tells the sections of earlier crawls that a page no longer has.
+    /// Only for a page that was split: one indexed whole does not say that
+    /// its sections are gone (its splitting may have failed).
+    fn replacing(&self, msg: &RawPageMessage, docs: &[Document]) -> Option<IndexedPageDocuments> {
+        if self.storage_key(msg).primary_key != "uid" || docs.len() > MAX_ACCEPTED_DOCUMENTS {
+            return None;
+        }
+        let first = docs.first()?;
+        Some(IndexedPageDocuments {
+            page_id: first.parent_document_id.clone()?,
+            document_ids: docs.iter().map(|doc| doc.uid.clone()).collect(),
+            job_id: msg.job_id.clone(),
+            crawl_scope: first._crawl_scope.clone()?,
+            fetched_at: first.crawled_at,
+            records: Vec::new(),
         })
     }
 
@@ -2580,9 +2653,17 @@ impl ContentWorker {
     /// Process a page that was returned as server-provided markdown (e.g. Cloudflare "Markdown for Agents")
     async fn process_markdown_page(&self, msg: &RawPageMessage) -> PageOutcome {
         let page_size = msg.html.len() as u64;
-        let mut document = match scrapix_parser::parse_markdown_page(&msg.final_url, &msg.html) {
-            Ok(doc) => doc,
-            Err(e) => return PageOutcome::Failed(format!("Markdown parse error: {}", e)),
+        let parsed = {
+            let (url, markdown) = (msg.final_url.clone(), msg.html.clone());
+            run_cpu_bound(&self.parse_slots, move || {
+                scrapix_parser::parse_markdown_page(&url, &markdown)
+            })
+            .await
+        };
+        let mut document = match parsed {
+            Ok(Ok(doc)) => doc,
+            Ok(Err(e)) => return PageOutcome::Failed(format!("Markdown parse error: {}", e)),
+            Err(e) => return PageOutcome::Failed(format!("Parse task failed: {}", e)),
         };
 
         let content_len = document.content.as_ref().map(|c| c.len()).unwrap_or(0);
@@ -2755,9 +2836,13 @@ impl ContentWorker {
         }
     }
 
-    /// Stamp job id and crawl scope (Replace strategy stale cleanup) and
+    /// Stamp job id and crawl scope (Replace strategy stale cleanup), the
+    /// time of the fetch (pages may be processed in another order) and the
     /// source (multi-tenant indexing; falls back to the domain).
     fn stamp(&self, document: &mut Document, msg: &RawPageMessage) {
+        if let Some(fetched_at) = chrono::DateTime::from_timestamp_millis(msg.fetched_at) {
+            document.crawled_at = fetched_at;
+        }
         document._crawl_job_id = Some(msg.job_id.clone());
         document._crawl_scope = msg.job.as_ref().and_then(|j| j.crawl_scope.clone());
         document.source = Some(
@@ -6105,6 +6190,7 @@ mod tests {
                 waiting,
                 last_used: Instant::now(),
                 flushing: Arc::new(AtomicBool::new(false)),
+                following: Arc::new(AtomicBool::new(false)),
             },
         );
         // Meilisearch does not answer.
@@ -6818,5 +6904,358 @@ mod tests {
             .await;
         w.flush_all_storages().await;
         assert!(wait_for(&acked).await);
+    }
+
+    // ---- What happens to documents once accepted
+
+    /// A Meilisearch index that applies what it accepts, unless `broken`.
+    #[derive(Default)]
+    struct FakeIndex {
+        docs: parking_lot::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+        broken: AtomicBool,
+        /// The settings of the job are not applied yet.
+        unfilterable: AtomicBool,
+    }
+
+    impl FakeIndex {
+        async fn start(self: &Arc<Self>) -> MockServer {
+            let ms = MockServer::start().await;
+            let index = self.clone();
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/indexes/[^/]+/documents$"))
+                .respond_with(move |req: &wiremock::Request| {
+                    if !index.broken.load(Ordering::SeqCst) {
+                        let docs: Vec<serde_json::Value> = req.body_json().unwrap();
+                        let mut stored = index.docs.lock();
+                        for doc in docs {
+                            stored.insert(doc["uid"].as_str().unwrap().to_string(), doc);
+                        }
+                    }
+                    task_accepted()
+                })
+                .mount(&ms)
+                .await;
+            let index = self.clone();
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/indexes/[^/]+/documents/fetch$"))
+                .respond_with(move |req: &wiremock::Request| {
+                    let query: serde_json::Value = req.body_json().unwrap();
+                    if index.unfilterable.load(Ordering::SeqCst) && query["filter"].is_string() {
+                        return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                            "message": "Attribute `parent_document_id` is not filterable.",
+                            "code": "invalid_document_filter", "type": "invalid_request",
+                            "link": "https://docs.meilisearch.com"}));
+                    }
+                    let results: Vec<serde_json::Value> = index
+                        .docs
+                        .lock()
+                        .values()
+                        .filter(|doc| Self::matches(query["filter"].as_str().unwrap(), doc))
+                        .cloned()
+                        .collect();
+                    let total = results.len();
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "results": results, "limit": 1000, "offset": 0, "total": total}))
+                })
+                .mount(&ms)
+                .await;
+            let index = self.clone();
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/indexes/[^/]+/documents/delete$"))
+                .respond_with(move |req: &wiremock::Request| {
+                    let query: serde_json::Value = req.body_json().unwrap();
+                    let filter = query["filter"].as_str().unwrap();
+                    index
+                        .docs
+                        .lock()
+                        .retain(|_, doc| !Self::matches(filter, doc));
+                    task_accepted()
+                })
+                .mount(&ms)
+                .await;
+            let index = self.clone();
+            Mock::given(method("GET"))
+                .and(path("/tasks"))
+                .respond_with(move |_: &wiremock::Request| {
+                    let mut task = serde_json::json!({
+                        "uid": 1, "indexUid": "idx", "status": "succeeded",
+                        "type": "documentAdditionOrUpdate",
+                        "details": {"receivedDocuments": 1, "indexedDocuments": 1},
+                        "canceledBy": null, "error": null, "duration": "PT1S",
+                        "enqueuedAt": "2026-01-01T00:00:00Z",
+                        "startedAt": "2026-01-01T00:00:00Z",
+                        "finishedAt": "2026-01-01T00:00:00Z"});
+                    if index.broken.load(Ordering::SeqCst) {
+                        task["status"] = "failed".into();
+                        task["error"] = serde_json::json!({
+                            "message": "The embedder is broken.", "code": "vector_embedding_error",
+                            "type": "invalid_request", "link": "https://docs.meilisearch.com"});
+                    }
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "results": [task], "total": 1, "limit": 20, "from": 1, "next": null}))
+                })
+                .mount(&ms)
+                .await;
+            mount_meilisearch(&ms, task_accepted()).await;
+            ms
+        }
+
+        /// The two filters the worker sends: a scope, then pages or, joined
+        /// by OR, a page and jobs.
+        fn matches(filter: &str, doc: &serde_json::Value) -> bool {
+            let is = |name: &str, clause: &str| {
+                clause.contains(name)
+                    && clause.contains(&format!("\"{}\"", doc[name].as_str().unwrap_or("-")))
+            };
+            let (scope, pages) = filter.split_once(" AND ").unwrap();
+            is("_crawl_scope", scope)
+                && pages.split(" OR ").any(|section| {
+                    let (page, jobs) = section.split_once(" AND ").unwrap_or((section, ""));
+                    is("parent_document_id", page) && (jobs.is_empty() || is("_crawl_job_id", jobs))
+                })
+        }
+
+        /// The headings and titles of the documents, by job.
+        fn sections(&self) -> Vec<(String, String)> {
+            let text = |v: &serde_json::Value| v.as_str().unwrap_or("page").to_string();
+            let docs = self.docs.lock();
+            let mut all: Vec<_> = docs
+                .values()
+                .map(|d| (text(&d["_crawl_job_id"]), text(&d["anchor"])))
+                .collect();
+            all.sort();
+            all
+        }
+    }
+
+    /// `url` split into the blocks `sections` (whole when there is none).
+    fn split_page(url: &str, job: &str, sections: &[&str]) -> RawPageMessage {
+        let mut msg = page(
+            url,
+            200,
+            Some(JobSpec {
+                crawl_scope: Some("scope".into()),
+                ..Default::default()
+            }),
+        );
+        msg.job_id = job.into();
+        if sections.is_empty() {
+            return msg;
+        }
+        let blocks: String = sections
+            .iter()
+            .map(|h| {
+                format!(
+                    "<h2 id=\"{h}\">{h}</h2><p>Section {h} has a long enough paragraph to be \
+                     kept as its own block by the splitter, well over fifty characters.</p>"
+                )
+            })
+            .collect();
+        msg.html =
+            format!("<html><head><title>T</title></head><body><main>{blocks}</main></body></html>");
+        msg.features = Some(FeaturesConfig {
+            block_split: Some(FeatureToggle {
+                enabled: true,
+                include_pages: vec![],
+                exclude_pages: vec![],
+            }),
+            ..Default::default()
+        });
+        msg
+    }
+
+    async fn index_now(w: &Arc<ContentWorker>, msg: RawPageMessage) {
+        let (ack, acked) = tracked_ack();
+        w.handle_message(msg, ack).await;
+        w.flush_all_storages().await;
+        assert!(wait_for(&acked).await);
+    }
+
+    /// Run the periodic flush until `cond` holds, for `secs` at most.
+    async fn tick_until(w: &ContentWorker, secs: u64, cond: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !cond() && Instant::now() < deadline {
+            w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cond()
+    }
+
+    fn owned(sections: &[(&str, &str)]) -> Vec<(String, String)> {
+        sections
+            .iter()
+            .map(|(job, s)| (job.to_string(), s.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sections_a_page_no_longer_has_leave_the_index() {
+        let index = Arc::new(FakeIndex::default());
+        let ms = index.start().await;
+        let bus = ChannelBus::new();
+        let w = worker(&bus, &ms);
+        let (url, other) = ("https://a.test/pricing", "https://a.test/about");
+        index_now(&w, split_page(other, "old", &["team"])).await;
+        index_now(&w, split_page(url, "old", &["starter", "legacy"])).await;
+        // The same page, indexed whole: maybe by another crawl config.
+        index_now(&w, split_page(url, "whole", &[])).await;
+        // Another crawl's section of the same page.
+        let mut foreign = split_page(url, "foreign", &["foreign"]);
+        foreign.job.as_mut().unwrap().crawl_scope = Some("other-scope".into());
+        index_now(&w, foreign).await;
+
+        index_now(&w, split_page(url, "new", &["starter"])).await;
+
+        let expected = owned(&[
+            ("foreign", "foreign"),
+            ("new", "starter"),
+            ("old", "team"),
+            ("whole", "page"),
+        ]);
+        tick_until(&w, 10, || index.sections() == expected).await;
+        assert_eq!(index.sections(), expected);
+    }
+
+    /// A page fetched before another one is processed after it (redelivered,
+    /// or held back by its Meilisearch).
+    #[tokio::test]
+    async fn a_page_processed_late_leaves_the_sections_fetched_since() {
+        let index = Arc::new(FakeIndex::default());
+        let ms = index.start().await;
+        let bus = ChannelBus::new();
+        let w = worker(&bus, &ms);
+        let url = "https://a.test/pricing";
+        let late = split_page(url, "first", &["starter"]);
+        let mut newer = split_page(url, "second", &["starter", "added"]);
+        newer.fetched_at = late.fetched_at + 1_000;
+        index_now(&w, newer).await;
+        index_now(&w, late).await;
+
+        let expected = owned(&[("first", "starter"), ("second", "added")]);
+        assert!(!tick_until(&w, 8, || index.sections() != expected).await);
+    }
+
+    /// Until its old sections are gone a page is not known as indexed: the
+    /// next crawl fetches it in full if this worker stops.
+    #[tokio::test]
+    async fn a_split_page_is_recorded_once_its_old_sections_are_gone() {
+        let index = Arc::new(FakeIndex::default());
+        let ms = index.start().await;
+        let bus = ChannelBus::new();
+        let mut w = build_worker(&bus, &ms, &[]);
+        let accepted = Arc::new(AcceptedPages::memory());
+        w.accepted_pages = Some(accepted.clone());
+        let w = started(w);
+        let url = "https://a.test/pricing";
+        index_now(&w, split_page(url, "old", &["starter", "legacy"])).await;
+        let mut msg = split_page(url, "new", &["starter"]);
+        msg.etag = Some("\"e\"".into());
+        msg.fetched_at += 1_000;
+        let key = accepted_key(&msg);
+        index_now(&w, msg.clone()).await;
+        assert_eq!(accepted.get(&key).await.unwrap(), None);
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let record = loop {
+            w.flush_tick(STORAGE_IDLE_EVICT_AFTER).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let record = accepted.get(&key).await.unwrap();
+            if record.is_some() || Instant::now() > deadline {
+                break record;
+            }
+        };
+        assert_eq!(index.sections(), owned(&[("new", "starter")]));
+        let record = record.expect("recorded");
+        assert_eq!(record.page_message_id, msg.message_id);
+        assert_eq!(record.document_ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn old_sections_stay_while_the_new_ones_are_not_in_the_index() {
+        let index = Arc::new(FakeIndex::default());
+        let ms = index.start().await;
+        let bus = ChannelBus::new();
+        let w = worker(&bus, &ms);
+        let url = "https://a.test/pricing";
+        index_now(&w, split_page(url, "old", &["starter", "legacy"])).await;
+        index.broken.store(true, Ordering::SeqCst);
+        index_now(&w, split_page(url, "new", &["starter"])).await;
+
+        let before = owned(&[("old", "legacy"), ("old", "starter")]);
+        assert!(!tick_until(&w, 8, || index.sections() != before).await);
+    }
+
+    #[tokio::test]
+    async fn old_sections_are_deleted_once_they_can_be_looked_for() {
+        let index = Arc::new(FakeIndex::default());
+        let ms = index.start().await;
+        let bus = ChannelBus::new();
+        let w = worker(&bus, &ms);
+        let url = "https://a.test/pricing";
+        index_now(&w, split_page(url, "old", &["starter", "legacy"])).await;
+        index.unfilterable.store(true, Ordering::SeqCst);
+        index_now(&w, split_page(url, "new", &["starter"])).await;
+
+        let expected = owned(&[("new", "starter")]);
+        assert!(!tick_until(&w, 7, || index.sections() == expected).await);
+        index.unfilterable.store(false, Ordering::SeqCst);
+        assert!(tick_until(&w, 20, || index.sections() == expected).await);
+    }
+
+    #[tokio::test]
+    async fn documents_refused_after_being_accepted_are_a_job_warning() {
+        let index = Arc::new(FakeIndex::default());
+        index.broken.store(true, Ordering::SeqCst);
+        let ms = index.start().await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let w = worker(&bus, &ms);
+        index_now(&w, page("https://a.test/1", 200, None)).await;
+        tick_until(&w, 3, || false).await;
+        index_now(&w, page("https://a.test/2", 200, None)).await;
+        tick_until(&w, 3, || false).await;
+
+        let warnings: Vec<String> = drain::<CrawlEvent>(&events)
+            .await
+            .into_iter()
+            .filter_map(|e| match e {
+                CrawlEvent::JobWarning {
+                    job_id, message, ..
+                } if job_id == "job-1" => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("The embedder is broken."),
+            "{warnings:?}"
+        );
+    }
+
+    /// Every document would fail: said before any task is read.
+    #[tokio::test]
+    async fn an_index_with_another_primary_key_is_a_job_warning() {
+        let ms = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/indexes/idx"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uid": "idx", "primaryKey": "id",
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"})))
+            .mount(&ms)
+            .await;
+        mount_meilisearch(&ms, task_accepted()).await;
+        let bus = ChannelBus::new();
+        let events = events_reader(&bus);
+        let w = worker(&bus, &ms);
+        index_now(&w, page("https://a.test/1", 200, None)).await;
+        tick_until(&w, 1, || false).await;
+        let events: Vec<CrawlEvent> = drain(&events).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CrawlEvent::JobWarning { message, .. }
+                if message.contains("primary key `id`"))),
+            "{events:?}"
+        );
     }
 }

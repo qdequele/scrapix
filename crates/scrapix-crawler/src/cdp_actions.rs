@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use chromiumoxide::cdp::browser_protocol::fetch::{
     ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused,
-    FailRequestParams, RequestPattern,
+    FailRequestParams, HeaderEntry, RequestPattern,
 };
 use chromiumoxide::cdp::browser_protocol::input::{
     DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
@@ -24,15 +24,19 @@ use chromiumoxide::keys;
 use chromiumoxide::Page;
 use futures::StreamExt;
 use parking_lot::Mutex;
-use tokio::sync::{watch, OnceCell};
+use serde_json::value::{to_raw_value, RawValue};
+use tokio::sync::{watch, OnceCell, Semaphore};
 use tokio::task::JoinSet;
 use tracing::debug;
 
 use scrapix_core::browser::Action;
 
 use crate::cdp_egress::Lookups;
+use crate::cdp_relay::ANSWER_TOO_LARGE;
+use crate::extractor::UrlExtractor;
 use crate::renderer_cdp::AbortOnDrop;
 use crate::safe_dns::{is_link_local_or_metadata, is_public_ip};
+use crate::sitemap::hosts_match_ignoring_www;
 
 /// Timeout for one action (a `wait` with `ms` gets `ms` plus a margin).
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,12 +44,18 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Budget for all actions of one render.
 pub const ACTIONS_BUDGET: Duration = Duration::from_secs(30);
 
+/// Most that the scripts of one render may return together, as JSON.
+pub const MAX_JAVASCRIPT_RETURNS_BYTES: usize = 10 * 1024 * 1024;
+
 /// How often `wait`/`click`/`write` poll for their selector.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Longest a click/press/script waits for a navigation it triggered to
 /// finish loading.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most characters kept of an exception's message.
+const MAX_EXCEPTION_CHARS: usize = 1000;
 
 /// JSON-encode a string for splicing into a JS expression.
 fn js_str(s: &str) -> String {
@@ -110,7 +120,8 @@ async fn run_evaluation(
             .and_then(|o| o.description.clone())
             .unwrap_or(ex.text);
         // First line only: descriptions carry the stack trace.
-        return Err(message.lines().next().unwrap_or_default().to_string());
+        let message = message.lines().next().unwrap_or_default();
+        return Err(message.chars().take(MAX_EXCEPTION_CHARS).collect());
     }
     let object = returns.result;
     if let Some(value) = object.value {
@@ -189,12 +200,13 @@ async fn press_key(page: &Page, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Run one action; `Ok(Some(value))` for a script's return value.
+/// Run one action; `Ok(Some(value))` for a script's return value, as JSON
+/// text: parsed, it can take a hundred times more.
 async fn run_action(
     page: &Page,
     action: &Action,
     deadline: Instant,
-) -> Result<Option<serde_json::Value>, String> {
+) -> Result<Option<Box<RawValue>>, String> {
     match action {
         Action::Wait { ms: Some(ms), .. } => {
             tokio::time::sleep(Duration::from_millis(*ms)).await;
@@ -290,6 +302,7 @@ async fn run_action(
                 }
                 other => other?,
             };
+            let value = to_raw_value(&value).map_err(|e| e.to_string())?;
             settle(page, deadline).await;
             Ok(Some(value))
         }
@@ -312,7 +325,7 @@ pub async fn execute_actions<F, Fut>(
     actions: &[Action],
     budget: Duration,
     mut after_each: F,
-) -> Result<Vec<serde_json::Value>, ActionFailure>
+) -> Result<Vec<Box<RawValue>>, ActionFailure>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
@@ -320,6 +333,14 @@ where
     let started = Instant::now();
     let budget_end = started + budget;
     let mut javascript_returns = Vec::new();
+    let mut returned_bytes = 0;
+    let too_large = || {
+        let max = MAX_JAVASCRIPT_RETURNS_BYTES / (1024 * 1024);
+        format!(
+            "the scripts of a request may return at most {max} MB of JSON in all, less when \
+             a value holds very many small ones, nested at most 100 deep"
+        )
+    };
     for (index, action) in actions.iter().enumerate() {
         let fail = |message: String| ActionFailure {
             index,
@@ -373,8 +394,15 @@ where
             Err(_) => Err("did not complete".to_string()),
         };
         match result {
-            Ok(Some(value)) => javascript_returns.push(value),
+            Ok(Some(value)) => {
+                returned_bytes += value.get().len();
+                if returned_bytes > MAX_JAVASCRIPT_RETURNS_BYTES {
+                    return Err(fail(too_large()));
+                }
+                javascript_returns.push(value);
+            }
             Ok(None) => {}
+            Err(message) if message.contains(ANSWER_TOO_LARGE) => return Err(fail(too_large())),
             Err(message) => {
                 let limit = deadline.saturating_duration_since(now);
                 let suffix = if limited_by_budget {
@@ -483,6 +511,72 @@ impl BlockedResources {
     }
 }
 
+/// Request headers a render sends to its own site only.
+#[derive(Debug, Clone)]
+pub(crate) struct SiteHeaders {
+    host: String,
+    https: bool,
+    domains: Vec<String>,
+    headers: Vec<(String, String)>,
+}
+
+impl SiteHeaders {
+    /// `headers` for the host of the page at `url` and for `domains`;
+    /// `None` when there is nothing to send.
+    pub(crate) fn new(url: &str, headers: &[(String, String)], domains: &[String]) -> Option<Self> {
+        let url = url::Url::parse(url).ok()?;
+        (!headers.is_empty()).then(|| Self {
+            host: url.host_str().unwrap_or_default().to_string(),
+            https: url.scheme() == "https",
+            domains: domains.to_vec(),
+            headers: headers.to_vec(),
+        })
+    }
+
+    /// Whether a request for `url` gets the headers. Those of an `https`
+    /// page are never sent in clear.
+    fn go_to(&self, url: &str) -> bool {
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
+        let scheme = url.scheme() == "https" || (url.scheme() == "http" && !self.https);
+        scheme
+            && url.host_str().is_some_and(|host| {
+                hosts_match_ignoring_www(host, &self.host)
+                    || (!self.domains.is_empty()
+                        && UrlExtractor::host_in_allowed_domains(host, &self.domains))
+            })
+    }
+
+    /// `own`, the headers the browser gave a request, with these on top.
+    fn on_top_of(&self, own: &serde_json::Value) -> Vec<HeaderEntry> {
+        let replaced = |name: &str| {
+            self.headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
+        };
+        own.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| !replaced(name))
+            .filter_map(|(name, value)| Some(HeaderEntry::new(name.clone(), value.as_str()?)))
+            .chain(
+                self.headers
+                    .iter()
+                    .map(|(name, value)| HeaderEntry::new(name.clone(), value.clone())),
+            )
+            .collect()
+    }
+}
+
+/// Most memory the paused requests of one render take while they wait for
+/// their answer. A page makes as many as it likes, with URLs and headers as
+/// long as it likes; those beyond are never sent.
+const MAX_PAUSED_BYTES: usize = 32 * 1024 * 1024;
+
+/// What a paused request takes besides its URL and headers.
+const PAUSED_REQUEST_BYTES: usize = 1024;
+
 /// A running interception. Dropping it stops answering paused requests, which
 /// are then never sent, and gives up on the lookups they wait for: keep it
 /// until the page is captured.
@@ -509,7 +603,7 @@ impl Interception {
 
 /// Intercept the requests `page` makes (`Fetch.enable`) and answer each
 /// paused one, until the returned [`Interception`] is dropped. One
-/// interception serves both purposes:
+/// interception serves all purposes:
 ///
 /// - **Request guard** (`guard = Some(allow_private_ips)`): every request
 ///   is paused and the ones to non-public addresses are failed —
@@ -523,12 +617,15 @@ impl Interception {
 /// - **Resource blocking** (`blocked`): requests of the blocked types are
 ///   failed without being sent. Without the guard only those types are
 ///   paused at all, so every other request costs no CDP round trip.
+/// - **Headers** (`headers`): added to the requests for the page's own site.
+///   Every request is paused, redirects included, so each one is decided by
+///   where it goes.
 ///
 /// A request failed for its type is never sent, so blocking cannot let
 /// anything past the guard; every request that is continued went through
 /// the guard's check exactly as without blocking.
 ///
-/// Call it only with a guard or at least one blocked type: `Fetch.enable`
+/// Call it only with a guard, headers or at least one blocked type: `Fetch.enable`
 /// without a pattern pauses every request.
 pub(crate) async fn install_request_interception(
     page: &Page,
@@ -536,8 +633,9 @@ pub(crate) async fn install_request_interception(
     guard: Option<bool>,
     lookups: Lookups,
     blocked: BlockedResources,
+    headers: Option<SiteHeaders>,
 ) -> Result<Interception, String> {
-    let patterns: Vec<RequestPattern> = if guard.is_some() {
+    let patterns: Vec<RequestPattern> = if guard.is_some() || headers.is_some() {
         vec![RequestPattern::builder().url_pattern("*").build()]
     } else {
         blocked
@@ -560,6 +658,7 @@ pub(crate) async fn install_request_interception(
     let (refused, refused_document) = watch::channel(None);
     let task: AbortOnDrop = tokio::spawn(async move {
         let verdicts = Arc::new(Mutex::new(HashMap::new()));
+        let room = Arc::new(Semaphore::new(MAX_PAUSED_BYTES));
         let mut answers = JoinSet::new();
         loop {
             let event = tokio::select! {
@@ -572,14 +671,36 @@ pub(crate) async fn install_request_interception(
             let page = guard_page.clone();
             let lookups = lookups.clone();
             let verdicts = verdicts.clone();
+            // Only what the answer needs is kept while it is worked out, not
+            // the event, which has the body of the request.
+            let url = event.request.url.clone();
+            let request_id = event.request_id.clone();
+            let resource_type = event.resource_type.clone();
+            let request_headers = headers
+                .as_ref()
+                .filter(|headers| headers.go_to(&url))
+                .map(|headers| headers.on_top_of(event.request.headers.inner()));
+            let bytes = PAUSED_REQUEST_BYTES
+                + url.len()
+                + request_headers
+                    .iter()
+                    .flatten()
+                    .map(|h| size_of::<HeaderEntry>() + h.name.len() + h.value.len())
+                    .sum::<usize>();
+            let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+            let Ok(place) = room.clone().try_acquire_many_owned(bytes) else {
+                debug!("Too many browser requests waiting; one is left unsent");
+                continue;
+            };
             // The page's own navigations (not its iframes').
             let refused = (event.resource_type == ResourceType::Document
                 && event.frame_id == main_frame)
                 .then(|| refused.clone());
+            drop(event);
             answers.spawn(async move {
-                let url = event.request.url.clone();
-                let allowed = if blocked.blocks(&event.resource_type) {
-                    debug!(url = %url, resource_type = ?event.resource_type, "Browser subresource not needed for this render blocked");
+                let _place = place;
+                let allowed = if blocked.blocks(&resource_type) {
+                    debug!(url = %url, resource_type = ?resource_type, "Browser subresource not needed for this render blocked");
                     false
                 } else {
                     match guard {
@@ -596,9 +717,18 @@ pub(crate) async fn install_request_interception(
                     }
                 };
                 if allowed {
-                    let _ = page
-                        .execute(ContinueRequestParams::new(event.request_id.clone()))
-                        .await;
+                    let mut request = ContinueRequestParams::new(request_id.clone());
+                    request.headers = request_headers;
+                    let has_headers = request.headers.is_some();
+                    let sent = page.execute(request).await;
+                    if let (Err(e), true) = (sent, has_headers) {
+                        // A header Chrome refuses: the request stays paused.
+                        debug!(url = %url, error = %e, "Browser request with extra headers refused");
+                        let reason = ErrorReason::Failed;
+                        let _ = page
+                            .execute(FailRequestParams::new(request_id, reason))
+                            .await;
+                    }
                 } else {
                     let mut reason = ErrorReason::BlockedByClient;
                     if let Some(refused) = refused {
@@ -610,7 +740,7 @@ pub(crate) async fn install_request_interception(
                         refused.send_replace(Some(host));
                     }
                     let _ = page
-                        .execute(FailRequestParams::new(event.request_id.clone(), reason))
+                        .execute(FailRequestParams::new(request_id, reason))
                         .await;
                 }
             });
@@ -676,6 +806,46 @@ mod tests {
         lookups.process.add_permits(1);
         let answers = tokio::time::timeout(Duration::from_secs(5), requests).await;
         assert!(answers.unwrap().into_iter().all(|allowed| allowed));
+    }
+
+    #[test]
+    fn site_headers_go_to_the_page_and_its_domains() {
+        let headers = [("X-Key".to_string(), "k".to_string())];
+        assert!(SiteHeaders::new("https://docs.test/", &[], &[]).is_none());
+        let site = SiteHeaders::new("https://docs.test/a", &headers, &[]).unwrap();
+        for url in ["https://docs.test/b.js", "https://www.docs.test/"] {
+            assert!(site.go_to(url), "{url}");
+        }
+        for url in [
+            "http://docs.test/",
+            "https://cdn.test/x.js",
+            "https://docs.test.evil.test/",
+            "https://other.docs.test/",
+            "data:text/plain,docs.test",
+        ] {
+            assert!(!site.go_to(url), "{url}");
+        }
+        let domains = ["api.test".to_string()];
+        let site = SiteHeaders::new("http://docs.test/", &headers, &domains).unwrap();
+        for url in [
+            "http://docs.test/",
+            "https://docs.test/",
+            "https://api.test/v1",
+        ] {
+            assert!(site.go_to(url), "{url}");
+        }
+        assert!(!site.go_to("https://cdn.test/"));
+
+        let own = serde_json::json!({ "Accept": "*/*", "x-key": "page" });
+        let sent: Vec<_> = site
+            .on_top_of(&own)
+            .into_iter()
+            .map(|h| (h.name, h.value))
+            .collect();
+        assert_eq!(
+            sent,
+            [("Accept", "*/*"), ("X-Key", "k")].map(|(n, v)| (n.to_string(), v.to_string()))
+        );
     }
 
     #[test]

@@ -92,12 +92,14 @@ Example task definition for the API service:
 ### 4. Create Services
 
 ```bash
-# API with ALB
+# API with ALB. One task, stopped before its replacement starts: it keeps the
+# running jobs in memory
 aws ecs create-service \
   --cluster scrapix \
   --service-name scrapix-api \
   --task-definition scrapix-api \
-  --desired-count 2 \
+  --desired-count 1 \
+  --deployment-configuration "minimumHealthyPercent=0,maximumPercent=100" \
   --launch-type FARGATE \
   --network-configuration "awsvpcConfiguration={subnets=[subnet-xxx],securityGroups=[sg-xxx]}" \
   --load-balancers "targetGroupArn=arn:aws:elasticloadbalancing:...,containerName=scrapix-api,containerPort=8080"
@@ -191,13 +193,13 @@ aws apprunner create-service \
 
 | Component | Configuration | Approx. Cost |
 |-----------|--------------|-------------|
-| API (2x) | 0.5 vCPU, 1GB | $30/mo |
+| API | 0.5 vCPU, 1GB | $15/mo |
 | Frontier | 0.5 vCPU, 1GB | $15/mo |
 | Crawler (3x) | 0.5 vCPU, 1GB | $45/mo |
 | Content (2x) | 0.5 vCPU, 1GB | $30/mo |
 | MSK (2 brokers) | kafka.t3.small | $90/mo |
 | ALB | — | $20/mo |
-| **Total** | | **~$230/mo** |
+| **Total** | | **~$215/mo** |
 
 ### App Runner (Single Binary)
 

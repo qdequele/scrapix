@@ -989,3 +989,45 @@ async fn documents_waiting_for_a_full_buffer_share_their_attempts() {
     storage.flush().await.unwrap();
     assert_eq!(acked.load(Ordering::SeqCst), 60);
 }
+
+/// The old blocks of a page are found by it, whatever list the job sends.
+#[tokio::test]
+async fn the_page_of_a_block_stays_filterable() {
+    let ms = settings_failing(0).await;
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "i")
+        .connect()
+        .unwrap();
+    let spec = scrapix_core::JobSpec {
+        index_settings: Some(scrapix_core::MeilisearchSettings {
+            filterable_attributes: Some(vec!["url".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for (job, enabled) in [("whole", false), ("split", true)] {
+        let features = scrapix_core::FeaturesConfig {
+            block_split: Some(scrapix_core::FeatureToggle {
+                enabled,
+                include_pages: vec![],
+                exclude_pages: vec![],
+            }),
+            ..Default::default()
+        };
+        storage
+            .ensure_configured("i", job, &features, Some(&spec))
+            .await;
+    }
+    let sent: Vec<bool> = ms
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "PATCH")
+        .map(|r| {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            let filterable = body["filterableAttributes"].as_array().unwrap();
+            filterable.iter().any(|f| f == "parent_document_id")
+        })
+        .collect();
+    assert_eq!(sent, [false, true]);
+}

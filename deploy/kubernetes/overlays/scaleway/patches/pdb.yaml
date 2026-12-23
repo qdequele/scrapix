@@ -2,17 +2,6 @@
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: scrapix-api-pdb
-  namespace: scrapix
-spec:
-  minAvailable: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: scrapix-api
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
   name: scrapix-worker-crawler-pdb
   namespace: scrapix
 spec:
@@ -31,17 +20,6 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: scrapix-worker-content
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: redpanda-pdb
-  namespace: scrapix
-spec:
-  minAvailable: 2
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: redpanda
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

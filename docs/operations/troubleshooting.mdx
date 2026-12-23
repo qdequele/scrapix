@@ -29,7 +29,7 @@ scrapix domains --filter example.com
 scrapix health
 ```
 
-All commands support `-o json` for machine-readable output.
+All commands support `--json` for machine-readable output.
 
 ## Common Issues
 
@@ -221,5 +221,5 @@ kubectl -n scrapix logs -l app=scrapix-worker-crawler -f
 If you can't resolve an issue:
 
 1. Check logs with `RUST_LOG=debug`
-2. Run `scrapix stats -o json` and `scrapix errors -o json`
+2. Run `scrapix stats --json` and `scrapix errors --json`
 3. Open an issue at [github.com/qdequele/scrapix/issues](https://github.com/qdequele/scrapix/issues) with the diagnostic output

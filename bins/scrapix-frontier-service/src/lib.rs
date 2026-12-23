@@ -48,6 +48,7 @@
 //! ```
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1303,7 +1304,8 @@ impl FrontierService {
     /// Jobs are dispatched concurrently (`DISPATCH_JOB_CONCURRENCY` at a
     /// time), each job at most once per pass, and the pass ends only when
     /// every job's dispatch has returned: the dispatcher runs one pass at a
-    /// time, so two passes never overlap.
+    /// time, so two passes never overlap. The jobs start in a random order,
+    /// so those crawling the same site share its rate.
     async fn dispatch_tick(&self) {
         let jobs = match self.store.active_jobs().await {
             Ok(jobs) => jobs,
@@ -1345,6 +1347,12 @@ impl FrontierService {
                 }
             }
         }
+
+        // A random order: when a site's next slot falls due, the first job to
+        // ask takes it, and a fixed order would give them all to one job.
+        // (Taking turns would not do: slots can fall due on every other pass.)
+        let order = std::collections::hash_map::RandomState::new();
+        due.sort_by_cached_key(|job_id| order.hash_one(job_id));
 
         let held = Mutex::new(held);
         futures::stream::iter(due)
@@ -1971,6 +1979,8 @@ impl FrontierService {
             crawl_delay_ms: fb.crawl_delay_ms,
             robots_checked: fb.robots_checked,
             fetch_ms: fb.fetch_ms,
+            proxied: fb.proxied,
+            rendered: fb.rendered,
             retry_until_ms: fb.retry_after_ms.map(|ms| {
                 // Measured from when the crawler saw the response (old
                 // feedback without a timestamp: from now).
@@ -3921,6 +3931,32 @@ mod tests {
         service.dispatch_tick().await;
         assert_eq!((politeness.asks.load(Ordering::SeqCst), sent()), (3, 8));
         assert_eq!(store.queued("job-late").await.unwrap(), 12);
+    }
+
+    /// Two jobs on one saturated site share its rate, which stays the one of
+    /// a single job.
+    #[tokio::test]
+    async fn jobs_on_one_site_share_its_rate() {
+        let mut args = test_args();
+        args.domain_delay_ms = 10;
+        args.min_domain_delay_ms = 10;
+        // No crawler sends feedback here: don't let held slots cap the test.
+        args.concurrent_per_domain = 10_000;
+        let store: Arc<dyn FrontierStore> = Arc::new(MemoryFrontierStore::default());
+        seed_store(&*store, "job-a", 300).await;
+        seed_store(&*store, "job-b", 300).await;
+        let bus = ChannelBus::new();
+        let service = build_service(&bus, &args, store.clone()).await;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            service.dispatch_tick().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let allowed = started.elapsed().as_millis() as u64 / 10 + 11;
+        let a = store.counters("job-a").await.unwrap().dispatched;
+        let b = store.counters("job-b").await.unwrap().dispatched;
+        assert!(a + b <= allowed, "{a} + {b} dispatched, {allowed} allowed");
+        assert!(a.min(b) * 4 >= a + b, "one job starves: {a} and {b}");
     }
 
     /// URLs per second dispatched to one site with a 25 ms delay and a

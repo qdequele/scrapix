@@ -6,11 +6,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use scrapix_ai::{AiClient, ImageInput};
+use scrapix_ai::{AiClient, AiClientError, ImageInput};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use crate::error::OcrError;
+
+/// The text of one page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PageText {
+    pub text: String,
+    /// The backend stopped before the end of the page, or before any text.
+    pub cut: bool,
+    /// An error kept the rest from being read: another try may read it.
+    pub interrupted: bool,
+}
 
 /// Recognizes the text of one page image.
 #[async_trait]
@@ -23,6 +33,16 @@ pub trait OcrBackend: Send + Sync {
     /// Recognize `image` (`media_type` `image/png` for rendered PDF pages)
     /// and return its content as Markdown (or plain text).
     async fn recognize(&self, image: &[u8], media_type: &str) -> Result<String, OcrError>;
+
+    /// [`Self::recognize`], telling whether the whole page was read. A
+    /// backend that can stop before the end of a page implements this.
+    async fn recognize_page(&self, image: &[u8], media_type: &str) -> Result<PageText, OcrError> {
+        let text = self.recognize(image, media_type).await?;
+        Ok(PageText {
+            text,
+            ..PageText::default()
+        })
+    }
 
     /// Whether recognition calls an AI provider (and so costs AI usage).
     fn uses_ai(&self) -> bool {
@@ -39,6 +59,11 @@ output nothing.";
 
 const VISION_USER_PROMPT: &str = "Transcribe this page.";
 
+/// Output tokens a page is first given, and what a page that needs more is
+/// asked again with (the most every default vision model accepts).
+const MAX_TOKENS: u32 = 4096;
+const MAX_TOKENS_DENSE_PAGE: u32 = 16_384;
+
 /// Vision-LLM OCR through `scrapix-ai`: layout- and table-aware
 /// transcription with any configured provider. Calls go through
 /// [`AiClient::vision_chat`], so they are rate-limited, retried, and — when
@@ -47,7 +72,6 @@ const VISION_USER_PROMPT: &str = "Transcribe this page.";
 pub struct VisionLlmOcr {
     client: Arc<AiClient>,
     model: String,
-    max_tokens: u32,
     name: String,
 }
 
@@ -58,7 +82,6 @@ impl VisionLlmOcr {
         Self {
             client,
             model,
-            max_tokens: 4096,
             name,
         }
     }
@@ -67,6 +90,32 @@ impl VisionLlmOcr {
     pub fn with_default_model(client: Arc<AiClient>) -> Self {
         let model = AiClient::default_vision_model(client.provider_name());
         Self::new(client, model)
+    }
+
+    async fn transcribe(&self, image: &ImageInput, max_tokens: u32) -> Result<PageText, OcrError> {
+        let response = self
+            .client
+            .vision_chat(
+                VISION_SYSTEM_PROMPT,
+                VISION_USER_PROMPT,
+                image,
+                &self.model,
+                Some(max_tokens),
+            )
+            .await;
+        match response {
+            Ok(response) => Ok(PageText {
+                text: strip_code_fence(&response.content, response.is_truncated()),
+                cut: response.is_truncated(),
+                interrupted: false,
+            }),
+            // An answer all the same, which was paid for.
+            Err(AiClientError::EmptyResponse) => Ok(PageText {
+                cut: true,
+                ..PageText::default()
+            }),
+            Err(e) => Err(OcrError::Backend(e.to_string())),
+        }
     }
 }
 
@@ -81,32 +130,54 @@ impl OcrBackend for VisionLlmOcr {
     }
 
     async fn recognize(&self, image: &[u8], media_type: &str) -> Result<String, OcrError> {
+        Ok(self.recognize_page(image, media_type).await?.text)
+    }
+
+    async fn recognize_page(&self, image: &[u8], media_type: &str) -> Result<PageText, OcrError> {
         let image = ImageInput {
             media_type: media_type.to_string(),
             data: image.to_vec(),
         };
-        let response = self
-            .client
-            .vision_chat(
-                VISION_SYSTEM_PROMPT,
-                VISION_USER_PROMPT,
-                &image,
-                &self.model,
-                Some(self.max_tokens),
-            )
-            .await
-            .map_err(|e| OcrError::Backend(e.to_string()))?;
-        Ok(strip_code_fence(&response.content))
+        let first = self.transcribe(&image, MAX_TOKENS).await?;
+        if !first.cut {
+            return Ok(first);
+        }
+        Ok(match self.transcribe(&image, MAX_TOKENS_DENSE_PAGE).await {
+            // A page with text is not blank.
+            Ok(second) if second.text.is_empty() && !first.text.is_empty() => first,
+            Ok(second) if !second.cut || second.text.len() > first.text.len() => second,
+            Ok(_) => first,
+            // The model may not accept that many: what was read is kept.
+            Err(e) => {
+                debug!(error = %e, "dense page could not be asked again");
+                PageText {
+                    interrupted: true,
+                    ..first
+                }
+            }
+        })
     }
 }
 
-/// Models sometimes wrap the transcription in a ```markdown fence anyway.
-fn strip_code_fence(text: &str) -> String {
+/// Models sometimes wrap the transcription in a ```markdown fence anyway. One
+/// that was `cut` has no closing fence.
+fn strip_code_fence(text: &str, cut: bool) -> String {
     let trimmed = text.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
         let rest = rest.split_once('\n').map(|(_, body)| body).unwrap_or("");
         if let Some(body) = rest.trim_end().strip_suffix("```") {
             return body.trim().to_string();
+        }
+        // Cut right after the fence, nothing was read.
+        if cut && matches!(trimmed, "```markdown" | "```md") {
+            return String::new();
+        }
+        if cut
+            && ["```markdown\n", "```md\n"]
+                .iter()
+                .any(|f| trimmed.starts_with(f))
+        {
+            return rest.trim().to_string();
         }
     }
     trimmed.to_string()
@@ -249,10 +320,17 @@ mod tests {
     #[test]
     fn strips_markdown_fences() {
         assert_eq!(
-            strip_code_fence("```markdown\n# Hi\n\ntext\n```"),
+            strip_code_fence("```markdown\n# Hi\n\ntext\n```", false),
             "# Hi\n\ntext"
         );
-        assert_eq!(strip_code_fence("# Hi"), "# Hi");
+        assert_eq!(strip_code_fence("# Hi", false), "# Hi");
+        assert_eq!(
+            strip_code_fence("```markdown\n# Hi\n\nte", true),
+            "# Hi\n\nte"
+        );
+        assert_eq!(strip_code_fence("```markdown\n", true), "");
+        // A block of the page itself.
+        assert_eq!(strip_code_fence("```rust\nfn a", true), "```rust\nfn a");
     }
 
     #[test]

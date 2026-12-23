@@ -3,7 +3,7 @@ use colored::Colorize;
 use tabled::Table;
 
 use crate::client::ApiClient;
-use crate::output::{format_bytes, print_info, print_json};
+use crate::output::{format_bytes, print_info, print_json, truncate};
 use crate::types::{
     AnalyticsResponse, ErrorDistData, ErrorDistRow, HourlyRow, HourlyStatsData, JobStatsData,
     KpisData, PipeInfo, TopDomainAnalyticsRow, TopDomainData,
@@ -101,11 +101,7 @@ pub async fn handle_analytics_top_domains(
             .data
             .iter()
             .map(|d| TopDomainAnalyticsRow {
-                domain: if d.domain.len() > 35 {
-                    format!("{}...", &d.domain[..32])
-                } else {
-                    d.domain.clone()
-                },
+                domain: truncate(&d.domain, 35),
                 requests: d.total_requests,
                 success: format!("{:.1}%", d.success_rate),
                 failed: d.failed_requests,

@@ -37,12 +37,11 @@ pub fn create_spinner(message: &str) -> ProgressBar {
     spinner
 }
 
-/// Truncate a URL to max length
-pub fn truncate_url(url: &str, max_len: usize) -> String {
-    if url.len() <= max_len {
-        url.to_string()
-    } else {
-        format!("{}...", &url[..max_len - 3])
+/// The first `max` characters of `text`, with "..." when it is longer
+pub fn truncate(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -62,4 +61,20 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Print JSON to stdout
 pub fn print_json<T: serde::Serialize>(value: &T) {
     println!("{}", serde_json::to_string_pretty(value).unwrap());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_cut_between_characters() {
+        let text = format!("a{}", "\u{e9}".repeat(200));
+        assert_eq!(
+            truncate(&text, 200),
+            format!("a{}...", "\u{e9}".repeat(199))
+        );
+        assert_eq!(truncate(&text, 201), text);
+        assert_eq!(truncate("", 8), "");
+    }
 }

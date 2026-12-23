@@ -18,7 +18,8 @@ fn body_selector() -> &'static Selector {
 /// Configuration for content extraction
 #[derive(Debug, Clone)]
 pub struct ReadabilityConfig {
-    /// Minimum paragraph length to consider
+    /// Minimum length of a paragraph for it to count when the content is
+    /// looked for, and to be read when no container of the content is found
     pub min_paragraph_length: usize,
     /// Minimum text density (text/total characters ratio)
     pub min_text_density: f64,
@@ -135,11 +136,11 @@ fn find_main_content(document: &Html, config: &ReadabilityConfig) -> Option<Stri
         if let Ok(selector) = Selector::parse(selector_str) {
             if let Some(element) = document.select(&selector).next() {
                 let content = extract_element_content(&element, config);
-                if content.len() > 200 {
-                    return Some(content);
+                if content.blocks > 200 + PART_BREAK.len() {
+                    return Some(content.join());
                 }
-                if short_semantic.is_none() && !content.trim().is_empty() {
-                    short_semantic = Some(content);
+                if short_semantic.is_none() && content.blocks > 0 {
+                    short_semantic = Some(content.join());
                 }
             }
         }
@@ -150,7 +151,7 @@ fn find_main_content(document: &Html, config: &ReadabilityConfig) -> Option<Stri
 
     if best_score > 50.0 {
         if let Some(element) = best_element {
-            return Some(extract_element_content(&element, config));
+            return Some(extract_element_content(&element, config).join());
         }
     }
 
@@ -260,19 +261,199 @@ fn score_element(element: &ElementRef, inside: &Totals, config: &ReadabilityConf
 }
 
 /// Extract content from an element
-fn extract_element_content(element: &ElementRef, config: &ReadabilityConfig) -> String {
-    let mut parts = Vec::new();
-
-    // Build list of tags to skip
-    let skip_tags: Vec<&str> = config.remove_tags.iter().map(|s| s.as_str()).collect();
+fn extract_element_content(element: &ElementRef, config: &ReadabilityConfig) -> Content {
+    let mut content = Content::default();
+    let reading = Reading {
+        skip_tags: config.remove_tags.iter().map(|s| s.as_str()).collect(),
+        config,
+        whole_page: false,
+        bare_text: true,
+    };
 
     // The element was chosen as the page's content (`<main>`, `<article>`,
     // the best-scored block): its own classes do not veto it, only its
     // descendants' do. `<main class="… group-data-[menu=opened]/body:hidden">`
     // is the content, not a menu.
-    extract_text_inner(element, &skip_tags, config, &mut parts);
+    extract_text_inner(element, &reading, &mut content);
+    content.end_line(&reading);
+    content
+}
 
-    parts.join("\n\n")
+/// How the elements below one are read.
+#[derive(Clone)]
+struct Reading<'a> {
+    skip_tags: Vec<&'a str>,
+    config: &'a ReadabilityConfig,
+    /// No container of the content was found: what is read may be around it.
+    whole_page: bool,
+    /// Whether text that is in no block (`<td>`, `<dd>`, bare text) is read.
+    bare_text: bool,
+}
+
+const PART_BREAK: &str = "\n\n";
+
+/// The text read so far.
+#[derive(Default)]
+struct Content {
+    parts: Vec<String>,
+    /// Bytes of the paragraphs, headings, lists and code in `parts`. Which
+    /// container is the content is decided on them only.
+    blocks: usize,
+    /// The text since the last block, which is a part once it ends.
+    line: String,
+    line_has_text: bool,
+    /// Where the last code of the line ends, to keep the next one apart.
+    code_end: usize,
+    /// Where the current cell of the line starts, and what it has.
+    cell: usize,
+    cell_links: usize,
+    cell_has_text: bool,
+    /// Links the current text is in.
+    in_links: usize,
+}
+
+impl Content {
+    fn push_block(&mut self, text: String) {
+        self.blocks += text.len() + PART_BREAK.len();
+        self.parts.push(text);
+    }
+
+    fn push_bare(&mut self, text: &str) {
+        self.line.push_str(text);
+        if self.in_links == 0 {
+            self.cell_has_text |= text.contains(char::is_alphanumeric);
+        }
+    }
+
+    /// End a table cell or a line of text. Several links and nothing else
+    /// are a menu.
+    fn end_cell(&mut self) {
+        if !self.cell_has_text && self.cell_links > 1 {
+            self.line.truncate(self.cell);
+        }
+        self.line_has_text |= self.cell_has_text;
+        self.line.push(' ');
+        self.cell = self.line.len();
+        self.cell_links = 0;
+        self.cell_has_text = false;
+    }
+
+    fn end_line(&mut self, reading: &Reading) {
+        self.end_cell();
+        // Outside the content, a link on its own leads somewhere else too.
+        if self.line_has_text || !reading.whole_page {
+            let text = self.line.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.contains(char::is_alphanumeric) && !is_garbage_content(&text) {
+                self.parts.push(text);
+            }
+        }
+        self.line.clear();
+        self.code_end = 0;
+        self.cell = 0;
+        self.line_has_text = false;
+    }
+
+    fn join(self) -> String {
+        self.parts.join(PART_BREAK)
+    }
+}
+
+/// Elements whose text belongs to the line around them.
+fn is_inline(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "abbr"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "big"
+            | "cite"
+            | "data"
+            | "del"
+            | "dfn"
+            | "em"
+            | "font"
+            | "i"
+            | "ins"
+            | "kbd"
+            | "label"
+            | "mark"
+            | "q"
+            | "s"
+            | "samp"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "time"
+            | "tt"
+            | "u"
+            | "var"
+            | "wbr"
+    )
+}
+
+/// Whether the text in no block below the element is not the page's: what a
+/// player shows when it cannot play, dialogs, cookie notices, menus.
+fn is_aside(element: &ElementRef) -> bool {
+    let el = element.value();
+    matches!(
+        el.name(),
+        "audio"
+            | "canvas"
+            | "datalist"
+            | "dialog"
+            | "embed"
+            | "noembed"
+            | "noframes"
+            | "object"
+            | "template"
+            | "title"
+            | "video"
+    ) || el.attr("role").is_some_and(|role| {
+        matches!(
+            role,
+            "alertdialog"
+                | "banner"
+                | "contentinfo"
+                | "dialog"
+                | "menu"
+                | "menubar"
+                | "navigation"
+                | "search"
+        )
+    }) || [Some(el.name()), el.attr("class"), el.attr("id")]
+        .into_iter()
+        .flatten()
+        .flat_map(|attr| attr.split(|c: char| !c.is_ascii_alphanumeric()))
+        .flat_map(camel_words)
+        .any(|word| {
+            let word = word.to_ascii_lowercase();
+            ["cookie", "consent", "gdpr"]
+                .iter()
+                .any(|notice| names(&word, notice))
+        })
+}
+
+/// Whether the element has text that is not in a link.
+fn has_text_of_its_own(element: &ElementRef, skip_tags: &[&str]) -> bool {
+    element
+        .children()
+        .any(|child| match ElementRef::wrap(child) {
+            Some(child) => {
+                let tag = child.value().name();
+                tag != "a"
+                    && !skip_tags.contains(&tag)
+                    && !is_hidden(&child)
+                    && has_text_of_its_own(&child, skip_tags)
+            }
+            None => child
+                .value()
+                .as_text()
+                .is_some_and(|text| text.contains(char::is_alphanumeric)),
+        })
 }
 
 /// Whether a `class` (or `id`) attribute names one of `keywords`, word by
@@ -476,71 +657,131 @@ fn filtered_text_recursive(
 }
 
 /// Recursively extract text from element
-fn extract_text_recursive(
-    element: &ElementRef,
-    skip_tags: &[&str],
-    config: &ReadabilityConfig,
-    parts: &mut Vec<String>,
-) {
+fn extract_text_recursive(element: &ElementRef, reading: &Reading, content: &mut Content) {
     let tag_name = element.value().name();
 
     // Skip unwanted tags, hidden elements and non-content blocks
-    if skip_tags.contains(&tag_name) || is_hidden(element) || is_negative(element, config) {
+    if reading.skip_tags.contains(&tag_name)
+        || is_hidden(element)
+        || is_negative(element, reading.config)
+    {
         return;
     }
 
-    extract_text_inner(element, skip_tags, config, parts);
+    if reading.bare_text && is_aside(element) {
+        content.end_line(reading);
+        let blocks_only = Reading {
+            bare_text: false,
+            ..reading.clone()
+        };
+        return extract_text_inner(element, &blocks_only, content);
+    }
+    if reading.whole_page && tag_name == "main" {
+        content.end_line(reading);
+        let main = Reading {
+            whole_page: false,
+            ..reading.clone()
+        };
+        extract_text_inner(element, &main, content);
+        return content.end_line(&main);
+    }
+
+    extract_text_inner(element, reading, content);
 }
 
 /// [`extract_text_recursive`] once the element itself is kept.
-fn extract_text_inner(
-    element: &ElementRef,
-    skip_tags: &[&str],
-    config: &ReadabilityConfig,
-    parts: &mut Vec<String>,
-) {
+fn extract_text_inner(element: &ElementRef, reading: &Reading, content: &mut Content) {
     let tag_name = element.value().name();
+    let skip_tags = reading.skip_tags.as_slice();
 
     // Handle block-level elements
     match tag_name {
         "p" | "div" | "section" | "article" | "blockquote" | "li" => {
+            content.end_line(reading);
             let text = block_text(element, skip_tags);
-            if text.len() >= config.min_paragraph_length {
-                parts.push(text);
+            if text.len() >= reading.config.min_paragraph_length {
+                content.push_block(text);
+            } else if reading.bare_text
+                && !reading.whole_page
+                && has_text_of_its_own(element, skip_tags)
+            {
+                content.parts.push(text);
             }
         }
         // Plain text: no markdown markers (`#`, `- `, fences). The output
         // is the documents' `content`, documented as plain text; `markdown`
         // is built from the HTML separately.
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            content.end_line(reading);
             let text = block_text(element, skip_tags);
             if !text.is_empty() {
-                parts.push(text);
+                content.push_block(text);
             }
         }
         "ul" | "ol" => {
+            content.end_line(reading);
             for li in list_items(element) {
                 if is_hidden(&li) {
                     continue;
                 }
                 let text = block_text(&li, skip_tags);
                 if !text.is_empty() {
-                    parts.push(text);
+                    content.push_block(text);
                 }
             }
         }
         "pre" | "code" => {
             let text = filtered_text(element, skip_tags);
-            if !text.trim().is_empty() {
-                parts.push(text.trim().to_string());
+            let text = text.trim();
+            if text.is_empty() {
+                return;
+            }
+            // Code in a line of text is part of it.
+            if tag_name == "code" && reading.bare_text && !text.contains('\n') {
+                content.blocks += text.len() + PART_BREAK.len();
+                if content.code_end == content.line.len() {
+                    content.line.push(' ');
+                }
+                content.push_bare(text);
+                content.code_end = content.line.len();
+                content.cell_has_text = true;
+            } else {
+                content.end_line(reading);
+                content.push_block(text.to_string());
             }
         }
         _ => {
+            // What the element is to the line of text around it
+            let is_cell = matches!(tag_name, "td" | "th" | "dd" | "br");
+            let is_line = !is_cell && !is_inline(tag_name);
+            if is_cell {
+                content.end_cell();
+            } else if is_line {
+                content.end_line(reading);
+            }
+            let is_link = tag_name == "a";
+            if is_link {
+                content.in_links += 1;
+                content.cell_links += 1;
+            }
             // Recurse into children
             for child in element.children() {
                 if let Some(child_element) = ElementRef::wrap(child) {
-                    extract_text_recursive(&child_element, skip_tags, config, parts);
+                    extract_text_recursive(&child_element, reading, content);
+                } else if let Some(text) = child.value().as_text() {
+                    if reading.bare_text {
+                        content.push_bare(text);
+                    }
                 }
+            }
+            if is_link {
+                content.in_links -= 1;
+            }
+            // `<dt>SLA</dt><dd>99.9%</dd>` is one line.
+            if is_cell || tag_name == "dt" {
+                content.end_cell();
+            } else if is_line {
+                content.end_line(reading);
             }
         }
     }
@@ -596,25 +837,23 @@ fn collect_filtered_text(
 
 /// Extract content from body as fallback
 fn extract_body_content(document: &Html, config: &ReadabilityConfig) -> String {
-    let mut paragraphs = Vec::new();
+    let mut content = Content::default();
 
     // Try to find body
     if let Some(body) = document.select(body_selector()).next() {
-        extract_text_recursive(
-            &body,
-            &config
-                .remove_tags
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>(),
+        let reading = Reading {
+            skip_tags: config.remove_tags.iter().map(|s| s.as_str()).collect(),
             config,
-            &mut paragraphs,
-        );
+            whole_page: true,
+            bare_text: true,
+        };
+        extract_text_recursive(&body, &reading, &mut content);
+        content.end_line(&reading);
     }
 
     // If structured extraction found nothing, do a raw text walk on <body>
     // but still skip unwanted tags (script, footer, nav, etc.)
-    if paragraphs.is_empty() {
+    if content.blocks == 0 {
         let body = match document.select(body_selector()).next() {
             Some(b) => b,
             None => return String::new(),
@@ -630,7 +869,7 @@ fn extract_body_content(document: &Html, config: &ReadabilityConfig) -> String {
         return cleaned;
     }
 
-    let result = paragraphs.join("\n\n");
+    let result = content.join();
     // Final quality check: if the extracted content looks like serialized data, discard it
     if is_garbage_content(&result) {
         return String::new();
@@ -1069,5 +1308,96 @@ mod tests {
         let content = extract_content(&list(100));
         assert_eq!(content.matches("last").count(), MAX_ITEM_NESTING);
         assert!(content.contains("i99. last"));
+    }
+
+    fn intro() -> String {
+        "The plans are billed per month and can be changed at any time. ".repeat(4)
+    }
+
+    #[test]
+    fn tables_definitions_and_bare_text_of_the_root_are_content() {
+        let html = format!(
+            "<main><h1>Pricing</h1><p>{}</p><p>Short.</p>Taxes <em>not</em> included.\
+             <table><tr><th>Plan</th><th>Price</th></tr>\
+             <tr><td><a href=/s>Starter</a></td><td>42 EUR</td></tr></table>\
+             <dl><dt>SLA</dt><dd>99.9%</dd></dl><a href=/f>Full price list</a>\
+             <my-note>Custom element</my-note><details><summary>More</summary>Yes</details></main>",
+            intro()
+        );
+        let content = extract_content(&html);
+        for text in [
+            "\n\nShort.\n\nTaxes not included.\n\nPlan Price\n\nStarter 42 EUR\n\n",
+            "\n\nSLA 99.9%\n\nFull price list\n\nCustom element\n\nMore\n\nYes",
+        ] {
+            assert!(content.contains(text), "{text:?} in {content}");
+        }
+    }
+
+    #[test]
+    fn a_body_without_a_container_keeps_its_tables() {
+        let html = format!(
+            "<body><a href=#c>Skip to content</a><p>{}</p>\
+             <table><tr><td><a href=/a>Home</a> <a href=/b>Shop</a></td>\
+             <td>Opening hours</td><td>9 to 5</td></tr></table>",
+            intro()
+        );
+        let content = extract_content(&html);
+        assert!(content.ends_with("Opening hours 9 to 5"), "{content}");
+        assert!(!content.contains("Skip"), "{content}");
+        assert!(!content.contains("Home"), "{content}");
+    }
+
+    #[test]
+    fn menus_notices_and_code_are_not_read_as_bare_text() {
+        let html = format!(
+            "<main><p>{}</p><nav>NAV</nav><script>SCRIPT</script><style>STYLE</style>\
+             <span class=sidebar>SIDE</span><span hidden>HIDDEN</span>\
+             <cookie-banner>COOKIES</cookie-banner><span id=consent>CONSENT</span>\
+             <p class=cookie-notice>ACCEPT</p><dialog>DIALOG</dialog>\
+             <video>FALLBACK</video><template>TEMPLATE</template>\
+             <a href=/a>MENU</a> | <a href=/b>ITEMS</a><div><a href=/c>LINKS</a></div></main>",
+            intro()
+        );
+        assert_eq!(extract_content(&html), intro().trim());
+    }
+
+    #[test]
+    fn neighbouring_code_elements_stay_apart() {
+        let html = format!(
+            "<main><p>{}</p><code>foo</code><code>bar</code>\
+             <a href=/a><code>baz</code></a><a href=/b><code>qux</code></a>\
+             <hr>Run <code>make</code>, then (<code>test</code>)s</main>",
+            intro()
+        );
+        let content = extract_content(&html);
+        assert!(
+            content.ends_with("\n\nfoo bar baz qux\n\nRun make, then (test)s"),
+            "{content}"
+        );
+    }
+
+    /// Text found beside the blocks does not make a container the content.
+    #[test]
+    fn bare_text_does_not_change_which_container_is_read() {
+        let html = format!(
+            "<body><main>Loading, please wait</main><section>{}</section>",
+            intro()
+        );
+        let content = extract_content(&html);
+        assert!(content.contains("billed per month"), "{content}");
+    }
+
+    #[test]
+    fn many_inline_elements_stay_linear() {
+        let start = std::time::Instant::now();
+        let html = format!(
+            "<main><p>{}</p>{}",
+            intro(),
+            "<i>a</i><a>b</a>".repeat(100_000)
+        );
+        assert!(extract_content(&html).contains("abab"));
+        let html = format!("<main><p>{}</p>{}x", intro(), "<my-a>".repeat(20_000));
+        assert!(extract_content(&html).ends_with('x'));
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 }

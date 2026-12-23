@@ -302,7 +302,11 @@ export interface paths {
         put?: never;
         /**
          * Create a sync crawl job (waits for completion)
-         * @description With `include_results=true`, the response also carries the first page of
+         * @description A crawl that failed or was cancelled is a 422 (`job_failed`). If the
+         *     engine shuts down first, the answer is a 503: the job is kept, follow
+         *     `details.job_id`.
+         *
+         *     With `include_results=true`, the response also carries the first page of
          *     the job's results (`GET /job/{id}/results`).
          */
         post: operations["create_crawl_sync"];
@@ -529,7 +533,9 @@ export interface paths {
         put?: never;
         /**
          * Resume a paused job
-         * @description Only a paused job can be resumed; any other status returns 409.
+         * @description Only a paused job can be resumed; any other status returns 409. Hosted, the
+         *     balance and the plan's concurrent-job limit are checked as for a new job; a
+         *     refused job stays paused.
          */
         post: operations["resume_job"];
         delete?: never;
@@ -1843,7 +1849,7 @@ export interface components {
             /**
              * @description Indexing strategy: how documents are written to the target index.
              *     - `update`: add/update documents in the existing index (default)
-             *     - `replace`: index into a temporary index, then atomically swap on completion
+             *     - `replace`: same, then delete the documents of an earlier run whose pages are gone, on completion
              *
              *     Also accepts the legacy field name `replace_index` (bool) for backward compatibility.
              */
@@ -4028,6 +4034,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description A dependency is unavailable (`service_unavailable`), or the crawlers have no browser (`render_js_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
         };
     };
     create_crawl_bulk: {
@@ -4106,6 +4121,24 @@ export interface operations {
             };
             /** @description Hosted: a team viewer only reads (`forbidden`) */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The crawl failed or was cancelled (`job_failed`, with its `job_id` in `details`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The engine shut down before the crawl ended (its `job_id` is in `details`), or a dependency is unavailable (`service_unavailable`) */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4577,6 +4610,15 @@ export interface operations {
                     "application/json": components["schemas"]["JobStatusResponse"];
                 };
             };
+            /** @description Hosted: the project cannot spend (`insufficient_credits`) */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Hosted: a team viewer only reads (`forbidden`) */
             403: {
                 headers: {
@@ -4596,6 +4638,24 @@ export interface operations {
             };
             /** @description The job is not paused */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Hosted: the plan's concurrent-job limit is reached (`quota_exceeded`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Hosted: the balance could not be checked (`service_unavailable`) */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

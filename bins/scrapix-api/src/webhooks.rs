@@ -4,8 +4,8 @@
 //! `CrawlConfig.webhooks` can subscribe to, and delivers each matching,
 //! enabled subscription as a signed HTTP POST off the event-processing
 //! path: `enqueue` never awaits or touches the network, it only pushes onto
-//! a bounded in-memory queue that a background task drains, spawning a
-//! bounded number of concurrent delivery tasks (see "Concurrency" below).
+//! bounded in-memory queues that a background task drains, spawning a
+//! bounded number of concurrent attempts (see "Fairness" below).
 //!
 //! ## Event mapping
 //!
@@ -38,9 +38,8 @@
 //! job the moment it reaches a terminal `CrawlCompleted`/`CrawlFailed`, so
 //! the map never accumulates entries for finished jobs.
 //!
-//! Job cancellation (`DELETE /job/:id`) does not go through the pipeline
-//! and so emits no `CrawlEvent` at all; `lib.rs`'s `cancel()` instead calls
-//! `enqueue` directly with a synthetic
+//! Job cancellation (`DELETE /job/:id`) does not go through the pipeline;
+//! `lib.rs`'s `cancel()` instead calls `enqueue` directly with a
 //! `CrawlEvent::JobFailed { error: "cancelled", .. }`, which maps to
 //! `CrawlFailed` like any other job failure. This was chosen over adding a
 //! `crawl.cancelled` `WebhookEvent` variant to avoid a config schema change
@@ -82,39 +81,35 @@
 //! (no retry: the receiver is telling us the request itself is wrong).
 //! Attempts beyond the 3rd are not made even if a 5xx keeps recurring.
 //!
-//! ## Concurrency (head-of-line blocking)
+//! ## Fairness
 //!
-//! A single background task drains the queue, but it does not deliver
-//! inline: each queued job is handed to its own `tokio::spawn`'ed task
-//! (all attempts/retries/backoff sleeps happen inside that task), bounded
-//! by a `Semaphore` with `max_concurrent_deliveries` permits (`enqueue`
-//! itself never touches the semaphore — only the drain loop does, right
-//! before spawning). This means:
-//! - A single slow/blackholed endpoint (e.g. `timeout_ms` at its 30s max)
-//!   only occupies one of the concurrent slots; every other job's
-//!   deliveries proceed independently rather than queueing up behind it.
-//! - The drain loop itself never sleeps: retry backoff sleeps happen
-//!   inside the spawned tasks, so popping the next queued job is never
-//!   delayed by another job's retry schedule (only by the semaphore
-//!   reaching its concurrency cap, which is deliberate backpressure).
+//! At most `max_concurrent_deliveries` attempts run at once, for all
+//! projects together, and one project gets at most a [`PROJECT_SHARE`]th of
+//! them: an endpoint that never answers holds the slots of its own project
+//! only. A job without a project (standalone) counts as a project of its own.
+//! One slot in [`RESERVE_SHARE`] goes only to projects with nothing in flight:
+//! several stalled projects together still leave the others a way through.
 //!
-//! ## Drop-oldest under a full queue
+//! Free slots go to the projects in turn, and within a project to its hooks
+//! in turn (a hook being one URL of one job). The deliveries of one hook start
+//! in the order of their events; as up to a project's share of them run at
+//! once, they can still arrive out of order.
 //!
-//! At [`QUEUE_CAPACITY`], `enqueue` must make room for a new delivery by
-//! dropping an old one. A naive drop-oldest (evict the front of the queue
-//! unconditionally) can starve a small number of tenants who happen to
-//! have `crawl_completed`/`crawl_failed` deliveries sitting behind a flood
-//! of `progress_update`/`page_*` deliveries from a noisy job. Instead:
-//! - `push` first looks for the oldest **prunable** queued delivery
-//!   (`progress_update`, `page_crawled`, `page_indexed`, `page_error` — see
-//!   [`is_prunable`]) and evicts that.
-//! - Only when the entire queue is non-prunable (every queued delivery is
-//!   `crawl_started`/`crawl_completed`/`crawl_failed`) does it fall back to
-//!   evicting the plain oldest entry.
+//! A slot is held for one attempt. A delivery to retry goes back to its queue
+//! for the time of the backoff, and then goes before the later events of its
+//! hook.
+//!
+//! ## Drop-oldest when full
+//!
+//! At most [`QUEUE_CAPACITY`] deliveries wait, retries included. Past that,
+//! one is dropped (see [`Loss`]): a `progress_update` or a `page_*` first,
+//! then a `crawl_started`, and a `crawl_completed` or `crawl_failed` only if
+//! nothing else waits. It is the oldest one of the project with the most
+//! deliveries waiting, so a noisy project loses its own.
 //!
 //! A warning is logged at most once a minute while the queue stays full.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -122,14 +117,14 @@ use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::Sha256;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 use tracing::warn;
 
 use scrapix_core::{WebhookAuth, WebhookConfig, WebhookEvent};
 use scrapix_queue::CrawlEvent;
 
-/// Delivery queue capacity. Past this, an old queued delivery is dropped to
-/// make room (see the module docs' "Drop-oldest" section).
+/// Deliveries that may wait at once. Past this, one is dropped (see the
+/// module docs' "Drop-oldest" section).
 const QUEUE_CAPACITY: usize = 10_000;
 
 /// Minimum spacing between two delivered `ProgressUpdate` events for the
@@ -145,7 +140,7 @@ const PROGRESS_THROTTLE: Duration = Duration::from_secs(5);
 /// implementation uses the first two (1s, 5s) and treats "3 times" as
 /// authoritative; if a 3rd retry (4 attempts, using all of 1s/5s/25s) was
 /// actually intended, only `DEFAULT_BACKOFF` and the attempt-count constant
-/// in `deliver_with_retry` need to change.
+/// need to change.
 const DEFAULT_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
 
 /// Total delivery attempts per queued webhook (see [`DEFAULT_BACKOFF`]).
@@ -154,6 +149,19 @@ const MAX_ATTEMPTS: u32 = 3;
 /// Default number of deliveries allowed to be in flight (across all jobs
 /// and hooks) at once. Configurable per `WebhookDispatcher::new`.
 pub const DEFAULT_MAX_CONCURRENT_DELIVERIES: usize = 64;
+
+/// One project uses at most one slot in this many (and at least one).
+const PROJECT_SHARE: usize = 4;
+
+/// One slot in this many is only for projects with no delivery in flight, so
+/// that several busy projects together (of one team, say) cannot take all.
+const RESERVE_SHARE: usize = 8;
+
+/// Webhooks one job may have: each of its events is one delivery per hook.
+pub(crate) const MAX_WEBHOOKS_PER_JOB: usize = 50;
+
+/// Longest URL a webhook may have.
+const MAX_URL_BYTES: usize = 8 * 1024;
 
 /// Minimum allowed `timeout_ms` (clamped at validation and at delivery).
 pub(crate) const MIN_TIMEOUT_MS: u64 = 1_000;
@@ -178,47 +186,361 @@ pub struct WebhookDispatcher {
 struct Inner {
     client: reqwest::Client,
     backoffs: [Duration; 2],
-    capacity: usize,
-    semaphore: Arc<Semaphore>,
-    queue: Mutex<VecDeque<DeliveryJob>>,
+    queues: Mutex<Queues>,
+    /// Something to deliver, or a slot to deliver it with.
     notify: Notify,
     queue_full_warned_at: Mutex<Option<Instant>>,
     progress_last_sent: Mutex<HashMap<String, Instant>>,
 }
 
-struct DeliveryJob {
-    hook: WebhookConfig,
-    job_id: String,
-    event: CrawlEvent,
-    /// Precomputed by `enqueue` (which already had to compute it to decide
-    /// whether/where to deliver), so `push`'s drop-oldest scan and the
-    /// delivery task don't need to re-derive it from `event`.
-    mapped: WebhookEvent,
+/// Who a delivery takes its turn for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Tenant {
+    Project(Arc<str>),
+    /// A job without a project (standalone).
+    Job(Arc<str>),
 }
 
-/// Events cheap to lose under sustained overload: high-frequency,
-/// non-terminal, and each one is superseded by the next (a receiver that
-/// missed a `page_crawled` still has an accurate picture of the job from
-/// the next one, or from `crawl_completed`'s final counts). Kept safe from
-/// eviction as long as any prunable delivery is still queued: `CrawlStarted`,
-/// `CrawlCompleted`, `CrawlFailed` (and `BatchSent`, though it's never
-/// actually enqueued — see module docs).
-fn is_prunable(event: &WebhookEvent) -> bool {
-    matches!(
-        event,
-        WebhookEvent::ProgressUpdate
+/// One hook of one job: `(job id, URL)`.
+type Lane = Arc<(String, String)>;
+
+struct Delivery {
+    tenant: Tenant,
+    /// Shared by the deliveries of the job: many may wait for one hook.
+    hook: Arc<WebhookConfig>,
+    job_id: String,
+    /// Shared by the hooks it goes to: a job's start lists all its URLs.
+    event: Arc<CrawlEvent>,
+    /// `event`'s webhook event, computed by `enqueue`.
+    mapped: WebhookEvent,
+    /// Enqueue order.
+    seq: u64,
+    /// Attempts made.
+    attempts: u32,
+    /// Timestamp and delivery id, the same for every attempt.
+    request: Option<(i64, String)>,
+}
+
+impl Delivery {
+    fn lane(&self) -> Lane {
+        Arc::new((self.job_id.clone(), self.hook.url.clone()))
+    }
+}
+
+/// What losing a delivery costs, cheapest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Loss {
+    /// High-frequency, each superseded by the next one or by
+    /// `crawl_completed`'s final counts.
+    Progress,
+    Started,
+    /// How the job ended: nothing tells it again.
+    End,
+}
+
+impl Loss {
+    const ALL: [Self; 3] = [Self::Progress, Self::Started, Self::End];
+
+    fn of(event: &WebhookEvent) -> Self {
+        match event {
+            WebhookEvent::ProgressUpdate
             | WebhookEvent::PageCrawled
             | WebhookEvent::PageIndexed
-            | WebhookEvent::PageError
-    )
+            | WebhookEvent::PageError => Self::Progress,
+            WebhookEvent::CrawlStarted | WebhookEvent::BatchSent => Self::Started,
+            WebhookEvent::CrawlCompleted | WebhookEvent::CrawlFailed => Self::End,
+        }
+    }
+}
+
+/// Deliveries waiting for a slot or for their retry, and the slots in use.
+/// Every operation costs the logarithm of what waits, never a scan of it:
+/// events are queued by the one consumer that serves all projects.
+struct Queues {
+    capacity: usize,
+    slots: usize,
+    slots_per_tenant: usize,
+    /// Slots that a tenant with a delivery in flight may use.
+    shared_slots: usize,
+    tenants: HashMap<Tenant, TenantQueues>,
+    /// Tenants with a non-empty lane by turn, the next one to serve first.
+    turn: BTreeMap<u64, Tenant>,
+    next_turn: u64,
+    /// By [`Loss`], the tenants with such a delivery waiting, each with the
+    /// number of all its waiting deliveries: the busiest one last.
+    busiest: [BTreeSet<(usize, Tenant)>; 3],
+    /// Failed deliveries by the time of their next attempt (and `seq`).
+    retries: BTreeMap<(Instant, u64), Delivery>,
+    /// Deliveries in lanes and `retries`.
+    waiting: usize,
+    in_flight: usize,
+    next_seq: u64,
+}
+
+#[derive(Default)]
+struct TenantQueues {
+    /// Its key in `Queues::turn`, while it has a lane.
+    turn_at: u64,
+    /// Never empty ones.
+    lanes: HashMap<Lane, LaneQueue>,
+    turn: BTreeMap<u64, Lane>,
+    /// Its waiting deliveries (retries included) by [`Loss`], then `seq`.
+    waiting: [BTreeMap<u64, Place>; 3],
+    in_flight: usize,
+}
+
+struct LaneQueue {
+    /// Its key in `TenantQueues::turn`.
+    turn_at: u64,
+    /// In `seq` order.
+    deliveries: VecDeque<Delivery>,
+}
+
+/// Where a delivery waits.
+enum Place {
+    Lane(Lane),
+    Retry(Instant),
+}
+
+impl TenantQueues {
+    fn total(&self) -> usize {
+        self.waiting.iter().map(BTreeMap::len).sum()
+    }
+}
+
+impl Queues {
+    fn new(slots: usize, capacity: usize) -> Self {
+        Self {
+            capacity,
+            slots,
+            slots_per_tenant: (slots / PROJECT_SHARE).max(1),
+            shared_slots: slots - slots / RESERVE_SHARE,
+            tenants: HashMap::new(),
+            turn: BTreeMap::new(),
+            next_turn: 0,
+            busiest: Default::default(),
+            retries: BTreeMap::new(),
+            waiting: 0,
+            in_flight: 0,
+            next_seq: 0,
+        }
+    }
+
+    /// Queue a new delivery. Returns whether one had to be dropped.
+    fn push(&mut self, mut delivery: Delivery) -> bool {
+        delivery.seq = self.next_seq;
+        self.next_seq += 1;
+        self.queue(delivery);
+        self.shed()
+    }
+
+    /// Have a failed delivery wait for its next attempt.
+    fn retry(&mut self, delivery: Delivery, at: Instant) -> bool {
+        self.count_waiting(&delivery, Place::Retry(at));
+        self.retries.insert((at, delivery.seq), delivery);
+        self.shed()
+    }
+
+    /// Note where a delivery waits, and count it if it did not wait yet.
+    fn count_waiting(&mut self, delivery: &Delivery, place: Place) {
+        let tenant = self.tenants.entry(delivery.tenant.clone()).or_default();
+        let before = tenant.total();
+        let waiting = &mut tenant.waiting[Loss::of(&delivery.mapped) as usize];
+        if waiting.insert(delivery.seq, place).is_none() {
+            self.waiting += 1;
+            self.rank(&delivery.tenant, before);
+        }
+    }
+
+    fn uncount_waiting(&mut self, delivery: &Delivery) {
+        let Some(tenant) = self.tenants.get_mut(&delivery.tenant) else {
+            return;
+        };
+        let before = tenant.total();
+        let waiting = &mut tenant.waiting[Loss::of(&delivery.mapped) as usize];
+        if waiting.remove(&delivery.seq).is_some() {
+            self.waiting = self.waiting.saturating_sub(1);
+            self.rank(&delivery.tenant, before);
+        }
+    }
+
+    /// Update `busiest` for a tenant that had `before` deliveries waiting.
+    fn rank(&mut self, key: &Tenant, before: usize) {
+        let Some(tenant) = self.tenants.get(key) else {
+            return;
+        };
+        let total = tenant.total();
+        let mut entry = (before, key.clone());
+        for (ranking, waiting) in self.busiest.iter_mut().zip(&tenant.waiting) {
+            entry.0 = before;
+            ranking.remove(&entry);
+            if !waiting.is_empty() {
+                entry.0 = total;
+                ranking.insert(entry.clone());
+            }
+        }
+    }
+
+    /// Put a delivery in its lane.
+    fn queue(&mut self, delivery: Delivery) {
+        let mut key = delivery.lane();
+        // One copy of the key for all that wait in the lane.
+        let tenant = self.tenants.get(&delivery.tenant);
+        if let Some((lane, _)) = tenant.and_then(|t| t.lanes.get_key_value(&key)) {
+            key = lane.clone();
+        }
+        self.count_waiting(&delivery, Place::Lane(key.clone()));
+        let tenant = self.tenants.entry(delivery.tenant.clone()).or_default();
+        if tenant.lanes.is_empty() {
+            tenant.turn_at = self.next_turn;
+            self.turn.insert(self.next_turn, delivery.tenant.clone());
+        }
+        let turn = &mut tenant.turn;
+        let lane = tenant.lanes.entry(key).or_insert_with_key(|key| {
+            turn.insert(self.next_turn, key.clone());
+            LaneQueue {
+                turn_at: self.next_turn,
+                deliveries: VecDeque::new(),
+            }
+        });
+        self.next_turn += 1;
+        let at = lane.deliveries.partition_point(|d| d.seq < delivery.seq);
+        lane.deliveries.insert(at, delivery);
+    }
+
+    /// The next delivery to attempt, which takes a slot (see `release`).
+    fn take(&mut self, now: Instant) -> Option<Delivery> {
+        while let Some(due) = self.retries.first_entry().filter(|r| r.key().0 <= now) {
+            let delivery = due.remove();
+            self.queue(delivery);
+        }
+        if self.in_flight >= self.slots {
+            return None;
+        }
+        // Only tenants with a delivery in flight are passed over, so at most
+        // as many as there are slots.
+        for _ in 0..self.turn.len() {
+            let (_, key) = self.turn.pop_first()?;
+            let Some(tenant) = self.tenants.get_mut(&key) else {
+                continue;
+            };
+            let reserved = tenant.in_flight > 0 && self.in_flight >= self.shared_slots;
+            let mut taken = None;
+            if !reserved && tenant.in_flight < self.slots_per_tenant {
+                if let Some((_, lane)) = tenant.turn.pop_first() {
+                    if let Some(queue) = tenant.lanes.get_mut(&lane) {
+                        taken = queue.deliveries.pop_front();
+                        if queue.deliveries.is_empty() {
+                            tenant.lanes.remove(&lane);
+                        } else {
+                            queue.turn_at = self.next_turn;
+                            tenant.turn.insert(self.next_turn, lane);
+                        }
+                    }
+                }
+            }
+            if taken.is_some() {
+                tenant.in_flight += 1;
+                self.in_flight += 1;
+            }
+            if !tenant.lanes.is_empty() {
+                tenant.turn_at = self.next_turn;
+                self.turn.insert(self.next_turn, key);
+            }
+            self.next_turn += 1;
+            if let Some(delivery) = taken {
+                self.uncount_waiting(&delivery);
+                return Some(delivery);
+            }
+        }
+        None
+    }
+
+    /// Give back the slot of an attempt.
+    fn release(&mut self, key: &Tenant) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if let Some(tenant) = self.tenants.get_mut(key) {
+            tenant.in_flight = tenant.in_flight.saturating_sub(1);
+        }
+        self.forget_idle(key);
+    }
+
+    fn forget_idle(&mut self, key: &Tenant) {
+        if let Some(tenant) = self.tenants.get(key) {
+            if tenant.in_flight == 0 && tenant.total() == 0 {
+                self.tenants.remove(key);
+            }
+        }
+    }
+
+    /// Drop deliveries until the rest fits. Returns whether it dropped any.
+    fn shed(&mut self) -> bool {
+        let mut dropped = false;
+        while self.waiting > self.capacity {
+            let Some((key, loss)) = self.cheapest_loss() else {
+                break;
+            };
+            if !self.drop_oldest(&key, loss) {
+                break;
+            }
+            dropped = true;
+        }
+        dropped
+    }
+
+    /// The tenant to take a delivery from, and which kind.
+    fn cheapest_loss(&self) -> Option<(Tenant, Loss)> {
+        Loss::ALL.into_iter().find_map(|loss| {
+            let (_, busiest) = self.busiest[loss as usize].last()?;
+            Some((busiest.clone(), loss))
+        })
+    }
+
+    fn drop_oldest(&mut self, key: &Tenant, loss: Loss) -> bool {
+        let Some(tenant) = self.tenants.get(key) else {
+            return false;
+        };
+        let dropped = match tenant.waiting[loss as usize].first_key_value() {
+            Some((seq, Place::Retry(at))) => self.retries.remove(&(*at, *seq)),
+            Some((seq, Place::Lane(lane))) => {
+                let (seq, lane) = (*seq, lane.clone());
+                self.remove_from_lane(key, &lane, seq)
+            }
+            None => None,
+        };
+        let Some(dropped) = dropped else {
+            return false;
+        };
+        self.uncount_waiting(&dropped);
+        self.forget_idle(key);
+        true
+    }
+
+    fn remove_from_lane(&mut self, key: &Tenant, lane: &Lane, seq: u64) -> Option<Delivery> {
+        let tenant = self.tenants.get_mut(key)?;
+        let queue = tenant.lanes.get_mut(lane)?;
+        let at = queue
+            .deliveries
+            .binary_search_by_key(&seq, |d| d.seq)
+            .ok()?;
+        let removed = queue.deliveries.remove(at);
+        if queue.deliveries.is_empty() {
+            tenant.turn.remove(&queue.turn_at);
+            tenant.lanes.remove(lane);
+            if tenant.lanes.is_empty() {
+                self.turn.remove(&tenant.turn_at);
+            }
+        }
+        removed
+    }
 }
 
 impl WebhookDispatcher {
     /// Build a dispatcher backed by `client` (build it with
     /// `scrapix_crawler::safe_client_builder(None, allow_private)` so
     /// webhook targets go through the same SSRF protections as crawling),
-    /// allowing up to `max_concurrent_deliveries` deliveries in flight at
-    /// once, and spawn its background drain loop.
+    /// allowing up to `max_concurrent_deliveries` attempts at once (one
+    /// project at most a [`PROJECT_SHARE`]th of them), and spawn its background drain loop.
     pub fn new(client: reqwest::Client, max_concurrent_deliveries: usize) -> Self {
         Self::build(
             client,
@@ -264,9 +586,7 @@ impl WebhookDispatcher {
         let inner = Arc::new(Inner {
             client,
             backoffs,
-            capacity,
-            semaphore: Arc::new(Semaphore::new(max_concurrent_deliveries)),
-            queue: Mutex::new(VecDeque::new()),
+            queues: Mutex::new(Queues::new(max_concurrent_deliveries, capacity)),
             notify: Notify::new(),
             queue_full_warned_at: Mutex::new(None),
             progress_last_sent: Mutex::new(HashMap::new()),
@@ -280,11 +600,20 @@ impl WebhookDispatcher {
     /// for events with no webhook mapping (see the module docs) or a
     /// `ProgressUpdate` arriving inside this job's throttle window.
     ///
+    /// `project` is the job's (`None` in standalone); the deliveries of a
+    /// project share its part of the slots.
+    ///
     /// `job_id` is the job `event` belongs to. Every `CrawlEvent` variant
     /// already carries its own `job_id` field, but there's no cheap generic
     /// accessor across all 16 variants, so callers (which already have the
     /// job id in scope from `process_event`) pass it explicitly instead.
-    pub fn enqueue(&self, hooks: &[WebhookConfig], job_id: &str, event: &CrawlEvent) {
+    pub fn enqueue(
+        &self,
+        hooks: &[Arc<WebhookConfig>],
+        project: Option<&str>,
+        job_id: &str,
+        event: &CrawlEvent,
+    ) {
         let Some(mapped) = map_event(event) else {
             return;
         };
@@ -303,7 +632,7 @@ impl WebhookDispatcher {
         if hooks.is_empty() {
             return;
         }
-        let matching: Vec<&WebhookConfig> = hooks
+        let matching: Vec<&Arc<WebhookConfig>> = hooks
             .iter()
             .filter(|h| h.enabled && h.events.contains(&mapped))
             .collect();
@@ -322,79 +651,121 @@ impl WebhookDispatcher {
             last_sent.insert(job_id.to_string(), now);
         }
 
-        for hook in matching {
-            self.push(DeliveryJob {
-                hook: hook.clone(),
-                job_id: job_id.to_string(),
-                event: event.clone(),
-                mapped: mapped.clone(),
-            });
-        }
-    }
-
-    fn push(&self, job: DeliveryJob) {
-        let mut queue = self.inner.queue.lock();
-        if queue.len() >= self.inner.capacity {
-            // Prefer evicting a prunable (high-frequency, non-terminal)
-            // delivery; only fall back to the plain oldest entry when the
-            // whole queue is terminal events.
-            match queue.iter().position(|j| is_prunable(&j.mapped)) {
-                Some(idx) => {
-                    queue.remove(idx);
-                }
-                None => {
-                    queue.pop_front();
-                }
-            }
-            let now = Instant::now();
-            let mut warned_at = self.inner.queue_full_warned_at.lock();
-            let should_warn = match *warned_at {
-                Some(t) => now.duration_since(t) >= Duration::from_secs(60),
-                None => true,
-            };
-            if should_warn {
-                warn!(
-                    capacity = self.inner.capacity,
-                    "webhook delivery queue is full; dropping a queued delivery \
-                     (prunable ones are dropped first)"
-                );
-                *warned_at = Some(now);
+        let tenant = match project {
+            Some(project) => Tenant::Project(project.into()),
+            None => Tenant::Job(job_id.into()),
+        };
+        let event = Arc::new(event.clone());
+        let mut dropped = false;
+        {
+            let mut queues = self.inner.queues.lock();
+            for hook in matching {
+                dropped |= queues.push(Delivery {
+                    tenant: tenant.clone(),
+                    hook: hook.clone(),
+                    job_id: job_id.to_string(),
+                    event: event.clone(),
+                    mapped: mapped.clone(),
+                    seq: 0,
+                    attempts: 0,
+                    request: None,
+                });
             }
         }
-        queue.push_back(job);
-        drop(queue);
+        if dropped {
+            self.inner.warn_full();
+        }
         self.inner.notify.notify_one();
     }
 }
 
-/// Background loop: pop queued jobs and hand each to its own spawned task,
-/// bounded by `inner.semaphore`. Waiting for a permit is the only thing
-/// that can pause this loop between pops — it never sleeps for a retry
-/// backoff itself (those sleeps live inside the spawned tasks), so a job
-/// stuck retrying does not delay the next job from being picked up as long
-/// as a concurrency slot is free.
+impl Inner {
+    fn warn_full(&self) {
+        let now = Instant::now();
+        let mut warned_at = self.queue_full_warned_at.lock();
+        if warned_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)) {
+            warn!(
+                capacity = self.queues.lock().capacity,
+                "webhook delivery queue is full; dropping queued deliveries of the busiest \
+                 project (page and progress events first)"
+            );
+            *warned_at = Some(now);
+        }
+    }
+}
+
+/// The slot of one attempt, given back on drop (a panic included). A delivery
+/// left in `retry` is queued for its next attempt first.
+struct Slot {
+    inner: Arc<Inner>,
+    tenant: Tenant,
+    retry: Option<(Delivery, Instant)>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut dropped = false;
+        {
+            let mut queues = self.inner.queues.lock();
+            if let Some((delivery, at)) = self.retry.take() {
+                dropped = queues.retry(delivery, at);
+            }
+            queues.release(&self.tenant);
+        }
+        if dropped {
+            self.inner.warn_full();
+        }
+        self.inner.notify.notify_one();
+    }
+}
+
+/// Background loop: hand each delivery that may start to a task of its own.
+/// It only waits for something to deliver, a free slot, or the time of a
+/// retry.
 async fn run_worker(inner: Arc<Inner>) {
     loop {
-        let next = inner.queue.lock().pop_front();
-        let Some(job) = next else {
-            inner.notify.notified().await;
-            continue;
+        let next_retry = loop {
+            // The lock is released before the spawn: a runtime that is
+            // stopping drops the task at once, and its `Slot` takes the lock.
+            let delivery = {
+                let mut queues = inner.queues.lock();
+                match queues.take(Instant::now()) {
+                    Some(delivery) => delivery,
+                    None => break queues.retries.first_key_value().map(|((at, _), _)| *at),
+                }
+            };
+            let slot = Slot {
+                inner: inner.clone(),
+                tenant: delivery.tenant.clone(),
+                retry: None,
+            };
+            tokio::spawn(attempt(slot, delivery));
         };
-        // `acquire_owned` on an `Arc<Semaphore>` never returns `Err` unless
-        // the semaphore is explicitly closed, which this dispatcher never
-        // does.
-        let permit = inner
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("webhook delivery semaphore is never closed");
-        let client = inner.client.clone();
-        let backoffs = inner.backoffs;
-        tokio::spawn(async move {
-            deliver_with_retry(&client, &backoffs, job).await;
-            drop(permit);
-        });
+        match next_retry {
+            Some(at) => tokio::select! {
+                _ = inner.notify.notified() => {}
+                _ = tokio::time::sleep_until(at.into()) => {}
+            },
+            None => inner.notify.notified().await,
+        }
+    }
+}
+
+/// Make one attempt, and plan the next one if it is worth it.
+async fn attempt(mut slot: Slot, mut delivery: Delivery) {
+    if !post(&slot.inner.client, &mut delivery).await {
+        return;
+    }
+    let backoff = slot.inner.backoffs.get(delivery.attempts as usize);
+    delivery.attempts += 1;
+    match backoff.filter(|_| delivery.attempts < MAX_ATTEMPTS) {
+        Some(backoff) => slot.retry = Some((delivery, Instant::now() + *backoff)),
+        None => warn!(
+            webhook = %scheme_and_host(&delivery.hook.url),
+            job_id = %delivery.job_id,
+            attempts = MAX_ATTEMPTS,
+            "webhook delivery exhausted all retries; giving up"
+        ),
     }
 }
 
@@ -406,89 +777,85 @@ struct WebhookPayload<'a> {
     data: &'a CrawlEvent,
 }
 
-async fn deliver_with_retry(client: &reqwest::Client, backoffs: &[Duration; 2], job: DeliveryJob) {
+/// Send `job` once. Returns whether it failed in a way worth a retry.
+async fn post(client: &reqwest::Client, job: &mut Delivery) -> bool {
     let wire_name = wire_name(&job.mapped);
+    let (timestamp, delivery_id) = job.request.get_or_insert_with(|| {
+        let id = uuid::Uuid::new_v4().to_string();
+        (chrono::Utc::now().timestamp_millis(), id)
+    });
+    // Written again for each attempt, the same: a body can be large, and
+    // many deliveries may wait for their retry.
     let payload = WebhookPayload {
         event: wire_name,
         job_id: &job.job_id,
-        timestamp: chrono::Utc::now().timestamp_millis(),
+        timestamp: *timestamp,
         data: &job.event,
     };
     let body = match serde_json::to_vec(&payload) {
-        Ok(b) => b,
+        Ok(body) => body,
         Err(e) => {
             warn!(
                 error = %e,
                 webhook = %scheme_and_host(&job.hook.url),
                 "failed to serialize webhook payload; dropping delivery"
             );
-            return;
+            return false;
         }
     };
-
-    let delivery_id = uuid::Uuid::new_v4().to_string();
     // Defense in depth: `validate_crawl_config` already clamps this at job
     // creation, but re-clamp here in case a `JobState.webhooks` entry ever
     // reaches delivery through a path that skipped that validation.
     let timeout_ms = clamp_timeout_ms(job.hook.timeout_ms);
 
-    for attempt in 0..MAX_ATTEMPTS {
-        let mut req = client
-            .post(&job.hook.url)
-            .header("Content-Type", "application/json")
-            .header("X-Scrapix-Event", wire_name)
-            .header("X-Scrapix-Delivery", delivery_id.as_str())
-            .timeout(Duration::from_millis(timeout_ms));
-        req = apply_auth(req, job.hook.auth.as_ref(), &body);
-        req = req.body(body.clone());
+    let mut req = client
+        .post(&job.hook.url)
+        .header("Content-Type", "application/json")
+        .header("X-Scrapix-Event", wire_name)
+        .header("X-Scrapix-Delivery", delivery_id.as_str())
+        .timeout(Duration::from_millis(timeout_ms));
+    req = apply_auth(req, job.hook.auth.as_ref(), &body);
+    req = req.body(body);
 
-        // Only the URL's scheme+host is logged, never the full URL: a
-        // webhook URL can carry a capability token in its path or query
-        // (e.g. `https://hooks.example.com/t/SECRET-TOKEN`), which must
-        // never end up in logs.
-        let webhook = scheme_and_host(&job.hook.url);
+    // Only the URL's scheme+host is logged, never the full URL: a
+    // webhook URL can carry a capability token in its path or query
+    // (e.g. `https://hooks.example.com/t/SECRET-TOKEN`), which must
+    // never end up in logs.
+    let webhook = scheme_and_host(&job.hook.url);
+    let attempt = job.attempts + 1;
 
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => return,
-            Ok(resp) if resp.status().is_client_error() => {
-                warn!(
-                    webhook = %webhook,
-                    status = %resp.status(),
-                    job_id = %job.job_id,
-                    "webhook delivery rejected (4xx); not retrying"
-                );
-                return;
-            }
-            Ok(resp) => {
-                warn!(
-                    webhook = %webhook,
-                    status = %resp.status(),
-                    attempt = attempt + 1,
-                    job_id = %job.job_id,
-                    "webhook delivery failed (server error)"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    webhook = %webhook,
-                    error = %e,
-                    attempt = attempt + 1,
-                    job_id = %job.job_id,
-                    "webhook delivery failed (network error)"
-                );
-            }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => false,
+        Ok(resp) if resp.status().is_client_error() => {
+            warn!(
+                webhook = %webhook,
+                status = %resp.status(),
+                job_id = %job.job_id,
+                "webhook delivery rejected (4xx); not retrying"
+            );
+            false
         }
-
-        if attempt + 1 < MAX_ATTEMPTS {
-            tokio::time::sleep(backoffs[attempt as usize]).await;
+        Ok(resp) => {
+            warn!(
+                webhook = %webhook,
+                status = %resp.status(),
+                attempt,
+                job_id = %job.job_id,
+                "webhook delivery failed (server error)"
+            );
+            true
+        }
+        Err(e) => {
+            warn!(
+                webhook = %webhook,
+                error = %e.without_url(),
+                attempt,
+                job_id = %job.job_id,
+                "webhook delivery failed (network error)"
+            );
+            true
         }
     }
-    warn!(
-        webhook = %scheme_and_host(&job.hook.url),
-        job_id = %job.job_id,
-        attempts = MAX_ATTEMPTS,
-        "webhook delivery exhausted all retries; giving up"
-    );
 }
 
 /// `scheme://host[:port]` of a webhook URL, safe to log. A webhook URL's
@@ -578,6 +945,11 @@ fn wire_name(event: &WebhookEvent) -> &'static str {
 /// host is a raw IP literal, it must be public. Hostnames are re-checked at
 /// delivery time by `SafeResolver` (via `safe_client_builder`).
 pub(crate) fn validate_webhook_url(url_str: &str) -> Result<(), String> {
+    if url_str.len() > MAX_URL_BYTES {
+        return Err(format!(
+            "a webhook URL can have at most {MAX_URL_BYTES} bytes"
+        ));
+    }
     // Errors show scheme and host only: the path and query of a webhook URL
     // often carry a token.
     let parsed = url::Url::parse(url_str).map_err(|e| format!("invalid webhook URL: {e}"))?;
@@ -797,7 +1169,7 @@ mod tests {
             token: "secret-token".to_string(),
         });
 
-        dispatcher.enqueue(&[h], "job-1", &completed_event("job-1"));
+        dispatcher.enqueue(&[h.into()], None, "job-1", &completed_event("job-1"));
 
         wait_until_received(&server, 1).await;
     }
@@ -835,7 +1207,7 @@ mod tests {
             header: "X-Scrapix-Signature".to_string(),
         });
 
-        dispatcher.enqueue(&[h], "job-1", &completed_event("job-1"));
+        dispatcher.enqueue(&[h.into()], None, "job-1", &completed_event("job-1"));
         wait_until_received(&server, 1).await;
     }
 
@@ -854,7 +1226,7 @@ mod tests {
             &format!("{}/hook", server.uri()),
             vec![WebhookEvent::CrawlCompleted],
         );
-        dispatcher.enqueue(&[h], "job-1", &completed_event("job-1"));
+        dispatcher.enqueue(&[h.into()], None, "job-1", &completed_event("job-1"));
 
         wait_until_received(&server, 3).await;
     }
@@ -874,7 +1246,7 @@ mod tests {
             &format!("{}/hook", server.uri()),
             vec![WebhookEvent::CrawlCompleted],
         );
-        dispatcher.enqueue(&[h], "job-1", &completed_event("job-1"));
+        dispatcher.enqueue(&[h.into()], None, "job-1", &completed_event("job-1"));
 
         wait_until_received(&server, 1).await;
         // Give a would-be (wrong) retry a chance to show up before asserting
@@ -902,7 +1274,8 @@ mod tests {
         );
 
         dispatcher.enqueue(
-            &[disabled, unsubscribed],
+            &[disabled.into(), unsubscribed.into()],
+            None,
             "job-1",
             &completed_event("job-1"),
         );
@@ -952,7 +1325,7 @@ mod tests {
         // Five rapid FrontierProgress events for the same job within the
         // 5s throttle window: only the first is delivered.
         for _ in 0..5 {
-            dispatcher.enqueue(std::slice::from_ref(&h), "job-1", &progress("job-1"));
+            dispatcher.enqueue(&[h.clone().into()], None, "job-1", &progress("job-1"));
         }
 
         wait_for_count(|| count.load(Ordering::SeqCst), 1).await;
@@ -1001,8 +1374,18 @@ mod tests {
             vec![WebhookEvent::CrawlCompleted],
         );
 
-        dispatcher.enqueue(&[slow_hook], "job-slow", &completed_event("job-slow"));
-        dispatcher.enqueue(&[fast_hook], "job-fast", &completed_event("job-fast"));
+        dispatcher.enqueue(
+            &[slow_hook.into()],
+            None,
+            "job-slow",
+            &completed_event("job-slow"),
+        );
+        dispatcher.enqueue(
+            &[fast_hook.into()],
+            None,
+            "job-fast",
+            &completed_event("job-fast"),
+        );
 
         // If delivery were still serial/inline, this would have to wait
         // out job-slow's 5s delay first. Bounded well under that proves
@@ -1061,7 +1444,8 @@ mod tests {
         // progress_update noise (from other jobs, so the throttle doesn't
         // suppress them) to overflow past capacity.
         dispatcher.enqueue(
-            &[terminal_hook],
+            &[terminal_hook.into()],
+            None,
             "job-a",
             &CrawlEvent::JobCompleted {
                 job_id: "job-a".to_string(),
@@ -1076,7 +1460,8 @@ mod tests {
         );
         for i in 0..10 {
             dispatcher.enqueue(
-                std::slice::from_ref(&progress_hook),
+                &[progress_hook.clone().into()],
+                None,
                 &format!("job-noise-{i}"),
                 &progress(&format!("job-noise-{i}")),
             );
@@ -1108,6 +1493,398 @@ mod tests {
         );
     }
 
+    fn page_event(job_id: &str) -> CrawlEvent {
+        CrawlEvent::PageFailed {
+            job_id: job_id.to_string(),
+            account_id: None,
+            url: "https://a.test".to_string(),
+            error: "x".to_string(),
+            retry_count: 0,
+            timestamp: 0,
+            status: None,
+            url_message_id: String::new(),
+        }
+    }
+
+    async fn answering(response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    const ALL: [WebhookEvent; 2] = [WebhookEvent::PageError, WebhookEvent::CrawlCompleted];
+
+    /// An endpoint that never answers holds its own project's slots only,
+    /// however many deliveries (and jobs) wait for it.
+    #[tokio::test]
+    async fn a_stalled_project_does_not_hold_up_another() {
+        let stalled =
+            answering(ResponseTemplate::new(200).set_delay(Duration::from_secs(30))).await;
+        let fast = answering(ResponseTemplate::new(200)).await;
+        for (slow, other) in [(Some("p1"), Some("p2")), (None, None)] {
+            let dispatcher =
+                WebhookDispatcher::new_for_test(client(), [Duration::from_millis(20); 2], 2, 100);
+            let before = received_count(&fast).await;
+            for _ in 0..10 {
+                let hook = hook(&stalled.uri(), ALL.to_vec());
+                dispatcher.enqueue(&[hook.into()], slow, "slow", &page_event("slow"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let hook = hook(&fast.uri(), ALL.to_vec());
+            dispatcher.enqueue(&[hook.into()], other, "fast", &completed_event("fast"));
+            wait_until_received(&fast, before + 1).await;
+        }
+    }
+
+    /// The only slot is free while a delivery waits for its retry.
+    #[tokio::test]
+    async fn a_backoff_holds_no_slot() {
+        let failing = answering(ResponseTemplate::new(503)).await;
+        let fast = answering(ResponseTemplate::new(200)).await;
+        let dispatcher =
+            WebhookDispatcher::new_for_test(client(), [Duration::from_secs(60); 2], 1, 100);
+        let bad = hook(&failing.uri(), ALL.to_vec());
+        dispatcher.enqueue(&[bad.into()], Some("p1"), "bad", &completed_event("bad"));
+        wait_until_received(&failing, 1).await;
+        let good = hook(&fast.uri(), ALL.to_vec());
+        dispatcher.enqueue(&[good.into()], Some("p2"), "good", &completed_event("good"));
+        wait_until_received(&fast, 1).await;
+    }
+
+    /// Retries send the same delivery again: same id, same body.
+    #[tokio::test]
+    async fn retries_repeat_the_same_delivery() {
+        let failing = answering(ResponseTemplate::new(503)).await;
+        let dispatcher = dispatcher();
+        let h = hook(&failing.uri(), ALL.to_vec());
+        dispatcher.enqueue(&[h.into()], None, "j", &completed_event("j"));
+        wait_until_received(&failing, 3).await;
+        let requests = failing.received_requests().await.unwrap();
+        for r in &requests {
+            assert_eq!(r.body, requests[0].body);
+            let id = |r: &Request| r.headers.get("X-Scrapix-Delivery").cloned();
+            assert_eq!(id(r), id(&requests[0]));
+        }
+        // Everything is given back once it is over.
+        for _ in 0..200 {
+            if dispatcher.inner.queues.lock().tenants.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let queues = dispatcher.inner.queues.lock();
+        assert!(queues.tenants.is_empty() && queues.turn.is_empty());
+        assert_eq!((queues.waiting, queues.in_flight), (0, 0));
+    }
+
+    fn delivery(project: &str, job_id: &str, mapped: WebhookEvent) -> Delivery {
+        Delivery {
+            tenant: Tenant::Project(project.into()),
+            hook: hook("https://a.test/hook", vec![]).into(),
+            job_id: job_id.to_string(),
+            event: page_event(job_id).into(),
+            mapped,
+            seq: 0,
+            attempts: 0,
+            request: None,
+        }
+    }
+
+    fn take_all(queues: &mut Queues, at: Instant) -> Vec<(String, u64)> {
+        std::iter::from_fn(|| {
+            let d = queues.take(at)?;
+            queues.release(&d.tenant);
+            Some((d.job_id, d.seq))
+        })
+        .collect()
+    }
+
+    #[test]
+    fn projects_then_jobs_take_turns_in_event_order() {
+        let mut q = Queues::new(8, 100);
+        for job in ["a1", "a1", "a1", "a2", "a2"] {
+            q.push(delivery("a", job, WebhookEvent::PageError));
+        }
+        q.push(delivery("b", "b1", WebhookEvent::CrawlCompleted));
+        let order = take_all(&mut q, Instant::now());
+        let jobs: Vec<&str> = order.iter().map(|(j, _)| j.as_str()).collect();
+        assert_eq!(jobs, ["a1", "b1", "a2", "a1", "a2", "a1"]);
+        let of_a1: Vec<u64> = order.iter().filter(|o| o.0 == "a1").map(|o| o.1).collect();
+        assert_eq!(of_a1, [0, 1, 2]);
+        assert!(q.tenants.is_empty() && q.turn.is_empty());
+    }
+
+    #[test]
+    fn a_project_never_uses_more_than_its_share_of_the_slots() {
+        let mut q = Queues::new(8, 100);
+        for _ in 0..10 {
+            q.push(delivery("a", "a1", WebhookEvent::PageError));
+        }
+        let now = Instant::now();
+        assert!(q.take(now).is_some() && q.take(now).is_some());
+        assert!(q.take(now).is_none(), "2 of the 8 slots");
+        q.release(&Tenant::Project("a".into()));
+        assert!(q.take(now).is_some());
+    }
+
+    /// Busy projects together leave the reserved slots to the others.
+    #[test]
+    fn busy_projects_together_leave_a_slot_to_another() {
+        let mut q = Queues::new(16, 1000);
+        for project in ["a", "b", "c", "d", "e"] {
+            for _ in 0..10 {
+                q.push(delivery(project, project, WebhookEvent::PageError));
+            }
+        }
+        let now = Instant::now();
+        let held = std::iter::from_fn(|| q.take(now)).count();
+        assert_eq!(held, 14, "2 of the 16 slots are reserved");
+        q.push(delivery("z", "z", WebhookEvent::CrawlCompleted));
+        assert_eq!(q.take(now).unwrap().job_id, "z");
+    }
+
+    /// A stopping runtime drops the attempts it is given at once, in the
+    /// worker's own thread: that must not block the worker, which the runtime
+    /// waits for.
+    #[test]
+    fn a_stopping_runtime_does_not_block_the_worker() {
+        // Never run: its own worker stays idle.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let dispatcher = {
+            let _in_rt = rt.enter();
+            WebhookDispatcher::new_for_test(client(), [Duration::from_millis(20); 2], 4, 100)
+        };
+        for _ in 0..10 {
+            let hook = hook("http://127.0.0.1:9/hook", ALL.to_vec());
+            dispatcher.enqueue(&[hook.into()], Some("p1"), "j", &page_event("j"));
+        }
+        drop(rt);
+        let inner = dispatcher.inner.clone();
+        let (done, stopped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _in_rt = handle.enter();
+            let waits = futures::FutureExt::now_or_never(run_worker(inner)).is_none();
+            let _ = done.send(waits);
+        });
+        assert_eq!(stopped.recv_timeout(Duration::from_secs(10)), Ok(true));
+        let queues = dispatcher.inner.queues.lock();
+        assert_eq!((queues.waiting, queues.in_flight), (0, 0));
+    }
+
+    /// A due retry goes before the later events of its hook.
+    #[test]
+    fn a_retry_waits_its_backoff_then_goes_first() {
+        let mut q = Queues::new(8, 100);
+        for _ in 0..3 {
+            q.push(delivery("a", "a1", WebhookEvent::PageError));
+        }
+        let now = Instant::now();
+        let first = q.take(now).unwrap();
+        let later = now + Duration::from_secs(1);
+        q.retry(first, later);
+        q.release(&Tenant::Project("a".into()));
+        assert_eq!(q.take(now).unwrap().seq, 1);
+        assert_eq!(
+            take_all(&mut q, later),
+            [("a1".into(), 0), ("a1".into(), 2)]
+        );
+    }
+
+    /// Full: page events go first, from the busiest project, whether they
+    /// wait in a lane or for a retry; then `crawl_started`; ends last.
+    #[test]
+    fn a_full_queue_drops_the_cheapest_of_the_busiest_project() {
+        let mut q = Queues::new(8, 4);
+        q.push(delivery("b", "b1", WebhookEvent::PageError));
+        q.push(delivery("a", "a1", WebhookEvent::CrawlStarted));
+        q.push(delivery("a", "a1", WebhookEvent::PageError));
+        let retried = delivery("a", "a1", WebhookEvent::PageError);
+        assert!(!q.retry(Delivery { seq: 90, ..retried }, Instant::now()));
+        let waiting = |q: &Queues, p: &str| {
+            q.tenants
+                .get(&Tenant::Project(p.into()))
+                .map_or([0; 3], |t| t.waiting.each_ref().map(BTreeMap::len))
+        };
+        assert!(q.push(delivery("a", "a1", WebhookEvent::CrawlCompleted)));
+        assert!(q.push(delivery("a", "a1", WebhookEvent::CrawlCompleted)));
+        assert_eq!(waiting(&q, "a"), [0, 1, 2]);
+        assert!(q.retries.is_empty());
+        assert_eq!(waiting(&q, "b"), [1, 0, 0], "not the busiest");
+        q.push(delivery("a", "a1", WebhookEvent::CrawlCompleted));
+        q.push(delivery("a", "a1", WebhookEvent::CrawlCompleted));
+        assert_eq!(waiting(&q, "a"), [0, 0, 4]);
+        // A page event never costs an end: it is the one dropped.
+        assert!(q.push(delivery("c", "c1", WebhookEvent::PageError)));
+        assert_eq!((waiting(&q, "a"), q.waiting), ([0, 0, 4], 4));
+        assert_eq!(q.tenants.len(), 1);
+        assert_eq!(take_all(&mut q, Instant::now()).len(), 4);
+    }
+
+    /// Everything waiting, read from where it waits: tenant, loss, seq.
+    fn waiting_in(q: &Queues) -> Vec<(Tenant, Loss, u64)> {
+        let lanes = q.tenants.values().flat_map(|t| t.lanes.values());
+        lanes
+            .flat_map(|lane| &lane.deliveries)
+            .chain(q.retries.values())
+            .map(|d| (d.tenant.clone(), Loss::of(&d.mapped), d.seq))
+            .collect()
+    }
+
+    /// Any mix of events, attempts and retries: the indexes agree with what
+    /// waits, and each drop is the documented one.
+    #[test]
+    fn drops_follow_the_rule_whatever_happened_before() {
+        // Xorshift: the same run every time.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let start = Instant::now();
+        let mut q = Queues::new(8, 12);
+        let mut flying: Vec<Delivery> = Vec::new();
+        let mut drops = 0;
+        for step in 0..20_000 {
+            let now = start + Duration::from_millis(step);
+            let before = waiting_in(&q);
+            let added = match random(5) {
+                0..=2 => {
+                    let mapped = match random(8) {
+                        0 => WebhookEvent::CrawlStarted,
+                        1..=3 => WebhookEvent::CrawlCompleted,
+                        _ => WebhookEvent::PageError,
+                    };
+                    let loss = Loss::of(&mapped);
+                    let mut d = delivery(&format!("p{}", random(4)), "j", mapped);
+                    Arc::make_mut(&mut d.hook).url = format!("https://a.test/{}", random(4));
+                    let added = (d.tenant.clone(), loss, q.next_seq);
+                    q.push(d);
+                    Some(added)
+                }
+                3 => {
+                    flying.extend(q.take(now));
+                    None
+                }
+                _ if flying.is_empty() => None,
+                _ => {
+                    let d = flying.swap_remove(random(flying.len() as u64) as usize);
+                    let tenant = d.tenant.clone();
+                    let added = (tenant.clone(), Loss::of(&d.mapped), d.seq);
+                    let retried = random(2) == 0;
+                    if retried {
+                        q.retry(d, now + Duration::from_millis(random(40)));
+                    }
+                    q.release(&tenant);
+                    retried.then_some(added)
+                }
+            };
+            let after = waiting_in(&q);
+            if let Some(added) = added {
+                let all: Vec<_> = before.into_iter().chain([added]).collect();
+                let lost: Vec<_> = all.iter().filter(|d| !after.contains(d)).collect();
+                assert_eq!(lost.len(), all.len().saturating_sub(12));
+                if let Some((tenant, loss, seq)) = lost.first() {
+                    drops += 1;
+                    let total = |t: &Tenant| all.iter().filter(|d| d.0 == *t).count();
+                    let cheapest = all.iter().map(|d| d.1).min().unwrap();
+                    assert_eq!(*loss, cheapest);
+                    let of_loss = || all.iter().filter(|d| d.1 == cheapest);
+                    let busiest = of_loss().map(|d| total(&d.0)).max().unwrap();
+                    assert_eq!(total(tenant), busiest);
+                    let oldest = of_loss().filter(|d| d.0 == *tenant).map(|d| d.2).min();
+                    assert_eq!(Some(*seq), oldest);
+                }
+            }
+            assert_eq!(q.waiting, after.len());
+            let with_lanes = q.tenants.values().filter(|t| !t.lanes.is_empty()).count();
+            assert_eq!(q.turn.len(), with_lanes);
+            for (key, tenant) in &q.tenants {
+                assert_eq!(tenant.turn.len(), tenant.lanes.len());
+                assert!(tenant.lanes.values().all(|l| !l.deliveries.is_empty()));
+                assert_eq!(tenant.total(), after.iter().filter(|d| d.0 == *key).count());
+                for (loss, ranking) in q.busiest.iter().enumerate() {
+                    let ranked = ranking.contains(&(tenant.total(), key.clone()));
+                    assert_eq!(ranked, !tenant.waiting[loss].is_empty());
+                }
+            }
+            for (loss, ranking) in q.busiest.iter().enumerate() {
+                let having = q.tenants.values().filter(|t| !t.waiting[loss].is_empty());
+                assert_eq!(ranking.len(), having.count());
+            }
+        }
+        assert!(drops > 1_000, "{drops}");
+        for d in flying {
+            q.release(&d.tenant);
+        }
+        take_all(&mut q, start + Duration::from_secs(60));
+        assert!(q.tenants.is_empty() && q.turn.is_empty() && q.waiting == 0);
+        assert!(q.busiest.iter().all(BTreeSet::is_empty));
+    }
+
+    /// What waits for one hook shares its configuration, however long.
+    #[test]
+    fn waiting_deliveries_share_their_hook() {
+        let mut q = Queues::new(1, 100);
+        let first = delivery("p", "j", WebhookEvent::PageError);
+        let hook = first.hook.clone();
+        q.push(first);
+        for _ in 0..9 {
+            let mut d = delivery("p", "j", WebhookEvent::PageError);
+            d.hook = hook.clone();
+            q.push(d);
+        }
+        assert_eq!(Arc::strong_count(&hook), 11);
+        let tenant = q.tenants.values().next().unwrap();
+        // The lane's key, its turn, and the place of each delivery.
+        let lane = tenant.lanes.keys().next().unwrap();
+        assert_eq!(Arc::strong_count(lane), 12);
+    }
+
+    /// Dropping from a full queue looks neither at every lane, nor at every
+    /// retry, nor at every project: this took minutes when it did.
+    #[test]
+    fn a_full_queue_costs_little_however_it_is_spread() {
+        const FULL: usize = 10_000;
+        let to = |project: String, url: usize| {
+            let mut d = delivery(&project, "j", WebhookEvent::PageError);
+            Arc::make_mut(&mut d.hook).url = format!("https://a.test/{url}");
+            d
+        };
+        let started = Instant::now();
+        for spread in ["hooks", "retries", "projects"] {
+            let mut q = Queues::new(64, FULL);
+            let later = Instant::now() + Duration::from_secs(3600);
+            for i in 0..FULL {
+                match spread {
+                    "retries" => {
+                        q.push(to("a".into(), i));
+                        let d = q.take(Instant::now()).unwrap();
+                        let tenant = d.tenant.clone();
+                        q.retry(d, later);
+                        q.release(&tenant);
+                    }
+                    "projects" => drop(q.push(to(format!("p{i}"), i))),
+                    _ => drop(q.push(to("a".into(), i))),
+                }
+            }
+            for i in 0..3 * FULL {
+                assert!(q.push(to("a".into(), FULL + i)));
+            }
+            assert_eq!(q.waiting, FULL);
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+
     #[test]
     fn validate_webhook_url_rejects_private_ip() {
         for url in [
@@ -1121,6 +1898,14 @@ mod tests {
                 "{url} should have been rejected"
             );
         }
+    }
+
+    #[test]
+    fn validate_webhook_url_limits_the_length() {
+        let url = |len: usize| format!("https://a.test/{}", "x".repeat(len - 15));
+        assert!(validate_webhook_url(&url(MAX_URL_BYTES)).is_ok());
+        let err = validate_webhook_url(&url(MAX_URL_BYTES + 1)).unwrap_err();
+        assert!(err.contains("8192") && !err.contains("xxx"), "{err}");
     }
 
     #[test]

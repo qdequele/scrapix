@@ -37,6 +37,7 @@
 
 pub mod accepted_pages;
 pub mod clickhouse;
+pub mod follow_up;
 pub mod meilisearch;
 pub mod object_storage;
 pub mod redis;
@@ -49,6 +50,7 @@ pub use clickhouse::{
     ClickHouseStorage, DailyStats, DomainStats, HourlyStats, JobEvent, JobEventBatcher,
     JobEventSummaryRow, JobStats, RequestEvent, RequestEventBatcher,
 };
+pub use follow_up::{FollowUp, FollowedUp, IndexedPageDocuments, JobProblem};
 pub use meilisearch::{
     DocAck, JsonDocument, MeilisearchConfig, MeilisearchStorage, MeilisearchStorageBuilder,
     RejectFn,

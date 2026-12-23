@@ -9,6 +9,14 @@ and OCR. To self-host without the Lab, patch the API and the content worker
 to `SCRAPIX_MODE=standalone`, give the API `SCRAPIX_ADMIN_KEY`, and drop the
 `LAB_*` values (see `docs/deployment/self-hosting.mdx`).
 
+## Single instances
+
+The API runs as one replica with the `Recreate` strategy: it keeps the running
+jobs and their accounting in memory, so a second instance takes part of their
+events and those jobs never complete. Redpanda is a one-broker cluster. Neither
+may be scaled out; `./check.sh` renders the overlays and checks it (CI runs
+it). Upgrading a cluster: see `docs/deployment/kubernetes.mdx`.
+
 ## Secrets the API needs
 
 | Key | Where it comes from |

@@ -305,10 +305,10 @@ Send custom headers with the request (useful for authenticated pages or specific
 }
 ```
 
-Custom headers are sent on the HTTP path only. With browser rendering they are not
-attached, because the browser would also send them to every third-party host the
-page loads. For session cookies, use [`cookies`](#cookies-and-sessions), which work
-on both paths.
+With browser rendering, custom headers go to the host of the page (with or without
+`www.`), for the page and what it loads from there. The other hosts a page loads from
+or redirects to never receive them. For session cookies, use
+[`cookies`](#cookies-and-sessions), which work on both paths.
 
 ## Browser Rendering
 
@@ -322,7 +322,8 @@ Every rendered `/scrape` runs in a fresh browser context that is discarded after
 cookies and storage never carry over between requests. The response's `status_code` is
 the page's own: a rendered 404 or 503 is a failed scrape (`success: false`), as without
 the browser. A page whose script sends the browser to another page is returned as
-that other page once it has loaded, and the scrape fails if it never does. Pages are rendered with the
+that other page once it has loaded, and the scrape fails if it never does. So does the
+scrape of a page whose rendered HTML is larger than 10 MB. Pages are rendered with the
 usual automation fingerprints removed (`navigator.webdriver` is undefined, no
 `HeadlessChrome` in the user agent), so basic bot checks don't block them.
 
@@ -338,7 +339,7 @@ usual automation fingerprints removed (`navigator.webdriver` is undefined, no
 
 The response carries `screenshot`, a base64-encoded PNG taken from the same page load
 as the extracted content. `full_page: true` (the default) captures the whole page, up to
-16,384 px tall; `false` captures only the viewport.
+16,384 px tall and 4,096 px wide; `false` captures only the viewport.
 
 ### Page Actions
 
@@ -372,7 +373,7 @@ order, after the page loads and before it is captured:
 
 Return values of `execute_javascript` come back in `actions.javascript_returns`, in
 order. A request can hold up to 50 actions; each one has 10 seconds and all of them
-together 30 seconds. The first action that fails stops the request with a `422`
+together 30 seconds. The scripts of a request can return 10 MB of JSON in all, less when it is made of very many small values. The first action that fails stops the request with a `422`
 `action_error` whose `details` name the action's index and type, and the request is
 not billed. See the [API reference](/api-reference/scrape#page-actions) for the error
 format.
@@ -418,6 +419,9 @@ Adjust the request timeout (default: 30 seconds):
   "formats": ["markdown"]
 }
 ```
+
+With browser rendering, a page gets at most 30 seconds to load, even with a longer
+`timeout_ms`.
 
 ## Error Handling
 

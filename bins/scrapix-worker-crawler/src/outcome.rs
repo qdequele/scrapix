@@ -158,6 +158,20 @@ mod tests {
     use scrapix_crawler::FetchResult;
     use std::collections::HashMap;
 
+    /// A render that timed out or lost its browser is retried, like a fetch.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn renders_that_may_work_another_time_are_retried() {
+        use scrapix_crawler::CdpError;
+        let outcome = |e: CdpError| classify(&Err(ScrapixError::from(e)), 0, 3);
+        for error in [CdpError::Timeout("x".into()), CdpError::ConnectionLost] {
+            let outcome = outcome(error);
+            assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
+        }
+        let failed = outcome(CdpError::NavigationFailed("x".into()));
+        assert!(matches!(failed, Outcome::Failed { .. }), "{failed:?}");
+    }
+
     fn page(status: u16, headers: &[(&str, &str)]) -> scrapix_core::Result<FetchResult> {
         Ok(FetchResult::Fetched(RawPage {
             url: "https://a.test/".into(),

@@ -174,6 +174,19 @@ pub struct ChatResponse {
     pub cost_micro_usd: Option<u64>,
 }
 
+impl ChatResponse {
+    /// Whether the answer was cut at the output token limit, in the words of
+    /// any provider.
+    pub fn is_truncated(&self) -> bool {
+        self.finish_reason.as_deref().is_some_and(|reason| {
+            matches!(
+                reason.to_ascii_lowercase().as_str(),
+                "length" | "max_tokens" | "model_length" | "model_context_window_exceeded"
+            )
+        })
+    }
+}
+
 impl From<ProviderChatResponse> for ChatResponse {
     fn from(r: ProviderChatResponse) -> Self {
         Self {
@@ -401,7 +414,8 @@ impl AiClient {
         Ok(bpe.encode_with_special_tokens(text).len())
     }
 
-    /// Truncate text to fit within a token limit
+    /// Truncate text to fit within a token limit, on a character boundary: a
+    /// rare character is several tokens, and the limit may fall inside one.
     pub fn truncate_to_tokens(
         text: &str,
         max_tokens: usize,
@@ -415,8 +429,15 @@ impl AiClient {
         }
 
         let truncated_tokens: Vec<u32> = tokens.into_iter().take(max_tokens).collect();
-        bpe.decode(&truncated_tokens)
-            .map_err(|e| AiClientError::TokenizerError(e.to_string()))
+        let bytes = bpe
+            .decode_bytes(&truncated_tokens)
+            .map_err(|e| AiClientError::TokenizerError(e.to_string()))?;
+        String::from_utf8(bytes).or_else(|e| {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).map_err(|e| AiClientError::TokenizerError(e.to_string()))
+        })
     }
 
     /// Send a chat completion request with retry logic
@@ -593,6 +614,16 @@ mod tests {
 
         assert!(truncated_tokens <= 5);
         assert!(truncated_tokens < original_tokens);
+    }
+
+    #[test]
+    fn truncation_never_fails_inside_a_character() {
+        let text = "\u{1F9D1}\u{200D}\u{1F680}\u{9F98}語".repeat(40);
+        for limit in 0..200 {
+            let truncated = AiClient::truncate_to_tokens(&text, limit, "gpt-4").unwrap();
+            assert!(text.starts_with(&truncated), "{limit}");
+            assert!(limit < 4 || !truncated.is_empty(), "{limit}");
+        }
     }
 
     #[test]

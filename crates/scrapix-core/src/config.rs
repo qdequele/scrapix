@@ -86,7 +86,7 @@ pub struct CrawlConfig {
 
     /// Indexing strategy: how documents are written to the target index.
     /// - `update`: add/update documents in the existing index (default)
-    /// - `replace`: index into a temporary index, then atomically swap on completion
+    /// - `replace`: same, then delete the documents of an earlier run whose pages are gone, on completion
     ///
     /// Also accepts the legacy field name `replace_index` (bool) for backward compatibility.
     #[serde(
@@ -104,7 +104,8 @@ pub enum IndexStrategy {
     /// Add/update documents in the existing index.
     #[default]
     Update,
-    /// Index into a temporary index, then atomically swap with the target on completion.
+    /// Write into the live index like `Update`, then, once the crawl completes,
+    /// delete the documents of an earlier run whose pages are gone.
     Replace,
 }
 

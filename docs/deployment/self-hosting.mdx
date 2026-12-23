@@ -197,10 +197,11 @@ engine can run as separate services behind Redpanda (Kafka) — `scrapix api`,
 
 - Run the API with `SCRAPIX_MODE=standalone` and your `SCRAPIX_ADMIN_KEY`;
   it owns the `DATABASE_URL` job store (the other services never touch it).
-- One API replica can keep SQLite on a persistent volume. **More than one
-  API replica needs a Postgres `DATABASE_URL`** (a dedicated database, see
-  [PostgreSQL](/infrastructure/postgresql)) — a SQLite file can't be shared
-  between replicas.
+- **Run a single API instance.** It keeps the running jobs and their
+  accounting in memory, so jobs stall with a second one, even on a shared
+  Postgres. The frontier and the workers scale out. SQLite on a persistent
+  volume is enough for the job store; a Postgres `DATABASE_URL` (a dedicated
+  database, see [PostgreSQL](/infrastructure/postgresql)) works too.
 - Give the frontier a `REDIS_URL` for durable state (required to run more
   than one frontier instance), and give each worker a stable
   `INSTANCE_ID`/`WORKER_ID`.

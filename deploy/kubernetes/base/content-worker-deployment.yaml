@@ -19,6 +19,8 @@ spec:
         app.kubernetes.io/component: worker
         app.kubernetes.io/part-of: scrapix
     spec:
+      # Above SHUTDOWN_TIMEOUT_SECS (75 s by default).
+      terminationGracePeriodSeconds: 90
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

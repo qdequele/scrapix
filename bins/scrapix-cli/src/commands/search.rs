@@ -2,7 +2,7 @@ use anyhow::Result;
 use colored::Colorize;
 
 use crate::client::ApiClient;
-use crate::output::print_json;
+use crate::output::{print_json, truncate};
 use crate::types::{SearchRequest, SearchResponse};
 
 #[allow(clippy::too_many_arguments)]
@@ -53,12 +53,7 @@ pub async fn handle_search(
                 println!("   {}", url.cyan());
             }
             if !snippet.is_empty() {
-                let truncated = if snippet.len() > 200 {
-                    format!("{}...", &snippet[..200])
-                } else {
-                    snippet.to_string()
-                };
-                println!("   {}", truncated.dimmed());
+                println!("   {}", truncate(snippet, 200).dimmed());
             }
             println!();
         }

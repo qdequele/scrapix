@@ -738,6 +738,30 @@ fn keeps_its_angle_brackets_on_purpose(page: &str) -> bool {
     })
 }
 
+/// Compare Markdown with what the legacy conversion gave. That one lost the
+/// indentation inside lists, the code in them included, and only saw the
+/// fences that start a line: with lists or such fences, the lines are
+/// compared without their spacing.
+fn assert_same_markdown(markdown: &str, legacy: &str, what: std::fmt::Arguments) {
+    let on_purpose = markdown.lines().any(|line| {
+        list_marker(line.trim()).is_some() || fence_at(line).is_some() != line.starts_with("```")
+    });
+    if !on_purpose {
+        assert_eq!(markdown, legacy, "{what}");
+        return;
+    }
+    let words = |text: &str| -> Vec<String> {
+        let lines = text.lines().map(|line| {
+            let spaced: Vec<&str> = line.split(' ').filter(|word| !word.is_empty()).collect();
+            spaced.join(" ").trim().to_string()
+        });
+        lines.filter(|line| !line.is_empty()).collect()
+    };
+    // A `#` in code is not a heading, whose spacing is fixed.
+    let unspaced = |text: &str| words(text).join("\n").replace("# ", "#");
+    assert_eq!(unspaced(markdown), unspaced(legacy), "{what}");
+}
+
 /// `page` with `‹` and `›` for the `<` and `>` of its text and attributes.
 fn without_angle_brackets(page: &str) -> String {
     let neutral = |text: &str| text.replace('<', "\u{2039}").replace('>', "\u{203A}");
@@ -828,25 +852,25 @@ fn public_entry_points_match_the_legacy_implementation() {
     let mut comparisons = 0usize;
     for (index, page) in pages.iter().enumerate() {
         let full = html_to_markdown(page);
-        assert_eq!(
-            full,
-            legacy::html_to_markdown(page),
-            "html_to_markdown: {}",
-            excerpt(page)
+        assert_same_markdown(
+            &full,
+            &legacy::html_to_markdown(page),
+            format_args!("html_to_markdown: {}", excerpt(page)),
         );
         let main = html_to_main_content_markdown(page);
-        assert_eq!(
-            main,
-            legacy::html_to_main_content_markdown(page),
-            "html_to_main_content_markdown: {}",
-            excerpt(page)
+        assert_same_markdown(
+            &main,
+            &legacy::html_to_main_content_markdown(page),
+            format_args!("html_to_main_content_markdown: {}", excerpt(page)),
         );
         for config in &configs {
-            assert_eq!(
-                html_to_markdown_with_config(page, config),
-                legacy::html_to_markdown_with_config(page, config),
-                "html_to_markdown_with_config({config:?}): {}",
-                excerpt(page)
+            assert_same_markdown(
+                &html_to_markdown_with_config(page, config),
+                &legacy::html_to_markdown_with_config(page, config),
+                format_args!(
+                    "html_to_markdown_with_config({config:?}): {}",
+                    excerpt(page)
+                ),
             );
         }
         comparisons += 2 + configs.len();
@@ -866,11 +890,13 @@ fn public_entry_points_match_the_legacy_implementation() {
                 excerpt(page)
             );
             for only_main_content in [false, true] {
-                assert_eq!(
-                    html_to_markdown_for_page(page, page_url, only_main_content),
-                    legacy::html_to_markdown_for_page(page, page_url, only_main_content),
-                    "html_to_markdown_for_page({page_url}, {only_main_content}): {}",
-                    excerpt(page)
+                assert_same_markdown(
+                    &html_to_markdown_for_page(page, page_url, only_main_content),
+                    &legacy::html_to_markdown_for_page(page, page_url, only_main_content),
+                    format_args!(
+                        "html_to_markdown_for_page({page_url}, {only_main_content}): {}",
+                        excerpt(page)
+                    ),
                 );
                 comparisons += 1;
             }
@@ -948,11 +974,10 @@ fn stages_match_the_legacy_implementation() {
             "strip_remaining_html: {}",
             excerpt(input)
         );
-        assert_eq!(
-            clean_markdown(input),
-            legacy::clean_markdown(input),
-            "clean_markdown: {}",
-            excerpt(input)
+        assert_same_markdown(
+            &clean_markdown(input),
+            &legacy::clean_markdown(input),
+            format_args!("clean_markdown: {}", excerpt(input)),
         );
         for base in &bases {
             assert_eq!(
