@@ -190,6 +190,59 @@ async fn keep_settings_still_makes_cleanup_fields_filterable() {
     );
 }
 
+/// The entries of the index that are objects are given back as they were, and
+/// the cleanup fields come before them: the first entry that matches wins.
+#[tokio::test]
+async fn keep_settings_preserves_granular_filterable_attributes() {
+    let genre = serde_json::json!({"attributePatterns": ["genre"]});
+    let all = serde_json::json!({
+        "attributePatterns": ["*"],
+        "features": {
+            "facetSearch": true,
+            "filter": {"equality": false, "comparison": true},
+            "added_later": [1]
+        }
+    });
+    let ms = existing_index(serde_json::json!(["domain", genre, "year", all])).await;
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/indexes/existing/settings/filterable-attributes$",
+        ))
+        .respond_with(task_accepted())
+        .expect(1)
+        .mount(&ms)
+        .await;
+
+    let storage = MeilisearchStorageBuilder::new(ms.uri(), "existing")
+        .api_key("masterKey")
+        .connect()
+        .unwrap();
+    assert!(
+        storage
+            .configure_index("existing", &Default::default(), Some(&keep_settings()))
+            .await
+    );
+
+    let requests = ms.received_requests().await.unwrap();
+    let put = requests
+        .iter()
+        .find(|r| r.method.as_str() == "PUT")
+        .expect("filterable attributes updated");
+    assert_eq!(put.headers["authorization"], "Bearer masterKey");
+    let body: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!([
+            "domain",
+            "_crawl_job_id",
+            "_crawl_scope",
+            genre,
+            "year",
+            all
+        ])
+    );
+}
+
 #[tokio::test]
 async fn permanently_refused_batch_is_rejected_not_retried() {
     let ms = MockServer::start().await;

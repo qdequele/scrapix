@@ -23,7 +23,7 @@ graph LR
 ### Step by Step
 
 1. **API Server** receives a crawl request with start URLs and configuration
-2. **Frontier Service** deduplicates URLs using bloom filters and SimHash/MinHash, assigns priorities, and dispatches URLs in batches partitioned by domain
+2. **Frontier Service** admits each URL once per job (exact match, in Redis or in memory), assigns priorities, and dispatches URLs in batches partitioned by domain
 3. **Crawler Workers** fetch pages via HTTP (or headless browser for JS-rendered sites), extract links, and publish the raw HTML
 4. **Content Workers** parse HTML, extract content using readability algorithms, convert to markdown, extract structured data (JSON-LD, microdata), and index documents to Meilisearch
 5. Discovered links flow back to the Frontier for deduplication and scheduling
@@ -32,7 +32,7 @@ graph LR
 
 | Service | Binary | Purpose | Stateful? |
 |---------|--------|---------|-----------|
-| API Server | `scrapix api` | REST API, WebSocket, job management | No (job accounting persists to the engine's own database) |
+| API Server | `scrapix api` | REST API, WebSocket, job management | Yes: a single instance. It keeps the running jobs in memory (saved to the engine's own database for a restart), see [Scaling](/operations/scaling#which-service-to-scale) |
 | Frontier | `scrapix frontier` | URL deduplication, priority scheduling, rate limiting, politeness | `FrontierStore`: Redis in production (`REDIS_URL`), in-memory for tests and `scrapix all` |
 | Crawler | `scrapix crawler` | HTTP fetching, link extraction, robots.txt | No (robots.txt and DNS caches are in-process; `REDIS_URL` shares incremental-crawl headers) |
 | Content | `scrapix content` | HTML parsing, extraction, Meilisearch indexing | No (`REDIS_URL` records the accepted pages for incremental crawls) |
@@ -75,9 +75,13 @@ lease rather than the frontier being a single-writer bottleneck. Without
   frontier to survive a Redis restart.
 - Job controls (`scrapix.jobs.status`) are published in request order by one
   task; each service reads them in its own consumer group named from
-  `INSTANCE_ID` / `WORKER_ID`, which must be stable per instance. A lost
-  Cancel/Finish/Pause is re-published on the job's next pipeline event; a
-  lost Resume after `RESUME_HEAL_AFTER_SECS` (60 s) of silence.
+  `INSTANCE_ID` / `WORKER_ID`, which must be stable per instance. A Cancel
+  or Finish that could not be sent is sent again every 10 s until it passes,
+  and those of the crawls that ended in the last 24 h (at most 1,000) are sent
+  again when the API starts. A Cancel, Finish or Pause that a service missed is
+  re-published on the job's next pipeline event (the frontier reports a job
+  it still holds at least every 6 h, so there is one); a lost Resume after
+  `RESUME_HEAL_AFTER_SECS` (60 s) of silence.
 - The browser renderer checks the requested URL and the URL it finally
   landed on (redirects) against the SSRF rules. The requests a page makes are
   intercepted (CDP `Fetch`), and every connection of the browser, WebSockets,
@@ -146,10 +150,10 @@ scrapix content --brokers kafka:9092 --meilisearch-url http://meilisearch:7700
 
 ## Near-Duplicate Detection
 
-The frontier uses dual locality-sensitive hashing to avoid crawling near-duplicate pages:
+With `ENABLE_DEDUP=true` (off by default), the content worker does not index a page whose content nearly duplicates another page of the same job and index. The page is still fetched: only its content tells. It uses one of two locality-sensitive hashes:
 
-- **SimHash:** 64-bit fingerprints, Hamming distance threshold of ~10 bits for quick similarity checks
-- **MinHash:** 128 hash functions, Jaccard similarity threshold of ~0.8 for accurate duplicate detection
+- **SimHash** (default): 64-bit fingerprints, duplicates when at most `DEDUP_SIMHASH_THRESHOLD` bits differ (default `3`). Thresholds up to `7` use an index; above, each page is compared with every fingerprint of its job, which is slow on large crawls
+- **MinHash** (`DEDUP_USE_SIMHASH=false`): 128 hash functions, duplicates from an estimated Jaccard similarity of `DEDUP_MINHASH_THRESHOLD` (default `0.85`)
 
 ## Storage Backends
 

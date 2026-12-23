@@ -42,7 +42,7 @@ Create an asynchronous crawl job. Returns immediately with a job ID that you can
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `start_urls` | string[] | Yes | Seed URLs to begin crawling from |
+| `start_urls` | string[] | Yes | Seed URLs to begin crawling from, at most 10,000. For more, list them in a sitemap (`sitemap.urls`) or split the crawl |
 | `index_uid` | string | No | Meilisearch index to write documents to. Defaults to a name derived from the first start URL (`https://docs.example.com/guides` → `docs-example-com-guides`) |
 | `source` | string | No | Source identifier for multi-tenant indexing (defaults to domain) |
 | `max_depth` | integer | No | Maximum link depth from seed URLs |
@@ -62,6 +62,7 @@ job that fails (or completes empty) later:
 | Case | Response |
 |------|----------|
 | A start URL that is not an absolute `http`/`https` URL with a host | `400 validation_error` (`start_urls[<i>]: ...`) |
+| More than 10,000 start URLs | `400 validation_error` (`start_urls: ...`) |
 | An `index_uid` that is not 1 to 511 characters among `a-z`, `A-Z`, `0-9`, `-`, `_` | `400 validation_error` (`index_uid: ...`) |
 | `features.ai_summary` / `features.ai_extraction` enabled on a standalone server without an AI provider (a hosted crawl is accepted: a team without AI gets its pages indexed without enrichment, with a job warning) | `503 service_unavailable` |
 | `"crawler_type": "browser"` when the crawlers have no browser (`crawl_browser_available: false` in [`GET /health/services`](/api-reference/diagnostics)) | `503 render_js_unavailable` |
@@ -88,6 +89,9 @@ worker-level setting) or `proxy` combined with `"crawler_type": "browser"`.
 It's empty when nothing needed a warning. The same field also appears on
 `GET /job/{id}/status`, accumulating any warnings workers raise while the job
 runs.
+
+A request that passed these checks creates the crawl even if the client
+disconnects before the response: find it in `GET /jobs` before sending it again.
 
 ### Billing Tier Limits
 

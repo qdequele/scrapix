@@ -38,6 +38,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 use siphasher::sip::SipHasher13;
@@ -336,18 +337,130 @@ impl Default for NearDuplicateConfig {
     }
 }
 
+/// Highest SimHash threshold served by the block index. Above it the blocks
+/// are under 8 bits wide and hold too many fingerprints each to be worth it:
+/// the fingerprints are compared one by one.
+const MAX_INDEXED_THRESHOLD: u32 = 7;
+
+/// The SimHash fingerprints of one namespace, indexed to find those within a
+/// Hamming distance.
+///
+/// A fingerprint is cut in `threshold + 1` blocks of bits. Two fingerprints
+/// at most `threshold` bits apart have at least one block in common, so only
+/// the ones sharing a block with the one looked for are compared with it.
+#[derive(Default)]
+struct SimHashIndex {
+    by_url: HashMap<Arc<str>, u64>,
+    /// The URLs of each fingerprint (zero, i.e. no token, left out)
+    urls: HashMap<u64, HashSet<Arc<str>>>,
+    /// One map per block: block value -> fingerprints having it (empty above
+    /// `MAX_INDEXED_THRESHOLD`)
+    blocks: Vec<HashMap<u64, HashSet<u64>>>,
+}
+
+impl SimHashIndex {
+    fn new(threshold: u32) -> Self {
+        let blocks = if threshold <= MAX_INDEXED_THRESHOLD {
+            vec![HashMap::new(); threshold as usize + 1]
+        } else {
+            Vec::new()
+        };
+        Self {
+            blocks,
+            ..Self::default()
+        }
+    }
+
+    /// The bits of block `i` of `count`.
+    fn block(hash: u64, i: usize, count: usize) -> u64 {
+        let (start, end) = (i * 64 / count, (i + 1) * 64 / count);
+        let width = end - start;
+        (hash >> start) & (u64::MAX >> (64 - width))
+    }
+
+    /// A URL other than `url` whose fingerprint is at most `threshold` bits
+    /// from `hash`.
+    fn find(&self, url: &str, hash: u64, threshold: u32) -> Option<(String, u32)> {
+        let near = |stored: &u64| {
+            let distance = SimHash::hamming_distance(hash, *stored);
+            if distance > threshold {
+                return None;
+            }
+            let other = self.urls.get(stored)?.iter().find(|u| &***u != url)?;
+            Some((other.to_string(), distance))
+        };
+        if self.blocks.is_empty() {
+            return self.urls.keys().find_map(near);
+        }
+        self.blocks.iter().enumerate().find_map(|(i, block)| {
+            block
+                .get(&Self::block(hash, i, self.blocks.len()))?
+                .iter()
+                .find_map(near)
+        })
+    }
+
+    fn insert(&mut self, url: &str, hash: u64) {
+        let url: Arc<str> = url.into();
+        if let Some(old) = self.by_url.insert(url.clone(), hash) {
+            self.unlink(&url, old);
+        }
+        if hash == 0 {
+            return;
+        }
+        self.urls.entry(hash).or_default().insert(url);
+        let count = self.blocks.len();
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            block
+                .entry(Self::block(hash, i, count))
+                .or_default()
+                .insert(hash);
+        }
+    }
+
+    /// Forget that `url` had the fingerprint `hash`.
+    fn unlink(&mut self, url: &str, hash: u64) {
+        let Some(urls) = self.urls.get_mut(&hash) else {
+            return;
+        };
+        urls.remove(url);
+        if !urls.is_empty() {
+            return;
+        }
+        self.urls.remove(&hash);
+        let count = self.blocks.len();
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            let value = Self::block(hash, i, count);
+            if let Some(hashes) = block.get_mut(&value) {
+                hashes.remove(&hash);
+                if hashes.is_empty() {
+                    block.remove(&value);
+                }
+            }
+        }
+    }
+}
+
 /// Fingerprints of one namespace (typically one Meilisearch index).
 ///
 /// Entries are keyed by URL so a recrawl of a page replaces its previous
 /// fingerprint instead of being flagged as a duplicate of itself.
-#[derive(Default)]
 struct Namespace {
-    /// SimHash fingerprints: url -> hash
-    simhashes: HashMap<String, u64>,
+    simhashes: SimHashIndex,
     /// MinHash signatures: url -> signature
     signatures: HashMap<String, Vec<u64>>,
     /// MinHash LSH buckets (one map per band): band_hash -> urls
     bands: Vec<HashMap<u64, HashSet<String>>>,
+}
+
+impl Namespace {
+    fn new(config: &NearDuplicateConfig) -> Self {
+        Self {
+            simhashes: SimHashIndex::new(config.simhash_threshold),
+            signatures: HashMap::new(),
+            bands: Vec::new(),
+        }
+    }
 }
 
 /// Near-duplicate detector using LSH (Locality-Sensitive Hashing)
@@ -410,13 +523,11 @@ impl NearDuplicateDetector {
     /// recorded), `None` otherwise. The page's own previous fingerprint
     /// (same URL) is ignored and replaced.
     pub fn check_and_insert(&self, namespace: &str, url: &str, content: &str) -> Option<String> {
-        let mut stats = self.stats.write();
-        stats.documents_checked += 1;
-
+        // Hashing is the slow part: it is done before any lock is taken.
         let found = if self.config.use_simhash {
             let hash = self.simhash.hash(content);
             let mut namespaces = self.namespaces.write();
-            let ns = namespaces.entry(namespace.to_string()).or_default();
+            let ns = self.namespace(&mut namespaces, namespace);
             match self.find_similar_simhash(ns, url, hash) {
                 Some((dup, distance)) => Some((dup, 1.0 - (distance as f64 / 64.0))),
                 None => {
@@ -427,7 +538,7 @@ impl NearDuplicateDetector {
         } else {
             let signature = self.minhash.signature(content);
             let mut namespaces = self.namespaces.write();
-            let ns = namespaces.entry(namespace.to_string()).or_default();
+            let ns = self.namespace(&mut namespaces, namespace);
             match self.find_similar_minhash(ns, url, &signature) {
                 Some(found) => Some(found),
                 None => {
@@ -437,6 +548,8 @@ impl NearDuplicateDetector {
             }
         };
 
+        let mut stats = self.stats.write();
+        stats.documents_checked += 1;
         match found {
             Some((dup_url, similarity)) => {
                 stats.duplicates_found += 1;
@@ -461,28 +574,32 @@ impl NearDuplicateDetector {
     /// Check if content is a near-duplicate in the default namespace
     /// (without recording it)
     pub fn is_near_duplicate(&self, url: &str, content: &str) -> bool {
-        let namespaces = self.namespaces.read();
-        let Some(ns) = namespaces.get(DEFAULT_NAMESPACE) else {
-            return false;
-        };
         if self.config.use_simhash {
             let hash = self.simhash.hash(content);
-            self.find_similar_simhash(ns, url, hash).is_some()
+            let namespaces = self.namespaces.read();
+            namespaces
+                .get(DEFAULT_NAMESPACE)
+                .is_some_and(|ns| self.find_similar_simhash(ns, url, hash).is_some())
         } else {
             let signature = self.minhash.signature(content);
-            self.find_similar_minhash(ns, url, &signature).is_some()
+            let namespaces = self.namespaces.read();
+            namespaces
+                .get(DEFAULT_NAMESPACE)
+                .is_some_and(|ns| self.find_similar_minhash(ns, url, &signature).is_some())
         }
     }
 
     /// Record content in the default namespace without checking for duplicates
     pub fn add(&self, url: &str, content: &str) {
-        let mut namespaces = self.namespaces.write();
-        let ns = namespaces.entry(DEFAULT_NAMESPACE.to_string()).or_default();
         if self.config.use_simhash {
             let hash = self.simhash.hash(content);
+            let mut namespaces = self.namespaces.write();
+            let ns = self.namespace(&mut namespaces, DEFAULT_NAMESPACE);
             self.insert_simhash(ns, url, hash);
         } else {
             let signature = self.minhash.signature(content);
+            let mut namespaces = self.namespaces.write();
+            let ns = self.namespace(&mut namespaces, DEFAULT_NAMESPACE);
             self.insert_minhash(ns, url, signature);
         }
     }
@@ -514,6 +631,16 @@ impl NearDuplicateDetector {
         *self.stats.write() = NearDuplicateStats::default();
     }
 
+    fn namespace<'a>(
+        &self,
+        namespaces: &'a mut HashMap<String, Namespace>,
+        name: &str,
+    ) -> &'a mut Namespace {
+        namespaces
+            .entry(name.to_string())
+            .or_insert_with(|| Namespace::new(&self.config))
+    }
+
     /// Whether a new (not replacing) fingerprint may be stored.
     fn has_capacity(&self) -> bool {
         self.fingerprint_count.load(Ordering::Relaxed) < self.config.max_fingerprints as u64
@@ -528,31 +655,17 @@ impl NearDuplicateDetector {
             return None;
         }
 
-        // Brute force over the namespace: bucketing by top bits can miss
-        // near-duplicates whose top bits differ.
-        for (stored_url, stored_hash) in &ns.simhashes {
-            if stored_url == url || *stored_hash == 0 {
-                continue;
-            }
-            let distance = SimHash::hamming_distance(hash, *stored_hash);
-            if distance <= self.config.simhash_threshold {
-                return Some((stored_url.clone(), distance));
-            }
-        }
-
-        None
+        ns.simhashes.find(url, hash, self.config.simhash_threshold)
     }
 
     fn insert_simhash(&self, ns: &mut Namespace, url: &str, hash: u64) {
-        if let Some(existing) = ns.simhashes.get_mut(url) {
-            *existing = hash;
-            return;
+        if !ns.simhashes.by_url.contains_key(url) {
+            if !self.has_capacity() {
+                return;
+            }
+            self.fingerprint_count.fetch_add(1, Ordering::Relaxed);
         }
-        if !self.has_capacity() {
-            return;
-        }
-        ns.simhashes.insert(url.to_string(), hash);
-        self.fingerprint_count.fetch_add(1, Ordering::Relaxed);
+        ns.simhashes.insert(url, hash);
     }
 
     // MinHash-based detection with LSH
@@ -636,128 +749,78 @@ impl NearDuplicateDetector {
     }
 }
 
-/// Cluster of near-duplicate documents
-#[derive(Debug, Clone)]
-pub struct DuplicateCluster {
-    /// Representative URL (canonical)
-    pub canonical_url: String,
-    /// All URLs in this cluster
-    pub urls: Vec<String>,
-    /// SimHash of the canonical document
-    pub simhash: u64,
-    /// Average pairwise similarity
-    pub avg_similarity: f64,
-}
-
-/// Batch near-duplicate clustering
-pub struct DuplicateClusterer {
-    simhash: SimHash,
-    threshold: u32,
-}
-
-impl DuplicateClusterer {
-    /// Create a new clusterer
-    pub fn new(threshold: u32) -> Self {
-        Self {
-            simhash: SimHash::new(),
-            threshold,
-        }
-    }
-
-    /// Cluster a batch of documents
-    pub fn cluster(&self, documents: Vec<(String, String)>) -> Vec<DuplicateCluster> {
-        // Compute SimHashes
-        let hashes: Vec<(String, u64)> = documents
-            .iter()
-            .map(|(url, content)| (url.clone(), self.simhash.hash(content)))
-            .collect();
-
-        // Union-find for clustering
-        let n = hashes.len();
-        let mut parent: Vec<usize> = (0..n).collect();
-        let mut rank: Vec<usize> = vec![0; n];
-
-        fn find(parent: &mut [usize], i: usize) -> usize {
-            if parent[i] != i {
-                parent[i] = find(parent, parent[i]);
-            }
-            parent[i]
-        }
-
-        fn union(parent: &mut [usize], rank: &mut [usize], i: usize, j: usize) {
-            let pi = find(parent, i);
-            let pj = find(parent, j);
-            if pi != pj {
-                if rank[pi] < rank[pj] {
-                    parent[pi] = pj;
-                } else if rank[pi] > rank[pj] {
-                    parent[pj] = pi;
-                } else {
-                    parent[pj] = pi;
-                    rank[pi] += 1;
-                }
-            }
-        }
-
-        // Find similar pairs
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let distance = SimHash::hamming_distance(hashes[i].1, hashes[j].1);
-                if distance <= self.threshold {
-                    union(&mut parent, &mut rank, i, j);
-                }
-            }
-        }
-
-        // Group by cluster
-        let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
-        for i in 0..n {
-            let root = find(&mut parent, i);
-            clusters.entry(root).or_default().push(i);
-        }
-
-        // Build result
-        clusters
-            .into_iter()
-            .map(|(root, members)| {
-                let urls: Vec<String> = members.iter().map(|&i| hashes[i].0.clone()).collect();
-                let canonical_url = urls[0].clone();
-                let simhash = hashes[root].1;
-
-                // Calculate average similarity
-                let mut total_similarity = 0.0;
-                let mut pairs = 0;
-                for i in 0..members.len() {
-                    for j in (i + 1)..members.len() {
-                        let dist =
-                            SimHash::hamming_distance(hashes[members[i]].1, hashes[members[j]].1);
-                        total_similarity += 1.0 - (dist as f64 / 64.0);
-                        pairs += 1;
-                    }
-                }
-                let avg_similarity = if pairs > 0 {
-                    total_similarity / pairs as f64
-                } else {
-                    1.0
-                };
-
-                DuplicateCluster {
-                    canonical_url,
-                    urls,
-                    simhash,
-                    avg_similarity,
-                }
-            })
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// ~500 words of text for namespace / recrawl tests.
     const LONG_TEXT: &str = "alpha data bravo charlie delta echo foxtrot golf hotel data india juliet kilo lima mike november oscar data papa quebec romeo sierra tango uniform victor data whiskey xray yankee zulu crawler index search data engine document frontier worker content parser markdown data language schema metadata block heading anchor summary data extraction token vector alpha bravo charlie delta data echo foxtrot golf hotel india juliet kilo data lima mike november oscar papa quebec romeo data sierra tango uniform victor whiskey xray yankee data zulu crawler index search engine document frontier data worker content parser markdown language schema metadata data block heading anchor summary extraction token vector data alpha bravo charlie delta echo foxtrot golf data hotel india juliet kilo lima mike november data oscar papa quebec romeo sierra tango uniform data victor whiskey xray yankee zulu crawler index data search engine document frontier worker content parser data markdown language schema metadata block heading anchor data summary extraction token vector alpha bravo charlie data delta echo foxtrot golf hotel india juliet data kilo lima mike november oscar papa quebec data romeo sierra tango uniform victor whiskey xray data yankee zulu crawler index search engine document data frontier worker content parser markdown language schema data metadata block heading anchor summary extraction token data vector alpha bravo charlie delta echo foxtrot data golf hotel india juliet kilo lima mike data november oscar papa quebec romeo sierra tango data uniform victor whiskey xray yankee zulu crawler data index search engine document frontier worker content data parser markdown language schema metadata block heading data anchor summary extraction token vector alpha bravo data charlie delta echo foxtrot golf hotel india data juliet kilo lima mike november oscar papa data quebec romeo sierra tango uniform victor whiskey data xray yankee zulu crawler index search engine data document frontier worker content parser markdown language data schema metadata block heading anchor summary extraction data token vector alpha bravo charlie delta echo data foxtrot golf hotel india juliet kilo lima data mike november oscar papa quebec romeo sierra data tango uniform victor whiskey xray yankee zulu data crawler index search engine document frontier worker data content parser markdown language schema metadata block data heading anchor summary extraction token vector alpha data bravo charlie delta echo foxtrot golf hotel data india juliet kilo lima mike november oscar data papa quebec romeo sierra tango uniform victor data whiskey xray yankee zulu crawler index search data engine document frontier worker content parser markdown data language schema metadata block heading anchor summary data extraction token vector alpha bravo charlie delta data echo foxtrot golf hotel india juliet kilo data lima mike november oscar papa quebec romeo data sierra tango uniform victor whiskey xray yankee data zulu crawler index search engine document frontier data worker content parser markdown language schema metadata data block heading anchor summary extraction token vector data alpha bravo charlie delta echo foxtrot golf data hotel india juliet kilo lima mike november data oscar papa";
+
+    /// The index finds a neighbour exactly when comparing with every stored
+    /// fingerprint does, for thresholds with and without blocks.
+    #[test]
+    fn simhash_index_matches_a_full_scan() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for threshold in [0, 3, 7, 12] {
+            let mut index = SimHashIndex::new(threshold);
+            let stored: Vec<u64> = (0..200).map(|_| random()).collect();
+            for (i, hash) in stored.iter().enumerate() {
+                index.insert(&format!("u{i}"), *hash);
+            }
+            for i in 0..2000 {
+                // A stored fingerprint with 0 to 15 bits flipped.
+                let mut hash = stored[i % stored.len()];
+                for _ in 0..i % 16 {
+                    hash ^= 1 << (random() % 64);
+                }
+                let expected = stored
+                    .iter()
+                    .any(|s| SimHash::hamming_distance(hash, *s) <= threshold);
+                let found = index.find("new", hash, threshold);
+                assert_eq!(found.is_some(), expected, "threshold {threshold}");
+                if let Some((url, distance)) = found {
+                    let of = stored[url[1..].parse::<usize>().unwrap()];
+                    assert_eq!(SimHash::hamming_distance(hash, of), distance);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replaced_simhash_leaves_the_index() {
+        let mut index = SimHashIndex::new(3);
+        index.insert("a", 0xff);
+        assert_eq!(index.find("a", 0xff, 3), None, "its own fingerprint");
+        assert_eq!(index.find("b", 0xfe, 3), Some(("a".to_string(), 1)));
+        index.insert("a", !0xff);
+        assert_eq!(index.find("b", 0xfe, 3), None);
+        assert_eq!(index.urls.len(), 1);
+        assert!(index.blocks.iter().all(|b| b.len() == 1));
+    }
+
+    /// Unique fingerprints are not compared with each other: with 200 000
+    /// of them a full scan per insert would take minutes.
+    #[test]
+    fn many_unique_simhashes_are_checked_quickly() {
+        let mut index = SimHashIndex::new(3);
+        let started = std::time::Instant::now();
+        let mut hash = 1u64;
+        for i in 0..200_000 {
+            hash = hash.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            let mixed = hash ^ (hash >> 32);
+            let url = i.to_string();
+            if index.find(&url, mixed, 3).is_none() {
+                index.insert(&url, mixed);
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
 
     #[test]
     fn same_url_recrawl_is_not_a_duplicate() {
@@ -1012,25 +1075,5 @@ mod tests {
         let hash_cats = simhash.hash("cats");
         let hash_dogs = simhash.hash("dogs");
         assert_ne!(hash_cats, hash_dogs);
-    }
-
-    #[test]
-    fn test_duplicate_clusterer() {
-        let clusterer = DuplicateClusterer::new(5);
-
-        let documents = vec![
-            ("url1".to_string(), "The quick brown fox jumps".to_string()),
-            ("url2".to_string(), "The quick brown fox leaps".to_string()),
-            (
-                "url3".to_string(),
-                "Completely different content".to_string(),
-            ),
-            ("url4".to_string(), "Another different document".to_string()),
-        ];
-
-        let clusters = clusterer.cluster(documents);
-
-        // Should have at least 2 clusters (similar docs grouped, different docs separate)
-        assert!(clusters.len() >= 2);
     }
 }

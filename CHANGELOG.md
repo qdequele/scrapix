@@ -18,6 +18,10 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   answered. **Upgrade note:** create the topic with the limits of
   `scrapix.pages.raw` before upgrading (without it those pages go around on
   the raw topic), and let it empty before going back to an older version.
+- Hosted: a console session can open `/ws`, `/ws/job/{id}` and
+  `/job/{id}/events` by naming its project in the query (`?project_id=`,
+  optionally `?account_id=`). CORS also allows the `X-Project-Id` and
+  `X-Account-Id` headers.
 
 ### Changed
 
@@ -136,12 +140,38 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   production overlay builds again. **Upgrade note:** delete the old
   `init-kafka-topics` job, autoscaler and disruption budgets first; the
   commands are in the Kubernetes guide.
+- A crawl accepts at most 10,000 `start_urls`; more is a `400
+  validation_error`. List more pages in a sitemap (`sitemap.urls`) or split
+  the crawl.
+- The start URLs of a crawl are published 32 at a time instead of one by one,
+  so a crawl with many of them is created faster.
+- `scrapix_frontier_admissions_total{result}` tells refusals apart:
+  `over_depth`, `over_max_pages`, `queue_full`, `job_not_running` and
+  `recrawl_skipped` are new values. `duplicate` now counts only real
+  duplicates, so it is lower than before.
+- Content worker: near-duplicate detection (`ENABLE_DEDUP`) with SimHash uses
+  an index for thresholds up to 7 instead of comparing each page with every
+  other page of the job.
+- `scrapix k8s` commands follow the new StatefulSets, and `scrapix k8s status`
+  lists them.
 
 ### Removed
 
 - **Usage events no longer carry `credits`** (the pre-v2 price of the
   contract v2 transition release) and `legacy_credits.rs` is gone: the Lab
   prices the raw units.
+- The unused bloom-filter deduplication, priority queue, partitioner and
+  duplicate clusterer of the `scrapix-frontier` crate, and the `bloomfilter`
+  dependency. `BLOOM_CAPACITY` and `BLOOM_FP_RATE` are still accepted and
+  ignored.
+- The unused WebDriver renderer of the `scrapix-crawler` crate, its
+  `browser-webdriver` feature and the `fantoccini` dependency.
+- CLI commands `whoami`, `engines`, `engine`, `api-keys`, `api-key` and
+  `billing`: they could not work with an API key. They now point to the
+  console, https://lab.meilisearch.com. `scrapix login` and `scrapix status`
+  no longer show credits or the tier.
+- The ignored `BLOOM_CAPACITY` and `BLOOM_FP_RATE` settings from the
+  Kubernetes manifests.
 
 ### Fixed
 
@@ -224,6 +254,94 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   pages and follows their links, `k8s logs`, `scale` and `restart` find the
   deployments of the manifests, and `search` no longer panics on a long result
   with non-Latin text.
+- A job's `warnings` are stored with the job and survive an API restart, and
+  `GET /job/{id}/status` also lists the warnings about config fields that the
+  creation response returned.
+- A client that disconnects during `POST /crawl` no longer leaves a crawl with
+  part of its start URLs, which stayed running until the stall timeout.
+- A crawl paused while the job store failed to write its status no longer
+  resumes by itself after an API restart.
+- The end of a crawl is sent to the pipeline again until it is delivered, and
+  again at API startup for crawls that
+  ended in the last 24 hours (at most 1,000), so the frontier no longer keeps
+  the state of a finished crawl after a Kafka outage or an API crash.
+- Page events are written to ClickHouse every 5 seconds and at shutdown, so
+  the event history of a job no longer loses its last pages at a restart.
+- `POST /map` answers `502 fetch_error` (or `504 timeout`) and is not charged
+  when the site has no sitemap and its start page cannot be fetched, instead
+  of a successful map of one link.
+- `POST /batch/scrape` refuses the whole batch when `mobile`, `actions` or the
+  `screenshot` format need a browser the server or the plan does not have, as
+  it did for `render_js`.
+- A format listed twice in `formats` counts once in `feature_pages`.
+- `exclude_selectors` no longer removes another element of the page that has
+  the same markup as the excluded one.
+- Frontier: a crawl cancelled or paused right after its creation stays
+  cancelled or paused; its first URLs could start it again.
+- Frontier: when a paused site with a large queue becomes available again, its
+  URLs are made ready in bounded steps instead of one long call that blocked
+  Redis for every crawl.
+- Frontier: `IDLE_EXIT_MINUTES` no longer stops a frontier that still has a
+  pending, running or paused job.
+- Frontier: a job that discards URLs because its queue is full
+  (`MAX_PENDING_PER_JOB`) now gets a warning, and the frontier logs it.
+- Frontier: with `ENABLE_RECRAWL`, a new crawl of a recently crawled site no
+  longer stalls. The history is kept per project, Meilisearch and index, and
+  start URLs, retries and the pages of a job that replaces its index are never
+  skipped.
+- Frontier: a job whose stop message was lost is reported again every 6 hours,
+  so the API sends the message again and its state is released.
+- Frontier without `REDIS_URL`, and `scrapix all`: the memory of finished
+  jobs, old leases and idle domains is freed.
+- Frontier: with `ENABLE_LINKGRAPH`, computing the page scores no longer
+  blocks URL admission.
+- **A robots.txt that cannot be read no longer drops a site's rules for an
+  hour.** The crawler tries again once (except after a timeout), then applies
+  the last rules it read in the past 24 hours; without any, every URL is
+  allowed, as before. It asks for the file again after a minute,
+  and the pages of a running crawl do not wait for that request.
+- **Incremental crawls no longer miss pages below a page with more than 1,000
+  links.** Only 1,000 links of a page are remembered, so a page that reached
+  that number is now fetched in full at every crawl.
+- **Crawled PDFs and office documents report their real size** in
+  `page_crawled` events, job statistics, metrics and analytics, instead of the
+  size of their base64 form (a third larger).
+- **`BROWSER_TIMEOUT` applies to pages rendered in Chrome**, below and above
+  30 seconds. Loading a page always took up to 30 seconds before, whatever the
+  setting.
+- **A browser render ends at its timeout even when the browser does not
+  answer.** The time to open the tab counts, and the answer no longer waits
+  for the tab to close.
+- Crawls with `keep_settings` or the `replace` strategy work on an index whose
+  `filterableAttributes` contain objects (`attributePatterns`, `features`).
+  The objects are kept as they are, and `_crawl_job_id` and `_crawl_scope` are
+  added before them.
+- An AI provider that never answers no longer blocks a call without limit: an
+  attempt is cut after 11 minutes and asked again, and a call takes at most 22
+  minutes, retries included. A call waiting to try again no longer holds one
+  of the concurrent AI requests.
+- OCR of a PDF continues when one page cannot be rendered: only that page is
+  reported in `pages_failed`. A very large page is rendered at a lower
+  resolution instead of failing.
+- **`scrapix all` stops when one of its services stops.** It exits with an
+  error that names the frontier, crawler or content service, instead of
+  staying healthy and accepting crawls that nothing processes. Run it under
+  something that restarts it.
+- **Kubernetes: a crawl survives the loss of a pod.** Dragonfly, which holds
+  the frontier's queue, is a StatefulSet with a volume, a snapshot every 5
+  minutes and a pinned version. The frontier and the workers are StatefulSets
+  whose pod name is their `INSTANCE_ID` / `WORKER_ID`. Upgrading a cluster:
+  delete the old Deployments first, see `docs/deployment/kubernetes.mdx`.
+- **Kubernetes (Scaleway overlay): the frontier is no longer scaled to zero**
+  while URLs wait in Redis, and a single waiting URL is enough to start a
+  crawler.
+- The production Kubernetes overlay uses released images. The release script
+  writes their tag, and CI checks it.
+- `scrapix search` prints the number of results and the search time, and fills
+  them in its `--json` output.
+- TypeScript SDK: the timeout and the abort signal also cover the response
+  body, so a response that stalls after its headers no longer hangs (published
+  with the SDK's own next release).
 
 ### Security
 
@@ -269,6 +387,13 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   fails with `action_error`.
 - Webhooks waiting for a slow endpoint, and sites with many nested sitemaps,
   take a bounded amount of memory.
+- Hosted: a WebSocket or event stream opened with a session cookie must come
+  from an allowed origin (the built-in ones and `CORS_ORIGINS`), else `403
+  forbidden`.
+- The analytics pipes and `/job/{id}/events/history` no longer return
+  ClickHouse's own error text; it is only logged.
+- The Gemini API key is sent in a header instead of the request URL, so it no
+  longer appears in logs or OCR warnings when a request fails.
 
 ## [0.7.1] - 2026-12-10
 

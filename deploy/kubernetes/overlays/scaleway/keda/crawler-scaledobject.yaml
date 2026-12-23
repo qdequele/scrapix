@@ -13,6 +13,7 @@ metadata:
     app.kubernetes.io/part-of: scrapix
 spec:
   scaleTargetRef:
+    kind: StatefulSet
     name: scrapix-worker-crawler
   pollingInterval: 10
   cooldownPeriod: 300
@@ -41,5 +42,6 @@ spec:
         consumerGroup: scrapix-crawlers
         topic: scrapix.urls.processing
         lagThreshold: "100"
-        activationLagThreshold: "1"
+        # Active above it: one URL is enough to need a worker.
+        activationLagThreshold: "0"
         offsetResetPolicy: earliest

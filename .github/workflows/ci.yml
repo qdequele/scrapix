@@ -37,9 +37,10 @@ env:
   RUSTFLAGS: -Dwarnings
 
 jobs:
-  # The release invariant: Cargo.toml, Cargo.lock and the contract versions
+  # The release invariant: Cargo.toml, Cargo.lock, the contract versions
   # (contracts/openapi.json, contracts/openapi.engine.json,
-  # bins/scrapix-api/src/openapi.rs) agree. Fails in seconds and names the file.
+  # bins/scrapix-api/src/openapi.rs) and the image tags of
+  # deploy/kubernetes/overlays/prod agree. Fails in seconds and names the file.
   version-sync:
     name: Version sync
     runs-on: ubuntu-latest

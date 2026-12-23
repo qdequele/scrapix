@@ -152,6 +152,11 @@ Tesseract (`tesseract-ocr`). Without PDFium, PDF OCR reports
 `pages_failed` with a warning and the document keeps its native content;
 image OCR (uploads) does not need PDFium.
 
+Pages are rendered at `OCR_RENDER_DPI`, or lower for a page so large that its
+image would take more than 128 MiB of memory. A page that cannot be rendered
+is reported in `pages_failed` with a warning, and the other pages are still
+read.
+
 Why PDFium: best render quality and speed of the candidates, BSD-licensed
 (MuPDF is AGPL), no process spawn per page (unlike a poppler `pdftoppm`
 shell-out), and it is what pdf-inspector itself renders with.

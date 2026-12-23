@@ -35,6 +35,9 @@ scrapix all \
 | `--database-url` | `DATABASE_URL` | — | PostgreSQL for auth |
 | `-v, --verbose` | — | `false` | Verbose logging |
 
+When one of the services stops, the whole process exits with an error that
+names it, so run it under something that restarts it.
+
 ### `scrapix api`
 
 Run the API server only (distributed mode).
@@ -83,6 +86,11 @@ The commands below call the API, or run on your machine. They all take:
 They exit with `0` on success, `2` when the API refuses the API key or the
 command line is wrong, `3` when the request or the configuration is invalid,
 and `1` on any other failure, a failed crawl included.
+
+`scrapix login` stores an API key for the commands below, `scrapix status`
+shows the stored settings and `scrapix logout` clears them. The team, the API
+keys, the billing and the Meilisearch instances of a hosted account are in the
+[console](https://lab.meilisearch.com).
 
 ## Crawl Management
 

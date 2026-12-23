@@ -309,18 +309,13 @@ pub(crate) async fn start_batch(
     batch: ParsedBatch,
 ) -> Result<BatchScrapeResponse, ApiError> {
     crate::require_ai_provider(state, account_ctx.as_ref(), batch.sample.ai.as_ref()).await?;
-    if batch.sample.render_js && state.browser_renderer.is_none() {
-        return Err(ApiError::new(
-            "JS rendering is not available (Chrome/Chromium not found on this server)",
-            "render_js_unavailable",
-        ));
-    }
+    batch.sample.check_browser(state)?;
     engine_jobs::preflight(
         state,
         account_ctx.as_ref(),
         engine_jobs::PlanCheck {
             max_depth: None,
-            js_rendering: batch.sample.render_js,
+            js_rendering: batch.sample.browser_feature().is_some(),
         },
     )
     .await?;

@@ -69,6 +69,18 @@ const EXTRACT_INLINE_MAX_BYTES: usize = 32 * 1024;
 /// page's links; a larger one is sent first (see `on_crawled`).
 const RAW_PAGE_WITH_LINKS_MAX_BYTES: usize = 256 * 1024;
 
+/// The size of `page` as downloaded: a binary document travels base64-encoded
+/// in `html`, a third larger.
+fn downloaded_bytes(page: &RawPage) -> u64 {
+    let html = page.html.as_bytes();
+    let content_type = page.content_type.as_deref().unwrap_or_default();
+    if !scrapix_core::content_types::is_binary_document(content_type) {
+        return html.len() as u64;
+    }
+    let padding = html.iter().rev().take_while(|b| **b == b'=').count();
+    ((html.len() - padding) * 3 / 4) as u64
+}
+
 /// The links of `page` to follow and the links to store, with `extractor`'s
 /// rules. A binary document is only read for links when it is a PDF (the
 /// caller checked that the job extracts PDF links).
@@ -569,7 +581,7 @@ impl CrawlerWorker {
         elapsed: Duration,
     ) -> scrapix_core::Result<()> {
         let url = &msg.url;
-        let page_size = page.html.len() as u64;
+        let page_size = downloaded_bytes(&page);
         let status = page.status;
         let js_rendered = page.js_rendered;
 
@@ -586,8 +598,9 @@ impl CrawlerWorker {
         let page_final_url = page.final_url.clone();
         let etag = page.headers.get("etag").cloned();
         let last_modified = page.headers.get("last-modified").cloned();
-        let raw_page_msg =
+        let mut raw_page_msg =
             RawPageMessage::from_url_message(msg, page, etag.clone(), last_modified.clone());
+        raw_page_msg.content_length = page_size;
 
         // A page whose message the producer can never accept (a document is
         // base64-encoded, 4/3 of its size; JSON escaping grows HTML) is a
@@ -3150,6 +3163,17 @@ mod tests {
             assert!(acked.load(Ordering::SeqCst));
             let pages: Vec<RawPageMessage> = drain(&t.pages).await;
             assert_eq!(pages.len(), 1, "the PDF is forwarded to the content worker");
+            // Its size is that of the file, not of its base64 form.
+            let size = pdf_with_text(&format!("Read more at {next} today")).len() as u64;
+            assert_eq!(pages[0].content_length, size);
+            let events: Vec<CrawlEvent> = drain(&t.events).await;
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    CrawlEvent::PageCrawled { content_length, .. } if *content_length == size
+                )),
+                "{events:?}"
+            );
             let children: Vec<UrlMessage> = drain(&t.frontier).await;
             assert_eq!(children.len(), expected, "extract_links={extract_links}");
             if expected == 1 {

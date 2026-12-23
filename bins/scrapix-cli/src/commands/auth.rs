@@ -5,7 +5,7 @@ use crate::client::ApiClient;
 use crate::config::{AuthCredential, CliConfig};
 use crate::error::CodedError;
 use crate::output::{print_error, print_info, print_json, print_success};
-use crate::types::{BillingResponse, HealthResponse, WhoamiResponse};
+use crate::types::HealthResponse;
 
 // ============================================================================
 // Login command
@@ -26,12 +26,7 @@ pub async fn handle_login(api_url: &str) -> Result<()> {
         return Err(CodedError::auth("API key cannot be empty").into());
     }
 
-    let client = verify_api_key(api_url, &api_key).await?;
-
-    let credits_msg = match client.get::<BillingResponse>("/account/billing").await {
-        Ok(billing) => format!(" — {} credits remaining", billing.credits_balance),
-        Err(_) => String::new(),
-    };
+    verify_api_key(api_url, &api_key).await?;
 
     let mut config = CliConfig::load().unwrap_or_default();
     config.api_url = Some(api_url.to_string());
@@ -39,16 +34,15 @@ pub async fn handle_login(api_url: &str) -> Result<()> {
     config.save()?;
 
     print_success(&format!(
-        "Authenticated with key {}{}",
-        mask_key(&api_key).cyan(),
-        credits_msg
+        "Authenticated with key {}",
+        mask_key(&api_key).cyan()
     ));
     Ok(())
 }
 
 /// Check `api_key` against an authenticated route (`/health` is public, so
-/// it would accept any key) and return the client built with it.
-async fn verify_api_key(api_url: &str, api_key: &str) -> Result<ApiClient> {
+/// it would accept any key).
+async fn verify_api_key(api_url: &str, api_key: &str) -> Result<()> {
     let client = ApiClient::new(api_url, Some(AuthCredential::ApiKey(api_key.to_string())));
     client
         .get::<serde_json::Value>("/jobs?limit=1")
@@ -59,7 +53,7 @@ async fn verify_api_key(api_url: &str, api_key: &str) -> Result<ApiClient> {
                 client.base_url
             )
         })?;
-    Ok(client)
+    Ok(())
 }
 
 /// A key for display: at most its last 4 characters (none for a key of 4
@@ -83,38 +77,8 @@ pub async fn handle_logout() -> Result<()> {
     Ok(())
 }
 
-pub async fn handle_whoami(client: &ApiClient, json: bool) -> Result<()> {
-    let whoami: WhoamiResponse = client.get("/auth/me").await?;
-
-    if json {
-        print_json(&whoami);
-    } else {
-        eprintln!();
-        eprintln!("{}", "Current User".bold().underline());
-        eprintln!();
-        if let Some(ref email) = whoami.email {
-            eprintln!("  {} {}", "Email:".dimmed(), email);
-        }
-        if let Some(ref name) = whoami.name {
-            eprintln!("  {} {}", "Name:".dimmed(), name);
-        }
-        if let Some(ref account_name) = whoami.account_name {
-            eprintln!("  {} {}", "Account:".dimmed(), account_name);
-        }
-        if let Some(ref tier) = whoami.tier {
-            eprintln!("  {} {}", "Tier:".dimmed(), tier);
-        }
-        if let Some(credits) = whoami.credits_balance {
-            eprintln!("  {} {}", "Credits:".dimmed(), credits);
-        }
-        eprintln!();
-    }
-    Ok(())
-}
-
 pub async fn handle_status_auth(client: &ApiClient, json: bool) -> Result<()> {
     let health: HealthResponse = client.get("/health").await?;
-    let billing = client.get::<BillingResponse>("/account/billing").await.ok();
     let config = CliConfig::load().unwrap_or_default();
 
     let auth_method = if config.api_key.is_some() {
@@ -130,8 +94,6 @@ pub async fn handle_status_auth(client: &ApiClient, json: bool) -> Result<()> {
             "api_url": client.base_url,
             "api_status": health.status,
             "api_version": health.version,
-            "credits_balance": billing.as_ref().map(|b| b.credits_balance),
-            "tier": billing.as_ref().and_then(|b| b.tier.clone()),
         });
         print_json(&result);
     } else {
@@ -157,12 +119,6 @@ pub async fn handle_status_auth(client: &ApiClient, json: bool) -> Result<()> {
                 _ => "not authenticated".red(),
             }
         );
-        if let Some(ref b) = billing {
-            if let Some(ref tier) = b.tier {
-                eprintln!("  {} {}", "Tier:".dimmed(), tier);
-            }
-            eprintln!("  {} {}", "Credits:".dimmed(), b.credits_balance);
-        }
         eprintln!();
 
         let config_path = CliConfig::config_path()

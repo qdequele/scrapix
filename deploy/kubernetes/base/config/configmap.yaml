@@ -35,8 +35,6 @@ data:
   DOMAIN_DELAY_MS: "250"
   MIN_DOMAIN_DELAY_MS: "25"
   CONCURRENT_PER_DOMAIN: "8"
-  BLOOM_CAPACITY: "10000000"
-  BLOOM_FP_RATE: "0.01"
 
   # Crawler configuration
   USER_AGENT: "Scrapix/1.0 (compatible; +https://github.com/qdequele/scrapix)"

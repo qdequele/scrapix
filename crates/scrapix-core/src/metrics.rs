@@ -116,7 +116,9 @@ pub fn crawler_bytes_total() -> &'static Counter {
     })
 }
 
-/// `scrapix_frontier_admissions_total{result}` — `admitted`/`duplicate`/`error`.
+/// `scrapix_frontier_admissions_total{result}` — `admitted`, `duplicate`,
+/// `over_depth`, `over_max_pages`, `queue_full`, `job_not_running`,
+/// `recrawl_skipped` or `error`.
 pub fn frontier_admissions_total() -> &'static CounterVec {
     static METRIC: OnceLock<CounterVec> = OnceLock::new();
     METRIC.get_or_init(|| {

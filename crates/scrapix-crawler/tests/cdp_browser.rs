@@ -1564,8 +1564,43 @@ async fn a_dropped_connection_and_a_timeout_are_transient() {
         .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
         .mount(&server)
         .await;
+    let started = Instant::now();
     let error = r.render(&url).await.unwrap_err();
     assert!(matches!(error, ScrapixError::Timeout(_)), "{error:?}");
+    // At the renderer's own limit.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    r.close().await;
+}
+
+/// A renderer given more than 30 s lets a page load for longer, whether the
+/// document or one of its subresources is what takes long.
+#[tokio::test]
+async fn a_page_may_take_longer_than_thirty_seconds() {
+    let Some(r) = renderer_with(|b| b.timeout(Duration::from_secs(45))).await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let slow = || ResponseTemplate::new(200).set_delay(Duration::from_secs(33));
+    let late = "<html><body>late document</body></html>";
+    Mock::given(path("/late"))
+        .respond_with(slow().set_body_raw(late, "text/html"))
+        .mount(&server)
+        .await;
+    let script = "document.body.append('from the late script')";
+    Mock::given(path("/late.js"))
+        .respond_with(slow().set_body_raw(script, "text/javascript"))
+        .mount(&server)
+        .await;
+    let body = "<html><body><script async src='/late.js'></script></body></html>";
+    let page = serve(&server, "/page", body).await;
+    let document = page.replace("/page", "/late");
+    let (page, document) = tokio::join!(r.render(&page), r.render(&document));
+    assert!(page.unwrap().html.contains("from the late script</"));
+    let document = document.unwrap();
+    assert!(document.html.contains("late document"));
+    assert_eq!(document.status, 200);
+    assert!(document.final_url.ends_with("/late"));
     r.close().await;
 }
 

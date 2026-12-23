@@ -421,6 +421,30 @@ async fn a_browser_feature_without_a_browser_is_503() {
     assert_eq!(status_of(err), StatusCode::SERVICE_UNAVAILABLE);
 }
 
+/// Every option that needs a browser refuses the whole batch, not each of
+/// its URLs.
+#[tokio::test]
+async fn a_batch_that_needs_a_browser_is_refused_up_front() {
+    let bus = ChannelBus::new();
+    let state = crate::results::test_support::test_state(&bus);
+    for option in [
+        serde_json::json!({"render_js": true}),
+        serde_json::json!({"formats": ["screenshot"]}),
+        serde_json::json!({"actions": [{"type": "wait", "ms": 10}]}),
+        serde_json::json!({"mobile": true}),
+    ] {
+        let mut body = option.clone();
+        body["urls"] = serde_json::json!(["https://a.test/"]);
+        let parsed = batch::parse_batch_body(body).unwrap();
+        assert!(parsed.sample.browser_feature().is_some(), "{option}");
+        let err = batch::start_batch(&state, &None, parsed)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "render_js_unavailable", "{option}");
+    }
+}
+
 #[tokio::test]
 async fn an_unreachable_page_is_a_502() {
     let bus = ChannelBus::new();

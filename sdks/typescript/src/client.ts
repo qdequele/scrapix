@@ -249,7 +249,10 @@ export class Scrapix {
             }, timeoutMs)
           : undefined;
 
-      let response: Response;
+      // The timeout and the signal cover the body too: it may stall after
+      // the headers.
+      let response: Response | undefined;
+      let text = "";
       try {
         response = await this.fetchImpl(url.toString(), {
           method: req.method,
@@ -257,24 +260,26 @@ export class Scrapix {
           body: req.body === undefined ? undefined : JSON.stringify(req.body),
           signal: controller.signal,
         });
+        text = await response.text();
       } catch (error) {
         if (options.signal?.aborted) throw new APIUserAbortError("aborted", { cause: error });
-        if (attempt < maxRetries && idempotent) {
-          await this.sleep(retryDelayMs(attempt, undefined), options.signal);
-          continue;
+        // An error status is an answer, even without its body.
+        if (!response || response.ok) {
+          if (attempt < maxRetries && idempotent) {
+            await this.sleep(retryDelayMs(attempt, undefined), options.signal);
+            continue;
+          }
+          if (timedOut) {
+            throw new APITimeoutError(`request timed out after ${timeoutMs}ms`, { cause: error });
+          }
+          throw new APIConnectionError(`connection error: ${String(error)}`, { cause: error });
         }
-        if (timedOut) {
-          throw new APITimeoutError(`request timed out after ${timeoutMs}ms`, { cause: error });
-        }
-        throw new APIConnectionError(`connection error: ${String(error)}`, { cause: error });
       } finally {
         if (timer !== undefined) clearTimeout(timer);
         options.signal?.removeEventListener("abort", onAbort);
       }
 
       if (response.ok) {
-        if (response.status === 204) return undefined as T;
-        const text = await response.text();
         if (!text) return undefined as T;
         try {
           return JSON.parse(text) as T;
@@ -287,12 +292,9 @@ export class Scrapix {
       const retryable =
         response.status === 429 || (idempotent && RETRYABLE_STATUSES.has(response.status));
       if (attempt < maxRetries && retryable) {
-        // Drain the body so the connection can be reused.
-        await response.text().catch(() => undefined);
         await this.sleep(retryDelayMs(attempt, retryAfter), options.signal);
         continue;
       }
-      const text = await response.text().catch(() => "");
       let body: unknown = text;
       try {
         body = text ? JSON.parse(text) : undefined;

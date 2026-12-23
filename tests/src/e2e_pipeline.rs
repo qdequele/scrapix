@@ -16,12 +16,11 @@ use scrapix_core::{CrawlUrl, RawPage};
 use scrapix_crawler::extractor::{ExtractorConfig, UrlExtractor};
 use scrapix_frontier::{
     NearDuplicateConfig, NearDuplicateDetector, PolitenessConfig, PolitenessScheduler,
-    PriorityQueue, RecrawlConfig, RecrawlScheduler, SimHash, UrlDedup, UrlHistory,
-    UrlHistoryConfig,
+    RecrawlConfig, RecrawlScheduler, SimHash, UrlHistory, UrlHistoryConfig,
 };
 use scrapix_parser::HtmlParser;
 
-use crate::{create_raw_page, fixtures, init_test_tracing};
+use crate::{create_raw_page, fixtures, init_test_tracing, TestFrontier};
 
 /// Metrics collector for e2e tests
 #[derive(Debug, Default)]
@@ -190,8 +189,7 @@ async fn test_full_crawl_pipeline() {
     let _queue = Arc::new(TestMessageQueue::new(1000));
 
     // Initialize frontier components
-    let dedup = Arc::new(UrlDedup::for_capacity(10000, 0.01));
-    let priority_queue = Arc::new(PriorityQueue::with_defaults());
+    let frontier = TestFrontier::new().await;
     let politeness = Arc::new(PolitenessScheduler::new(PolitenessConfig {
         default_delay_ms: 10,
         concurrent_per_domain: 2,
@@ -207,9 +205,7 @@ async fn test_full_crawl_pipeline() {
     });
 
     // Seed URL
-    let seed_url = CrawlUrl::seed("https://example.com/");
-    dedup.check_and_mark(&seed_url.url);
-    priority_queue.push(seed_url);
+    frontier.offer(CrawlUrl::seed("https://example.com/")).await;
 
     let domain = "example.com";
 
@@ -218,18 +214,16 @@ async fn test_full_crawl_pipeline() {
     let max_urls = 10;
 
     while processed < max_urls {
-        // Get next URL from priority queue
-        let url = match priority_queue.pop() {
-            Some(u) => u,
-            None => break,
-        };
-
         // Check politeness
         if !politeness.can_fetch(domain) {
-            priority_queue.push(url);
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
+
+        // Get next URL from the frontier
+        let Some(url) = frontier.next(1).await.pop() else {
+            break;
+        };
 
         // Fetch page
         politeness.start_request(domain);
@@ -252,9 +246,7 @@ async fn test_full_crawl_pipeline() {
 
         // Deduplicate and add to queue
         for extracted in extracted_urls {
-            if !dedup.check_and_mark(&extracted.url) {
-                priority_queue.push(extracted);
-            } else {
+            if !frontier.offer(extracted).await {
                 metrics.record_dedup();
             }
         }
@@ -510,7 +502,7 @@ async fn test_concurrent_crawl_simulation() {
 
     let metrics = Arc::new(TestMetrics::new());
     let server = Arc::new(MockWebServer::new());
-    let dedup = Arc::new(UrlDedup::for_capacity(10000, 0.01));
+    let frontier = Arc::new(TestFrontier::new().await);
     let processed_urls = Arc::new(Mutex::new(Vec::new()));
 
     // Generate test URLs
@@ -536,7 +528,7 @@ async fn test_concurrent_crawl_simulation() {
     for worker_id in 0..num_workers {
         let server = server.clone();
         let metrics = metrics.clone();
-        let dedup = dedup.clone();
+        let frontier = frontier.clone();
         let urls = urls_arc.clone();
         let processed = processed_urls.clone();
 
@@ -554,7 +546,7 @@ async fn test_concurrent_crawl_simulation() {
                 };
 
                 // Check dedup
-                if dedup.check_and_mark(&url.url) {
+                if !frontier.offer(url.clone()).await {
                     metrics.record_dedup();
                     continue;
                 }

@@ -236,48 +236,30 @@ async fn run_all_channels(args: &AllArgs, api_args: scrapix_api::Args) -> anyhow
     ));
 
     let frontier_store = scrapix_frontier_service::build_store(&frontier_args).await?;
-    let frontier_handle = tokio::spawn(async move {
-        if let Err(e) = scrapix_frontier_service::run_with_bus(
-            frontier_args,
-            frontier_producer,
-            frontier_consumer,
-            None, // links consumer
-            None, // history consumer
-            Some(frontier_feedback),
-            Some(frontier_control),
-            frontier_store,
-        )
-        .await
-        {
-            error!(error = %e, "Frontier service failed");
-        }
-    });
+    let frontier_handle = tokio::spawn(scrapix_frontier_service::run_with_bus(
+        frontier_args,
+        frontier_producer,
+        frontier_consumer,
+        None, // links consumer
+        None, // history consumer
+        Some(frontier_feedback),
+        Some(frontier_control),
+        frontier_store,
+    ));
 
-    let crawler_handle = tokio::spawn(async move {
-        if let Err(e) = scrapix_worker_crawler::run_with_bus(
-            crawler_args,
-            crawler_producer,
-            crawler_consumer,
-            Some(crawler_control),
-        )
-        .await
-        {
-            error!(error = %e, "Crawler worker failed");
-        }
-    });
+    let crawler_handle = tokio::spawn(scrapix_worker_crawler::run_with_bus(
+        crawler_args,
+        crawler_producer,
+        crawler_consumer,
+        Some(crawler_control),
+    ));
 
-    let content_handle = tokio::spawn(async move {
-        if let Err(e) = scrapix_worker_content::run_with_bus(
-            content_args,
-            content_consumer,
-            content_producer,
-            Some(content_control),
-        )
-        .await
-        {
-            error!(error = %e, "Content worker failed");
-        }
-    });
+    let content_handle = tokio::spawn(scrapix_worker_content::run_with_bus(
+        content_args,
+        content_consumer,
+        content_producer,
+        Some(content_control),
+    ));
 
     info!(
         host = %args.host,
@@ -290,7 +272,11 @@ async fn run_all_channels(args: &AllArgs, api_args: scrapix_api::Args) -> anyhow
     supervise(
         signals,
         api_handle,
-        [frontier_handle, crawler_handle, content_handle],
+        [
+            ("frontier service", frontier_handle),
+            ("crawler worker", crawler_handle),
+            ("content worker", content_handle),
+        ],
     )
     .await
 }
@@ -326,7 +312,10 @@ impl Signals {
     }
 }
 
-/// Run until a shutdown signal or the API task ends, then stop everything.
+/// A worker service: its name in the logs and its task.
+type Worker = (&'static str, JoinHandle<anyhow::Result<()>>);
+
+/// Run until a shutdown signal or a service ends, then stop everything.
 ///
 /// - Signal (SIGINT/SIGTERM): the API receives it too (its own graceful
 ///   shutdown handler) and drains; wait for it up to [`API_DRAIN_TIMEOUT`]
@@ -336,6 +325,8 @@ impl Signals {
 /// - The API returning `Err` or panicking (e.g. its database is
 ///   unreachable): fail, so `scrapix all` exits non-zero instead of leaving
 ///   the workers running without an API.
+/// - A worker ending for any reason before a signal: fail too, or the API
+///   would stay healthy and accept crawls that nothing processes.
 ///
 /// The workers have no signal handling of their own under `scrapix all`
 /// (their `run_with_bus` entry points don't install any), so they are
@@ -344,9 +335,12 @@ impl Signals {
 async fn supervise(
     mut signals: Signals,
     mut api: JoinHandle<anyhow::Result<()>>,
-    workers: [JoinHandle<()>; 3],
+    mut workers: [Worker; 3],
 ) -> anyhow::Result<()> {
+    // In this order: a worker that ends together with a signal or the API
+    // is part of that shutdown.
     let outcome = tokio::select! {
+        biased;
         sig = signals.recv() => {
             info!(signal = sig, "Shutdown signal received, waiting for the API to drain...");
             match tokio::time::timeout(API_DRAIN_TIMEOUT, &mut api).await {
@@ -361,13 +355,17 @@ async fn supervise(
             }
         }
         r = &mut api => api_outcome(r),
+        e = first_worker_end(&mut workers) => {
+            api.abort();
+            Err(e)
+        }
     };
     match &outcome {
         Ok(()) => info!("API shut down cleanly, stopping workers..."),
-        Err(e) => error!(error = %e, "API server failed, stopping all services"),
+        Err(e) => error!(error = format!("{e:#}"), "Stopping all services"),
     }
 
-    for worker in &workers {
+    for (_, worker) in &workers {
         worker.abort();
     }
     let unwind = join_workers(workers);
@@ -392,10 +390,28 @@ fn api_outcome(r: Result<anyhow::Result<()>, tokio::task::JoinError>) -> anyhow:
     }
 }
 
+/// Wait for the first worker to end, and say which one and why.
+async fn first_worker_end(workers: &mut [Worker; 3]) -> anyhow::Error {
+    let [(a, a_task), (b, b_task), (c, c_task)] = workers;
+    let (name, result) = tokio::select! {
+        r = a_task => (a, r),
+        r = b_task => (b, r),
+        r = c_task => (c, r),
+    };
+    match result {
+        Ok(Ok(())) => anyhow::anyhow!("{name} stopped"),
+        Ok(Err(e)) => e.context(format!("{name} failed")),
+        Err(e) => anyhow::anyhow!("{name} task failed: {e}"),
+    }
+}
+
 /// Await every (aborted) worker handle; cancellation errors are expected.
-async fn join_workers(workers: [JoinHandle<()>; 3]) {
-    for worker in workers {
-        let _ = worker.await;
+async fn join_workers(workers: [Worker; 3]) {
+    for (_, worker) in workers {
+        // One that already ended was awaited: a handle is read once.
+        if !worker.is_finished() {
+            let _ = worker.await;
+        }
     }
 }
 
@@ -667,48 +683,30 @@ async fn run_all_kafka(
     ));
 
     let frontier_store = scrapix_frontier_service::build_store(&frontier_args).await?;
-    let frontier_handle = tokio::spawn(async move {
-        if let Err(e) = scrapix_frontier_service::run_with_bus(
-            frontier_args,
-            frontier_producer,
-            frontier_consumer,
-            None,
-            None,
-            Some(frontier_feedback),
-            Some(frontier_control),
-            frontier_store,
-        )
-        .await
-        {
-            error!(error = %e, "Frontier service failed");
-        }
-    });
+    let frontier_handle = tokio::spawn(scrapix_frontier_service::run_with_bus(
+        frontier_args,
+        frontier_producer,
+        frontier_consumer,
+        None,
+        None,
+        Some(frontier_feedback),
+        Some(frontier_control),
+        frontier_store,
+    ));
 
-    let crawler_handle = tokio::spawn(async move {
-        if let Err(e) = scrapix_worker_crawler::run_with_bus(
-            crawler_args,
-            crawler_producer,
-            crawler_consumer,
-            Some(crawler_control),
-        )
-        .await
-        {
-            error!(error = %e, "Crawler worker failed");
-        }
-    });
+    let crawler_handle = tokio::spawn(scrapix_worker_crawler::run_with_bus(
+        crawler_args,
+        crawler_producer,
+        crawler_consumer,
+        Some(crawler_control),
+    ));
 
-    let content_handle = tokio::spawn(async move {
-        if let Err(e) = scrapix_worker_content::run_with_bus(
-            content_args,
-            content_consumer,
-            content_producer,
-            Some(content_control),
-        )
-        .await
-        {
-            error!(error = %e, "Content worker failed");
-        }
-    });
+    let content_handle = tokio::spawn(scrapix_worker_content::run_with_bus(
+        content_args,
+        content_consumer,
+        content_producer,
+        Some(content_control),
+    ));
 
     info!(
         host = %args.host,
@@ -720,7 +718,11 @@ async fn run_all_kafka(
     supervise(
         signals,
         api_handle,
-        [frontier_handle, crawler_handle, content_handle],
+        [
+            ("frontier service", frontier_handle),
+            ("crawler worker", crawler_handle),
+            ("content worker", content_handle),
+        ],
     )
     .await
 }
@@ -748,8 +750,41 @@ fn env_or(name: &str, default: u64) -> u64 {
 mod tests {
     use super::*;
 
-    fn idle_workers() -> [JoinHandle<()>; 3] {
-        std::array::from_fn(|_| tokio::spawn(std::future::pending::<()>()))
+    fn idle_workers() -> [Worker; 3] {
+        ["frontier", "crawler", "content"].map(|name| (name, tokio::spawn(std::future::pending())))
+    }
+
+    /// `supervise` with an API that never ends and one worker replaced.
+    async fn supervise_with_worker(
+        index: usize,
+        task: JoinHandle<anyhow::Result<()>>,
+    ) -> anyhow::Error {
+        let mut workers = idle_workers();
+        workers[index].1 = task;
+        let api = tokio::spawn(std::future::pending());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(Signals::install().unwrap(), api, workers),
+        )
+        .await
+        .expect("supervise must return once a worker has ended")
+        .expect_err("a worker that ends must exit non-zero")
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_ends_fails_the_process() {
+        let stopped = supervise_with_worker(0, tokio::spawn(async { Ok(()) })).await;
+        assert_eq!(format!("{stopped:#}"), "frontier stopped");
+
+        let failed = tokio::spawn(async { Err(anyhow::anyhow!("no Redis")) });
+        let failed = supervise_with_worker(1, failed).await;
+        assert_eq!(format!("{failed:#}"), "crawler failed: no Redis");
+
+        let panicked = supervise_with_worker(2, tokio::spawn(async { panic!("boom") })).await;
+        assert!(
+            format!("{panicked:#}").starts_with("content task failed"),
+            "{panicked:#}"
+        );
     }
 
     #[test]

@@ -80,10 +80,6 @@ rdkafka = { version = "0.40", features = ["cmake-build", "ssl"] }
 # Global allocator of the binaries (feature `mimalloc`, off by default)
 mimalloc = "0.1"
 
-# Bloom filter
-bloomfilter = "3"
-probabilistic-collections = "0.7"
-
 # Robots.txt
 robotstxt = "0.3"
 encoding_rs = "0.8"
@@ -97,11 +93,8 @@ flate2 = "1.0"
 # DNS
 hickory-resolver = "0.26"
 
-# Browser automation (tiered approach)
-# Tier 1: chromiumoxide - mature CDP client for Chrome/Chromium
+# Browser automation: chromiumoxide, a CDP client for Chrome/Chromium
 chromiumoxide = "0.9"
-# Tier 2: fantoccini - WebDriver protocol (cross-browser)
-fantoccini = "0.22"
 # Future: Lightpanda (Zig-based, 10x faster) - watch https://github.com/lightpanda-io/browser
 # Future: Servo (Rust-native) - watch https://servo.org when production-ready
 # Optional: Browserbase API client for hosted browser infrastructure

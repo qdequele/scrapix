@@ -16,13 +16,13 @@ resources:
   - meilisearch-statefulset.yaml
   - postgres-statefulset.yaml
   - clickhouse-statefulset.yaml
-  - dragonfly-deployment.yaml
+  - dragonfly-statefulset.yaml
 
   # Scrapix Services
   - api-deployment.yaml
-  - frontier-deployment.yaml
-  - crawler-worker-deployment.yaml
-  - content-worker-deployment.yaml
+  - frontier-statefulset.yaml
+  - crawler-worker-statefulset.yaml
+  - content-worker-statefulset.yaml
 
   # Services
   - services/api-service.yaml

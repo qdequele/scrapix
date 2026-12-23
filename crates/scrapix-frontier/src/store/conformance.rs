@@ -13,10 +13,12 @@ use std::time::Duration;
 
 use scrapix_core::CrawlUrl;
 
-use super::{Admission, FrontierStore, JobCounters, JobRunState};
+use super::{promote_limit, Admission, FrontierStore, JobCounters, JobRunState};
 
 pub async fn admits_then_dedups(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     let u = CrawlUrl::seed("https://a.test/");
     assert_eq!(s.admit("j", &u, 100).await.unwrap(), Admission::Admitted);
@@ -28,7 +30,9 @@ pub async fn admits_then_dedups(s: &dyn FrontierStore) {
 /// `http://` and `https://` of one page are one page: the second is a
 /// duplicate whichever scheme comes first.
 pub async fn http_and_https_are_one_page(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     let https = CrawlUrl::seed("https://a.test/login");
     let http = CrawlUrl::seed("http://a.test/login");
@@ -48,7 +52,9 @@ pub async fn http_and_https_are_one_page(s: &dyn FrontierStore) {
 }
 
 pub async fn max_pages_counts_each_url_once(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", Some(2), None).await.unwrap();
+    s.ensure_job("j", "{}", Some(2), None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     for i in 0..5 {
         let _ = s
@@ -69,7 +75,9 @@ pub async fn max_pages_counts_each_url_once(s: &dyn FrontierStore) {
 }
 
 pub async fn full_queue_rejects_before_marking_seen(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     let a = CrawlUrl::seed("https://a.test/a");
     let b = CrawlUrl::seed("https://a.test/b");
@@ -84,7 +92,9 @@ pub async fn full_queue_rejects_before_marking_seen(s: &dyn FrontierStore) {
 }
 
 pub async fn priority_then_fifo(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     let mut low = CrawlUrl::seed("https://a.test/low");
     low.priority = 1;
@@ -113,7 +123,9 @@ pub async fn priority_then_fifo(s: &dyn FrontierStore) {
 }
 
 pub async fn not_before_is_respected(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     let mut u = CrawlUrl::seed("https://a.test/later");
     u.not_before_ms = Some(1_000);
@@ -126,7 +138,9 @@ pub async fn not_before_is_respected(s: &dyn FrontierStore) {
 /// sitting behind it in the queue: `pop_ready` has to skip over the
 /// not-yet-ready head rather than stopping at it.
 pub async fn delayed_high_priority_does_not_block_due_low_priority(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
 
     let mut hi = CrawlUrl::seed("https://a.test/hi");
@@ -158,7 +172,9 @@ pub async fn delayed_high_priority_does_not_block_due_low_priority(s: &dyn Front
 /// a behavioral check, not a timing benchmark — it proves `later` entries
 /// never enter `queue`'s scan path until they're promoted.
 pub async fn many_delayed_urls_do_not_block_pop_ready(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
 
     for i in 0..1000 {
@@ -209,14 +225,18 @@ pub async fn unknown_job_is_handled_uniformly(s: &dyn FrontierStore) {
 /// `ensure_job` is first-writer-wins for the template; `release` clears it
 /// even though the job entry itself sticks around for `counters`/`state`.
 pub async fn job_template_first_writer_wins_and_release_clears(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{\"v\":1}", None, None).await.unwrap();
+    s.ensure_job("j", "{\"v\":1}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     assert_eq!(
         s.job_template("j").await.unwrap(),
         Some("{\"v\":1}".to_string())
     );
 
     // A second ensure_job with a different template is a no-op.
-    s.ensure_job("j", "{\"v\":2}", None, None).await.unwrap();
+    s.ensure_job("j", "{\"v\":2}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     assert_eq!(
         s.job_template("j").await.unwrap(),
         Some("{\"v\":1}".to_string())
@@ -230,7 +250,9 @@ pub async fn job_template_first_writer_wins_and_release_clears(s: &dyn FrontierS
 /// `active_jobs` includes a running job and stops including it the moment
 /// it is `release`d (not only once its retention window elapses).
 pub async fn active_jobs_tracks_running_and_release_removes(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     assert!(s.active_jobs().await.unwrap().contains(&"j".to_string()));
 
@@ -241,7 +263,9 @@ pub async fn active_jobs_tracks_running_and_release_removes(s: &dyn FrontierStor
 /// `rejected` increments for every non-`Admitted` outcome, whatever the
 /// reason: depth, capacity, or run state.
 pub async fn rejected_counts_non_admitted_outcomes(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, Some(0)).await.unwrap();
+    s.ensure_job("j", "{}", None, Some(0), JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
 
     let mut deep = CrawlUrl::seed("https://a.test/deep");
@@ -281,7 +305,9 @@ pub async fn rejected_counts_non_admitted_outcomes(s: &dyn FrontierStore) {
 /// `dropped` counts URLs still pending (ready or delayed) when `release`
 /// discards them.
 pub async fn dropped_counts_release_of_queued_urls(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
 
     s.admit("j", &CrawlUrl::seed("https://a.test/1"), 100)
@@ -298,7 +324,9 @@ pub async fn dropped_counts_release_of_queued_urls(s: &dyn FrontierStore) {
 }
 
 pub async fn retries_bypass_dedup_and_budget(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", Some(1), None).await.unwrap();
+    s.ensure_job("j", "{}", Some(1), None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     let u = CrawlUrl::seed("https://a.test/");
     s.admit("j", &u, 100).await.unwrap();
@@ -312,7 +340,9 @@ pub async fn retries_bypass_dedup_and_budget(s: &dyn FrontierStore) {
 }
 
 pub async fn cancelled_job_admits_nothing_and_release_frees(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     s.admit("j", &CrawlUrl::seed("https://a.test/1"), 100)
         .await
@@ -333,7 +363,9 @@ pub async fn cancelled_job_admits_nothing_and_release_frees(s: &dyn FrontierStor
 /// URLs popped before a `release` (a dispatcher mid-batch when the job was
 /// cancelled) and requeued after it are dropped, not queued again.
 pub async fn requeue_after_release_drops_the_urls(s: &dyn FrontierStore) {
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     s.admit("j", &CrawlUrl::seed("https://a.test/1"), 100)
         .await
@@ -356,7 +388,9 @@ pub async fn requeue_after_release_drops_the_urls(s: &dyn FrontierStore) {
 /// for an unknown, finished or released job.
 pub async fn mark_seen_makes_later_admit_a_duplicate(s: &dyn FrontierStore) {
     s.mark_seen("nope", "https://a.test/x").await.unwrap();
-    s.ensure_job("j", "{}", None, None).await.unwrap();
+    s.ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap();
     s.set_state("j", JobRunState::Running).await.unwrap();
     s.mark_seen("j", "https://a.test/landing").await.unwrap();
     assert_eq!(s.counters("j").await.unwrap(), JobCounters::default());
@@ -371,6 +405,118 @@ pub async fn mark_seen_makes_later_admit_a_duplicate(s: &dyn FrontierStore) {
     s.release("j", Duration::from_secs(60)).await.unwrap();
     s.mark_seen("j", "https://a.test/after").await.unwrap();
     assert_eq!(s.state("j").await.unwrap(), Some(JobRunState::Finished));
+}
+
+/// `ensure_job` creates the job in the given state and says whether it did;
+/// an existing job, a stopped and released one included, keeps its state.
+pub async fn ensure_job_never_changes_an_existing_job(s: &dyn FrontierStore) {
+    assert!(s
+        .ensure_job("j", "{}", None, None, JobRunState::Running)
+        .await
+        .unwrap());
+    assert_eq!(s.state("j").await.unwrap(), Some(JobRunState::Running));
+    assert!(!s
+        .ensure_job("j", "{}", None, None, JobRunState::Paused)
+        .await
+        .unwrap());
+    assert_eq!(s.state("j").await.unwrap(), Some(JobRunState::Running));
+
+    s.set_state("j", JobRunState::Cancelled).await.unwrap();
+    s.release("j", Duration::from_secs(60)).await.unwrap();
+    assert!(!s
+        .ensure_job("j", "{}", None, None, JobRunState::Running)
+        .await
+        .unwrap());
+    assert_eq!(s.state("j").await.unwrap(), Some(JobRunState::Cancelled));
+}
+
+/// `compare_and_set_state` moves a job only from the expected state.
+pub async fn compare_and_set_state_checks_the_current_state(s: &dyn FrontierStore) {
+    use JobRunState::{Cancelled, Paused, Running};
+    assert!(!s
+        .compare_and_set_state("ghost", Running, Paused)
+        .await
+        .unwrap());
+    assert_eq!(s.state("ghost").await.unwrap(), None);
+
+    s.ensure_job("j", "{}", None, None, Running).await.unwrap();
+    assert!(!s.compare_and_set_state("j", Paused, Running).await.unwrap());
+    assert!(s.compare_and_set_state("j", Running, Paused).await.unwrap());
+    assert_eq!(s.state("j").await.unwrap(), Some(Paused));
+
+    s.set_state("j", Cancelled).await.unwrap();
+    assert!(!s.compare_and_set_state("j", Paused, Running).await.unwrap());
+    assert_eq!(s.state("j").await.unwrap(), Some(Cancelled));
+}
+
+/// A released job admits nothing, whatever its state says.
+pub async fn released_job_admits_nothing(s: &dyn FrontierStore) {
+    s.ensure_job("j", "{}", None, None, JobRunState::Running)
+        .await
+        .unwrap();
+    s.release("j", Duration::from_secs(60)).await.unwrap();
+    s.set_state("j", JobRunState::Running).await.unwrap();
+    assert_eq!(
+        s.admit("j", &CrawlUrl::seed("https://a.test/"), 100)
+            .await
+            .unwrap(),
+        Admission::JobNotRunning
+    );
+    assert_eq!(s.queued("j").await.unwrap(), 0);
+}
+
+/// A skipped URL counts as received and rejected, and is not marked seen.
+pub async fn skipped_urls_are_counted(s: &dyn FrontierStore) {
+    assert!(s.count_skipped("ghost").await.is_err());
+    s.ensure_job("j", "{}", None, None, JobRunState::Running)
+        .await
+        .unwrap();
+    s.count_skipped("j").await.unwrap();
+    assert_eq!(
+        s.counters("j").await.unwrap(),
+        JobCounters {
+            received: 1,
+            rejected: 1,
+            ..JobCounters::default()
+        }
+    );
+    assert_eq!(s.queued("j").await.unwrap(), 0);
+}
+
+/// Delayed URLs that all fall due at once are promoted a bounded number at a
+/// time: a higher-priority one past the limit pops only once promoted, and
+/// none is lost.
+pub async fn due_urls_are_promoted_in_bounded_steps(s: &dyn FrontierStore) {
+    let limit = promote_limit(1);
+    s.ensure_job("j", "{}", None, None, JobRunState::Running)
+        .await
+        .unwrap();
+    let mut urls: Vec<CrawlUrl> = (0..limit)
+        .map(|i| CrawlUrl::new(format!("https://a.test/{i}"), 0))
+        .collect();
+    let mut urgent = CrawlUrl::new("https://a.test/urgent", 0);
+    urgent.priority = 1000;
+    urls.push(urgent);
+    for url in &mut urls {
+        url.not_before_ms = Some(5000);
+        s.admit("j", url, 1_000_000).await.unwrap();
+    }
+
+    let first = s.pop_ready("j", 1, 5000).await.unwrap();
+    assert_eq!(first[0].url, "https://a.test/0");
+    let second = s.pop_ready("j", 1, 5000).await.unwrap();
+    assert_eq!(second[0].url, "https://a.test/urgent");
+
+    let mut popped = 2;
+    loop {
+        let batch = s.pop_ready("j", 400, 5000).await.unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        popped += batch.len();
+    }
+    assert_eq!(popped, limit + 1);
+    assert_eq!(s.queued("j").await.unwrap(), 0);
 }
 
 pub async fn lease_is_exclusive(s: &dyn FrontierStore) {
@@ -405,6 +551,11 @@ where
     cancelled_job_admits_nothing_and_release_frees(&*make().await).await;
     requeue_after_release_drops_the_urls(&*make().await).await;
     mark_seen_makes_later_admit_a_duplicate(&*make().await).await;
+    ensure_job_never_changes_an_existing_job(&*make().await).await;
+    compare_and_set_state_checks_the_current_state(&*make().await).await;
+    released_job_admits_nothing(&*make().await).await;
+    skipped_urls_are_counted(&*make().await).await;
+    due_urls_are_promoted_in_bounded_steps(&*make().await).await;
     lease_is_exclusive(&*make().await).await;
 }
 

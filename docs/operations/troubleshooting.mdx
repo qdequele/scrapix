@@ -134,7 +134,7 @@ rpk group describe scrapix-frontier
 
 | Service | Memory Driver | Fix |
 |---------|--------------|-----|
-| Frontier | Bloom filters, URL queue | Reduce `BLOOM_CAPACITY`, `MAX_PENDING_PER_JOB` |
+| Frontier | URL queues and the URLs seen by each job (in Redis with `REDIS_URL`) | Set `REDIS_URL`, reduce `MAX_PENDING_PER_JOB` or the jobs' `max_pages` |
 | Crawler | HTTP connection pool, in-process robots.txt/DNS caches | Reduce `CONCURRENCY` |
 | Content | Batch buffer, AI responses | Reduce `BATCH_SIZE`, `AI_CONCURRENCY` |
 | Meilisearch | Index size | Add more RAM, optimize searchable attributes |
@@ -202,7 +202,7 @@ docker compose logs scrapix-api -f
 docker compose logs scrapix-crawler -f
 
 # Kubernetes
-kubectl -n scrapix logs -l app=scrapix-worker-crawler -f
+kubectl -n scrapix logs -l app.kubernetes.io/name=scrapix-worker-crawler -f
 ```
 
 ## API Diagnostic Endpoints

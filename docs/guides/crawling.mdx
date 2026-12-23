@@ -156,6 +156,12 @@ Respect target sites by controlling crawl speed:
 the crawler's `USER_AGENT`), or of `User-agent: *` when no group does. They
 apply to query strings too.
 
+A site that answers 4xx for `robots.txt` has no rules, and that answer, like
+the rules, is kept for an hour. When `robots.txt` cannot be read (`429`, 5xx,
+timeout, network error), the crawler tries again once, except after a timeout. If
+it still fails, the last rules it read in the past 24 hours apply; without
+any, **every URL is allowed**. It asks for the file again after a minute.
+
 ## JavaScript Rendering
 
 For SPAs and JavaScript-heavy pages, use the browser crawler:

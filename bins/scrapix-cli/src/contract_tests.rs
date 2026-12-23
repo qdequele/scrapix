@@ -162,15 +162,22 @@ fn responses_of_the_contract_parse() {
         "ErrorsResponse" => ErrorsResponse,
         "DomainsResponse" => DomainsResponse,
         "CrawlConfigRecord" => CrawlConfigRecord,
-        "EngineRecord" => EngineRecord,
-        "EngineIndex" => EngineIndex,
-        "ApiKeyResponse" => ApiKeyRecord,
-        "CreatedApiKeyResponse" => ApiKeyRecord,
-        "BillingResponse" => BillingResponse,
-        "TransactionResponse" => TransactionRecord,
-        "UserResponse" => WhoamiResponse,
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `/search` answers with Meilisearch's own body.
+#[test]
+fn search_totals_are_read() {
+    let response: SearchResponse = serde_json::from_value(json!({
+        "hits": [], "query": "q", "processingTimeMs": 1, "estimatedTotalHits": 3,
+    }))
+    .unwrap();
+    assert_eq!(response.processing_time_ms, Some(1));
+    assert_eq!(response.estimated_total_hits, Some(3));
+    // The `--json` output keeps its names.
+    let printed = serde_json::to_value(&response).unwrap();
+    assert_eq!(printed["estimated_total_hits"], 3);
 }
 
 /// A server answering `endpoint` with the contract's smallest response.

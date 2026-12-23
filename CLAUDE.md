@@ -28,8 +28,8 @@ One version, kept in sync by `scripts/prepare-release.sh` and enforced by
 CI's `Version sync` job: `[workspace.package] version` in `Cargo.toml`, the
 workspace crates in `Cargo.lock`, the contract versions (`info.version` in
 `contracts/openapi.json` and `contracts/openapi.engine.json`,
-`info(version = ...)` in `bins/scrapix-api/src/openapi.rs`), and the newest
-`CHANGELOG.md` section. The SDKs in `sdks/` version and tag on their own
+`info(version = ...)` in `bins/scrapix-api/src/openapi.rs`), the image tags
+of `deploy/kubernetes/overlays/prod`, and the newest `CHANGELOG.md` section. The SDKs in `sdks/` version and tag on their own
 (`sdk-*-vX.Y.Z`, `sdk-publish.yml`).
 
 - **Every PR**: add its entries under `## [Unreleased]` in `CHANGELOG.md`, in
@@ -264,16 +264,16 @@ scrapix analytics kpis --hours 24
 scrapix analytics top-domains --hours 24 --limit 10
 
 # Stats for a specific domain
-scrapix analytics domain-stats --domain example.com --hours 24
+scrapix analytics domain example.com --hours 24
 
 # Hourly crawl statistics
 scrapix analytics hourly --hours 24
 
 # Error breakdown by status code
-scrapix analytics error-dist --hours 24
+scrapix analytics errors --hours 24
 
 # Job statistics
-scrapix analytics job-stats --job-id abc123
+scrapix analytics job abc123
 
 # JSON output
 scrapix analytics kpis --json
@@ -409,7 +409,10 @@ Meilisearch target, the AI key) belongs to a Lab **project**, not a team.
 team, informational only. API keys and OAuth tokens carry their project; a
 console session names it with `X-Project-Id` (forwarded to introspection as
 the `project_id` hint, with `X-Account-Id` as `account_id`, and part of the
-cache key), and a session without one is 400 `project_required`. Lab service
+cache key), and a session without one is 400 `project_required`. On
+`/ws`, `/ws/job/{id}` and `/job/{id}/events` a session cookie may name them
+as `?project_id=` / `?account_id=` instead, from an origin of the CORS allow
+list only (`bins/scrapix-api/src/auth/origin.rs`, else 403). Lab service
 calls send `X-Scrapix-Project-Id`. The store columns are
 `jobs.project_id` and `lab_events.project_id`; events name `project_id`.
 Pipeline messages, `CrawlEvent`s, documents and ClickHouse rows keep the
@@ -439,7 +442,7 @@ The project is organized as a Cargo workspace with two main directories:
 
 **Library Crates (`crates/`):**
 - `scrapix-core` - Shared types, traits, configuration schemas, error types
-- `scrapix-frontier` - URL frontier with bloom filter deduplication, priority scheduling, SimHash/MinHash near-duplicate detection
+- `scrapix-frontier` - URL frontier store (exact dedup, priorities; Redis or in memory), politeness, SimHash/MinHash near-duplicate detection (used by the content worker)
 - `scrapix-crawler` - HTTP fetching (reqwest), JS rendering (chromiumoxide), robots.txt, DNS caching, proxy rotation
 - `scrapix-parser` - HTML parsing (scraper), content extraction, markdown conversion, language detection
 - `scrapix-extractor` - Feature extraction: metadata, JSON-LD/microdata schemas, custom CSS selectors, block splitting
@@ -472,9 +475,10 @@ The project is organized as a Cargo workspace with two main directories:
 
 ### Near-Duplicate Detection
 
-The frontier uses dual locality-sensitive hashing:
-- **SimHash:** 64-bit fingerprints for quick similarity checks (Hamming distance threshold ~10 bits)
-- **MinHash:** 128 hash functions for accurate Jaccard similarity estimation (threshold ~0.8)
+Optional (`ENABLE_DEDUP`, off by default), in the content worker, after the fetch,
+scoped per job and index:
+- **SimHash** (default): 64-bit fingerprints (Hamming distance threshold 3; indexed up to 7)
+- **MinHash** (`DEDUP_USE_SIMHASH=false`): 128 hash functions, Jaccard similarity threshold 0.85
 
 ## Crawl Pipeline Behavior
 
@@ -558,7 +562,10 @@ and the restarted engine finalizes those jobs again.
 - The crawl-creation response and `GET /job/{id}/status` both carry a
   `warnings` array: non-fatal notices about config fields the engine accepted
   but could not fully honor (see "Per-job config fields" below) plus
-  worker-raised warnings during the run.
+  worker-raised warnings during the run. They are stored with the job
+  (`jobs.warnings`).
+- A crawl has at most 10,000 `start_urls`; its creation runs in a task of its
+  own, so a client that disconnects does not leave seeds unpublished.
 
 ### Job accounting schema
 
@@ -589,7 +596,11 @@ schema) and is removed in the cleanup release.
   landed before an API restart can be double-counted (rare).
 - The API publishes `JobControl`s in request order (one queue, one task);
   a Running job silent and unbalanced for `RESUME_HEAL_AFTER_SECS` (60) gets
-  `Resume` re-published (no-op at the frontier for running jobs).
+  `Resume` re-published (no-op at the frontier for running jobs). A Cancel or
+  Finish that could not be sent is retried every 10 s, and those of crawls
+  ended in the last 24 h are sent again at API startup.
+- The API is a **single instance**: a second one on the same store takes part
+  of the events and fails the batch and extract jobs the first is running.
 - Stored/returned job configs mask proxy credentials and custom header
   values (as well as the Meilisearch key and webhook secrets); the crawler
   uses the in-memory values.
@@ -668,7 +679,8 @@ on its `WAKE_PORT` (default `8081`), a bare-TCP listener. Metric names are a con
 rename without updating the scrape config there. Current metrics:
 `scrapix_crawler_fetches_total{outcome}`,
 `scrapix_crawler_fetch_duration_seconds`, `scrapix_crawler_bytes_total`,
-`scrapix_frontier_admissions_total{result}`, `scrapix_frontier_queued{job}`,
+`scrapix_frontier_admissions_total{result}` (`Admission::label`, plus
+`recrawl_skipped` and `error`), `scrapix_frontier_queued{job}`,
 `scrapix_frontier_dispatched_total`, `scrapix_content_documents_total{outcome}`,
 `scrapix_content_flush_duration_seconds`, `scrapix_api_jobs{status}`,
 `scrapix_consumer_uncommitted{topic}`, `scrapix_lab_events_pending`,
@@ -937,7 +949,7 @@ KAFKA_BROKERS=localhost:19092 MEILISEARCH_URL=http://localhost:7700 MEILISEARCH_
 scrapix crawl examples/simple-crawl.json
 
 # 4. Monitor progress
-scrapix status <job_id>
+scrapix job <job_id>
 scrapix stats
 scrapix errors --last 10
 scrapix domains --top 5
@@ -996,10 +1008,10 @@ scrapix analytics kpis --hours 24
 scrapix analytics top-domains --limit 10
 
 # Error analysis
-scrapix analytics error-dist --hours 24
+scrapix analytics errors --hours 24
 
 # Job-specific stats
-scrapix analytics job-stats --job-id <job_id>
+scrapix analytics job <job_id>
 ```
 
 ### Benchmarking

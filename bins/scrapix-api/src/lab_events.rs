@@ -32,8 +32,9 @@ fn event(
     kind: &str,
     project_id: &str,
     api_key_id: Option<&str>,
-    data: Value,
+    mut data: Value,
 ) -> LabEvent {
+    drop_nul(&mut data);
     LabEvent {
         id,
         kind: kind.to_string(),
@@ -42,6 +43,17 @@ fn event(
         api_key_id: api_key_id.map(str::to_string),
         product: PRODUCT.to_string(),
         data,
+    }
+}
+
+/// Remove NUL characters from the strings of `value`: Postgres refuses them in
+/// the outbox, and a job's error can be the text of another server.
+fn drop_nul(value: &mut Value) {
+    match value {
+        Value::String(s) if s.contains('\0') => *s = crate::job_store::without_nul(s),
+        Value::Array(items) => items.iter_mut().for_each(drop_nul),
+        Value::Object(fields) => fields.values_mut().for_each(drop_nul),
+        _ => {}
     }
 }
 
@@ -711,6 +723,14 @@ mod tests {
         assert_eq!(e.data["description"], "Search 'abcde' (1 credit)");
         let f = LabEvent::crawl_final_usage("j", "acc", json!({}), "Job\r\n j\0".into());
         assert_eq!(f.data["description"], "Job j");
+    }
+
+    /// The error of a failed job can be the text of another server.
+    #[test]
+    fn a_nul_is_dropped_from_an_event() {
+        let data = json!({"error_message": "a\0b", "list": ["c\0", 1]});
+        let e = LabEvent::job_failed("j", "acc", data);
+        assert_eq!(e.data, json!({"error_message": "ab", "list": ["c", 1]}));
     }
 
     /// The engine's serialized events must satisfy the Lab-owned contract

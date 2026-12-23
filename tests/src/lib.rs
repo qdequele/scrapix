@@ -221,3 +221,61 @@ pub mod urls {
             .collect()
     }
 }
+
+/// The frontier of one running job, as the frontier service uses its store:
+/// URLs are normalized, then admitted once.
+pub struct TestFrontier {
+    store: scrapix_frontier::MemoryFrontierStore,
+}
+
+impl TestFrontier {
+    const JOB: &'static str = "job";
+
+    pub async fn new() -> Self {
+        use scrapix_frontier::FrontierStore;
+        let store = scrapix_frontier::MemoryFrontierStore::default();
+        store
+            .ensure_job(
+                Self::JOB,
+                "{}",
+                None,
+                None,
+                scrapix_frontier::JobRunState::Running,
+            )
+            .await
+            .expect("the memory store never fails");
+        Self { store }
+    }
+
+    /// Offer a URL to the frontier; true if it was new.
+    pub async fn offer(&self, mut url: scrapix_core::CrawlUrl) -> bool {
+        use scrapix_frontier::{Admission, FrontierStore};
+        let Some(normalized) = scrapix_core::url_normalize::normalize_entry_url(&url.url) else {
+            return false;
+        };
+        url.url = normalized;
+        self.store
+            .admit(Self::JOB, &url, usize::MAX)
+            .await
+            .expect("the job exists")
+            == Admission::Admitted
+    }
+
+    /// Up to `n` URLs to crawl now.
+    pub async fn next(&self, n: usize) -> Vec<scrapix_core::CrawlUrl> {
+        use scrapix_frontier::FrontierStore;
+        self.store
+            .pop_ready(Self::JOB, n, 0)
+            .await
+            .expect("the memory store never fails")
+    }
+
+    /// How many URLs are waiting.
+    pub async fn queued(&self) -> u64 {
+        use scrapix_frontier::FrontierStore;
+        self.store
+            .queued(Self::JOB)
+            .await
+            .expect("the memory store never fails")
+    }
+}

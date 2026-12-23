@@ -90,6 +90,7 @@ utoipa-scalar = { version = "0.3", features = ["axum"] }
 [dev-dependencies]
 scrapix-lab = { path = "../../crates/scrapix-lab", features = ["testing"] }
 wiremock = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 tempfile = "3"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }

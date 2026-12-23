@@ -16,17 +16,20 @@ fn check_kubectl() -> Result<()> {
     Ok(())
 }
 
-fn component_deployment(component: &str) -> Result<&str> {
+fn component_workload(component: &str) -> Result<&'static str> {
     match component {
-        "api" => Ok("scrapix-api"),
-        "frontier" => Ok("scrapix-frontier"),
-        "crawler" => Ok("scrapix-worker-crawler"),
-        "content" => Ok("scrapix-worker-content"),
+        "api" => Ok("deployment/scrapix-api"),
+        "frontier" => Ok("statefulset/scrapix-frontier"),
+        "crawler" => Ok("statefulset/scrapix-worker-crawler"),
+        "content" => Ok("statefulset/scrapix-worker-content"),
         _ => anyhow::bail!("Unknown component: {}", component),
     }
 }
 
-/// Selects the engine's own deployments, not its databases and broker.
+/// The kinds the engine's components and infrastructure run as.
+const WORKLOADS: &str = "deployment,statefulset";
+
+/// Selects the engine's own workloads, not its databases and broker.
 const ALL_COMPONENTS: &str = "app.kubernetes.io/name in \
      (scrapix-api,scrapix-frontier,scrapix-worker-crawler,scrapix-worker-content)";
 
@@ -82,14 +85,14 @@ pub fn handle_k8s_deploy(namespace: &str, overlay: &str, json: bool) -> Result<(
     }
 
     if !json {
-        print_info("Waiting for deployments to be ready...");
+        print_info("Waiting for the pods to be ready...");
     }
 
     let _ = Command::new("kubectl")
         .args([
             "rollout",
             "status",
-            "deployment",
+            WORKLOADS,
             "-n",
             namespace,
             "--timeout=300s",
@@ -167,7 +170,7 @@ pub fn handle_k8s_status(namespace: &str, watch: bool, json: bool) -> Result<()>
                 "2",
                 "kubectl",
                 "get",
-                "pods,svc,deployments",
+                "pods,svc,deployments,statefulsets",
                 "-n",
                 namespace,
                 "-o",
@@ -179,14 +182,21 @@ pub fn handle_k8s_status(namespace: &str, watch: bool, json: bool) -> Result<()>
 
     if json {
         let output = Command::new("kubectl")
-            .args(["get", "pods,svc,deployments", "-n", namespace, "-o", "json"])
+            .args([
+                "get",
+                "pods,svc,deployments,statefulsets",
+                "-n",
+                namespace,
+                "-o",
+                "json",
+            ])
             .output()
             .context("Failed to get status")?;
         println!("{}", String::from_utf8_lossy(&output.stdout));
     } else {
-        eprintln!("{}", "Deployments:".bold());
+        eprintln!("{}", "Workloads:".bold());
         let _ = Command::new("kubectl")
-            .args(["get", "deployments", "-n", namespace, "-o", "wide"])
+            .args(["get", WORKLOADS, "-n", namespace, "-o", "wide"])
             .status();
         eprintln!();
 
@@ -215,14 +225,12 @@ pub fn handle_k8s_status(namespace: &str, watch: bool, json: bool) -> Result<()>
 pub fn handle_k8s_logs(component: &str, namespace: &str, follow: bool) -> Result<()> {
     use std::process::Command;
 
-    let deployment;
     let mut args = vec!["logs", "-n", namespace, "--all-containers"];
     if component == "all" {
         // kubectl follows 5 pods at most by default.
         args.extend(["-l", ALL_COMPONENTS, "--prefix", "--max-log-requests=100"]);
     } else {
-        deployment = format!("deployment/{}", component_deployment(component)?);
-        args.push(&deployment);
+        args.push(component_workload(component)?);
     }
     if follow {
         args.push("-f");
@@ -247,26 +255,22 @@ pub fn handle_k8s_scale(component: &str, replicas: u32, namespace: &str, json: b
     }
 
     check_kubectl()?;
-    let deployment = component_deployment(component)?;
+    let workload = component_workload(component)?;
 
     if !json {
-        print_info(&format!(
-            "Scaling {} to {} replicas...",
-            deployment, replicas
-        ));
+        print_info(&format!("Scaling {} to {} replicas...", workload, replicas));
     }
 
     let status = Command::new("kubectl")
         .args([
             "scale",
-            "deployment",
-            deployment,
+            workload,
             "-n",
             namespace,
             &format!("--replicas={}", replicas),
         ])
         .status()
-        .context("Failed to scale deployment")?;
+        .context("Failed to scale")?;
 
     if !status.success() {
         anyhow::bail!("Scale command failed");
@@ -276,8 +280,7 @@ pub fn handle_k8s_scale(component: &str, replicas: u32, namespace: &str, json: b
         .args([
             "rollout",
             "status",
-            "deployment",
-            deployment,
+            workload,
             "-n",
             namespace,
             "--timeout=120s",
@@ -290,7 +293,7 @@ pub fn handle_k8s_scale(component: &str, replicas: u32, namespace: &str, json: b
             component, replicas
         );
     } else {
-        print_success(&format!("Scaled {} to {} replicas", deployment, replicas));
+        print_success(&format!("Scaled {} to {} replicas", workload, replicas));
     }
 
     Ok(())
@@ -299,11 +302,11 @@ pub fn handle_k8s_scale(component: &str, replicas: u32, namespace: &str, json: b
 pub fn handle_k8s_restart(component: &str, namespace: &str, json: bool) -> Result<()> {
     use std::process::Command;
 
-    let mut args = vec!["rollout", "restart", "deployment", "-n", namespace];
+    let mut args = vec!["rollout", "restart", "-n", namespace];
     if component == "all" {
-        args.extend(["-l", ALL_COMPONENTS]);
+        args.extend([WORKLOADS, "-l", ALL_COMPONENTS]);
     } else {
-        args.push(component_deployment(component)?);
+        args.push(component_workload(component)?);
     }
 
     check_kubectl()?;
@@ -319,7 +322,7 @@ pub fn handle_k8s_restart(component: &str, namespace: &str, json: bool) -> Resul
         .args([
             "rollout",
             "status",
-            "deployment",
+            WORKLOADS,
             "-n",
             namespace,
             "--timeout=120s",
@@ -397,21 +400,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn components_are_the_deployments_of_the_manifests() {
+    fn components_are_the_workloads_of_the_manifests() {
         let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/kubernetes/base");
         for (component, manifest) in [
             ("api", "api-deployment.yaml"),
-            ("frontier", "frontier-deployment.yaml"),
-            ("crawler", "crawler-worker-deployment.yaml"),
-            ("content", "content-worker-deployment.yaml"),
+            ("frontier", "frontier-statefulset.yaml"),
+            ("crawler", "crawler-worker-statefulset.yaml"),
+            ("content", "content-worker-statefulset.yaml"),
         ] {
-            let deployment = component_deployment(component).unwrap();
-            let manifest = std::fs::read_to_string(format!("{base}/{manifest}")).unwrap();
-            assert!(manifest.contains(&format!("\n  name: {deployment}\n")));
+            let (kind, name) = component_workload(component)
+                .unwrap()
+                .split_once('/')
+                .unwrap();
+            let manifest = std::fs::read_to_string(format!("{base}/{manifest}"))
+                .unwrap()
+                .to_lowercase();
+            assert!(manifest.contains(&format!("\nkind: {kind}\n")));
+            assert!(manifest.contains(&format!("\n  name: {name}\n")));
             // The label `ALL_COMPONENTS` selects.
-            let label = format!("app.kubernetes.io/name: {deployment}\n");
+            let label = format!("app.kubernetes.io/name: {name}\n");
             assert!(manifest.contains(&label));
-            assert!(ALL_COMPONENTS.contains(deployment));
+            assert!(ALL_COMPONENTS.contains(name));
         }
     }
 

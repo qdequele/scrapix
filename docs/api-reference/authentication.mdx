@@ -113,10 +113,31 @@ A viewer still lists jobs and reads their status, results and events
 (including the WebSockets), the diagnostics and the analytics pipes. API
 keys act as a member, whatever role their creator has.
 
-On the hosted engine, `/ws` and `/ws/job/{id}` also require authentication
-(a `scrapix_session` cookie or Bearer token) — the console's live job
-updates rely on `SESSION_COOKIE_DOMAIN` being set to a parent domain shared
-with the API (e.g. `scrapix.meilisearch.com`, which covers
-`api.scrapix.meilisearch.com`), so the browser can send the session cookie
-on the WebSocket upgrade. `/stats`, `/errors` and `/domains` stay public in
-hosted mode.
+`/stats`, `/errors` and `/domains` require authentication too, and answer
+for the caller's project.
+
+### Sessions on live routes
+
+`/ws`, `/ws/job/{id}` and `GET /job/{id}/events` require authentication like
+the other routes. A browser cannot set headers on a WebSocket or an
+`EventSource`, so on these three routes a session (the `scrapix_session`
+cookie) names its project in the query, and optionally its team:
+
+```javascript
+new WebSocket(`wss://api.example.com/ws/job/${id}?project_id=${projectId}`);
+new EventSource(`https://api.example.com/job/${id}/events?project_id=${projectId}`, {
+  withCredentials: true,
+});
+```
+
+- `project_id` and `account_id` are uuids, read like the `X-Project-Id` and
+  `X-Account-Id` headers, which win when they are sent. No other route reads
+  them, and API keys and OAuth tokens ignore them: they act in their own
+  project.
+- The page must be on an allowed origin (`CORS_ORIGINS` and the built-in
+  ones); any other `Origin`, or a WebSocket without one, is
+  `403 forbidden`. This applies to session cookies only: a script or a
+  server uses an API key.
+- The browser only sends the cookie when the Lab's `SESSION_COOKIE_DOMAIN`
+  is a parent domain shared with the API (e.g. `scrapix.meilisearch.com`,
+  which covers `api.scrapix.meilisearch.com`).

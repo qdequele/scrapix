@@ -666,6 +666,49 @@ mod tests {
         assert_eq!(body["code"], "QUERY_ERROR");
     }
 
+    /// What ClickHouse answers (tables, SQL, version) is not for the caller.
+    #[tokio::test]
+    async fn a_clickhouse_error_is_not_returned_to_the_caller() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string(
+                "Code: 60. DB::Exception: Table scrapix.request_events does not exist",
+            ))
+            .mount(&server)
+            .await;
+        let state = state_with_clickhouse(&server.uri()).await;
+        let res = run_pipe(
+            State(state.clone()),
+            tenant(ACCT),
+            Path("kpis.json".to_string()),
+            Query(Params::new()),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "Analytics are temporarily unavailable", "code": "QUERY_ERROR"})
+        );
+
+        let mut job = scrapix_core::JobState::with_project("j", "idx", ACCT);
+        job.start();
+        state.insert_job(job);
+        let err = crate::get_job_events_history(
+            State(state),
+            tenant(ACCT),
+            Path("j".to_string()),
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.code, "query_error");
+        assert_eq!(err.error, "Event history is temporarily unavailable");
+    }
+
     async fn list(
         caller: Option<Extension<AuthenticatedAccount>>,
         account_id: Option<&str>,

@@ -37,6 +37,17 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+/// `text` without NUL characters. Postgres refuses them, and an error or a
+/// warning can carry text of another server (a Meilisearch, an AI provider).
+pub(crate) fn without_nul(text: &str) -> String {
+    text.replace('\0', "")
+}
+
+/// The warnings of `job` as they are stored.
+pub(crate) fn stored_warnings(job: &JobState) -> serde_json::Value {
+    job.warnings.iter().map(|w| without_nul(w)).collect()
+}
+
 pub(crate) fn status_to_str(status: &JobStatus) -> &'static str {
     match status {
         JobStatus::Pending => "pending",
@@ -108,7 +119,7 @@ pub trait JobStore: Send + Sync {
     /// Full update of a job's mutable fields (lifecycle events: complete,
     /// fail, cancel).
     async fn update_job_full(&self, job: &JobState) -> Result<(), StoreError>;
-    /// Batch-update the counters of dirty jobs. Rows already terminal are
+    /// Batch-update the counters and warnings of dirty jobs. Rows already terminal are
     /// left alone (terminal rows are only written by `update_job_full`).
     async fn flush_job_counters(&self, snapshots: &[JobState]) -> Result<(), StoreError>;
     /// Persist per-job work-accounting snapshots.
@@ -122,6 +133,13 @@ pub trait JobStore: Send + Sync {
     async fn load_active_job_accounting(
         &self,
     ) -> Result<Vec<(String, serde_json::Value)>, StoreError>;
+    /// Crawls that ended (completed, failed or cancelled) since `since`,
+    /// most recent first, at most `limit`.
+    async fn recently_finished_crawls(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+        limit: i64,
+    ) -> Result<Vec<(String, JobStatus)>, StoreError>;
     /// One job, scoped to `project_id` when given.
     async fn get_job(&self, job_id: &str, project_id: Option<&str>) -> Option<JobState>;
     /// Jobs newest first, scoped to `project_id` and to `status` (a

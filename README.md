@@ -447,7 +447,7 @@ kubectl apply -k deploy/kubernetes/overlays/prod
 
 ## Near-Duplicate Detection
 
-Scrapix includes advanced near-duplicate detection using locality-sensitive hashing:
+With `ENABLE_DEDUP=true` (off by default), the content worker skips pages whose content nearly duplicates another page of the same crawl, using locality-sensitive hashing:
 
 ### SimHash (64-bit fingerprints)
 
@@ -460,7 +460,7 @@ let simhash = SimHash::new();
 let hash1 = simhash.hash(content1);
 let hash2 = simhash.hash(content2);
 
-// Hamming distance < 10 indicates near-duplicate
+// At most 3 different bits (DEDUP_SIMHASH_THRESHOLD) means near-duplicate
 let distance = SimHash::hamming_distance(hash1, hash2);
 ```
 
@@ -481,16 +481,14 @@ let similarity = MinHash::jaccard_similarity(&sig1, &sig2);
 
 ### NearDuplicateDetector
 
-Combines both methods with LSH buckets for efficient detection:
+Keeps the fingerprints of one method (SimHash, or MinHash with `use_simhash: false`) in an index and finds the page a new one duplicates:
 
 ```rust
 use scrapix_frontier::{NearDuplicateDetector, NearDuplicateConfig};
 
 let detector = NearDuplicateDetector::new(NearDuplicateConfig {
     use_simhash: true,
-    simhash_threshold: 10,  // Max Hamming distance
-    use_minhash: true,
-    minhash_threshold: 0.8, // Min Jaccard similarity
+    simhash_threshold: 3, // Max Hamming distance (indexed up to 7)
     ..Default::default()
 });
 
@@ -528,7 +526,7 @@ worker's `WAKE_PORT` (8081 by default):
 | `scrapix_crawler_fetches_total{outcome}` | Counter | Fetches by outcome (`crawled`/`not_modified`/`retry`/`failed`) |
 | `scrapix_crawler_fetch_duration_seconds` | Histogram | Wall time of one fetch attempt |
 | `scrapix_crawler_bytes_total` | Counter | Bytes downloaded |
-| `scrapix_frontier_admissions_total{result}` | Counter | Admission attempts (`admitted`/`duplicate`/`error`) |
+| `scrapix_frontier_admissions_total{result}` | Counter | Admission attempts (`admitted`/`duplicate`/`over_depth`/`over_max_pages`/`queue_full`/`job_not_running`/`recrawl_skipped`/`error`) |
 | `scrapix_frontier_queued{job}` | Gauge | Queued URL count, top 50 jobs by size |
 | `scrapix_frontier_dispatched_total` | Counter | URLs dispatched to the crawl topic |
 | `scrapix_content_documents_total{outcome}` | Counter | Pages handled (`success`/`failure`/`skipped`/`duplicate`) |

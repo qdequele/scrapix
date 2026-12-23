@@ -6,7 +6,7 @@
 #   scripts/prepare-release.sh auto            apply that suggestion
 #   scripts/prepare-release.sh patch|minor|major|X.Y.Z
 #                                              prepare that release
-#   scripts/prepare-release.sh --check         fail when the crate, Cargo.lock and the OpenAPI versions disagree
+#   scripts/prepare-release.sh --check         fail when the crate, Cargo.lock, OpenAPI and image versions disagree
 #   scripts/prepare-release.sh --notes X.Y.Z   print the CHANGELOG section of X.Y.Z
 #
 # A release edits, together or not at all:
@@ -15,7 +15,8 @@
 #      full-platform spec the Lab vendors) and contracts/openapi.engine.json
 #      (the engine's /openapi.json snapshot), and the `info(version = ...)`
 #      in bins/scrapix-api/src/openapi.rs that generates the latter;
-#   3. CHANGELOG.md: `## [Unreleased]` becomes `## [X.Y.Z] - YYYY-MM-DD` under a
+#   3. the image tags (`newTag: vX.Y.Z`) of deploy/kubernetes/overlays/prod;
+#   4. CHANGELOG.md: `## [Unreleased]` becomes `## [X.Y.Z] - YYYY-MM-DD` under a
 #      fresh empty [Unreleased], and the compare-link footer follows.
 #
 # Bumps are computed from the last `vX.Y.Z` tag, not from Cargo.toml, so the
@@ -38,6 +39,7 @@ CARGO_LOCK=Cargo.lock
 OPENAPI=contracts/openapi.json
 OPENAPI_ENGINE=contracts/openapi.engine.json
 OPENAPI_RS=bins/scrapix-api/src/openapi.rs
+KUSTOMIZATION=deploy/kubernetes/overlays/prod/kustomization.yaml
 CHANGELOG=CHANGELOG.md
 SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
 
@@ -80,6 +82,12 @@ contract_versions() {
   echo "$OPENAPI $(openapi_version "$OPENAPI")"
   echo "$OPENAPI_ENGINE $(openapi_version "$OPENAPI_ENGINE")"
   echo "$OPENAPI_RS $(openapi_rs_version)"
+}
+
+# The image tags of the production overlay, without their `v`: one line when
+# they all agree.
+image_versions() {
+  sed -n 's/^    newTag: v//p' "$KUSTOMIZATION" | sort -u
 }
 
 # "name version" for every Cargo.lock package without a `source`: the
@@ -196,7 +204,11 @@ EOF
   done <<EOF
 $(lock_workspace_versions)
 EOF
-  [ "$status" -eq 0 ] && echo "version $crate is consistent across $CARGO_TOML, $CARGO_LOCK, $OPENAPI, $OPENAPI_ENGINE and $OPENAPI_RS"
+  if [ "$(image_versions)" != "$crate" ]; then
+    echo "::error file=$KUSTOMIZATION::the image tags are '$(image_versions | xargs)' but the crate version is '$crate'; run scripts/prepare-release.sh" >&2
+    status=1
+  fi
+  [ "$status" -eq 0 ] && echo "version $crate is consistent across $CARGO_TOML, $CARGO_LOCK, $OPENAPI, $OPENAPI_ENGINE, $OPENAPI_RS and $KUSTOMIZATION"
   return "$status"
 }
 
@@ -304,6 +316,8 @@ cmd_prepare() {
       { print }
     ' "$OPENAPI_RS" >"$tmp/openapi.rs"
 
+    sed "s/^    newTag: v.*/    newTag: v$target/" "$KUSTOMIZATION" >"$tmp/kustomization.yaml"
+
     if $fold_changelog; then
       url="$(sed -n 's|^\[Unreleased\]: \(.*\)/compare/.*$|\1|p' "$CHANGELOG" | head -n 1)"
       awk -v ver="$target" -v date="$date" -v url="$url" -v prev="$tag" '
@@ -327,6 +341,7 @@ cmd_prepare() {
     [ "$(openapi_version "$tmp/openapi.json")" = "$target" ] || die "could not set info.version in $OPENAPI"
     [ "$(openapi_version "$tmp/openapi.engine.json")" = "$target" ] || die "could not set info.version in $OPENAPI_ENGINE"
     [ "$(OPENAPI_RS="$tmp/openapi.rs" openapi_rs_version)" = "$target" ] || die "could not set info(version) in $OPENAPI_RS"
+    [ "$(KUSTOMIZATION="$tmp/kustomization.yaml" image_versions)" = "$target" ] || die "could not set the image tags in $KUSTOMIZATION"
     CHANGELOG="$tmp/CHANGELOG.md" has_section "$target" || die "could not fold [Unreleased] in $CHANGELOG"
     while read -r name _; do
       [ -n "$name" ] || continue
@@ -345,9 +360,10 @@ EOF
     mv "$tmp/openapi.json" "$OPENAPI"
     mv "$tmp/openapi.engine.json" "$OPENAPI_ENGINE"
     mv "$tmp/openapi.rs" "$OPENAPI_RS"
+    mv "$tmp/kustomization.yaml" "$KUSTOMIZATION"
     mv "$tmp/CHANGELOG.md" "$CHANGELOG"
     echo "prepared v$target (was $crate; last tag ${tag:-none}):"
-    echo "  $CARGO_TOML, $CARGO_LOCK, $OPENAPI, $OPENAPI_ENGINE, $OPENAPI_RS -> $target"
+    echo "  $CARGO_TOML, $CARGO_LOCK, $OPENAPI, $OPENAPI_ENGINE, $OPENAPI_RS, $KUSTOMIZATION -> $target"
     if $fold_changelog; then echo "  $CHANGELOG: [Unreleased] -> [$target] - $date"; fi
   fi
 

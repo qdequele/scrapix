@@ -252,8 +252,6 @@ services:
       DOMAIN_DELAY_MS: 250
       MIN_DOMAIN_DELAY_MS: 25
       CONCURRENT_PER_DOMAIN: 8
-      BLOOM_CAPACITY: 10000000
-      BLOOM_FP_RATE: "0.01"
     volumes:
       - cargo-registry:/usr/local/cargo/registry
       - cargo-git:/usr/local/cargo/git

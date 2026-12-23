@@ -156,7 +156,9 @@ ws://localhost:8080/ws?token=<key>
 
 In hosted mode, `?token=` carries an account API key (`sk_live_…` /
 `sk_test_…`) and is checked exactly like an `X-API-Key` header; a browser on
-the console can instead rely on its session cookie.
+the console can instead rely on its session cookie, with its project in the
+query (`?project_id=<uuid>`) and from an allowed origin: see
+[Sessions on live routes](/api-reference/authentication#sessions-on-live-routes).
 
 A non-browser client (a server, a script) can use either the header form or
 `?token=` — both are accepted. When an `Authorization` or `X-API-Key` header

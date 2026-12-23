@@ -51,11 +51,12 @@ impl FrontierStore for TimeoutStore {
         template_json: &str,
         max_pages: Option<u64>,
         max_depth: Option<u32>,
-    ) -> Result<()> {
+        state: JobRunState,
+    ) -> Result<bool> {
         self.bounded(
             "ensure_job",
             self.inner
-                .ensure_job(job_id, template_json, max_pages, max_depth),
+                .ensure_job(job_id, template_json, max_pages, max_depth, state),
         )
         .await
     }
@@ -67,6 +68,11 @@ impl FrontierStore for TimeoutStore {
 
     async fn admit(&self, job_id: &str, url: &CrawlUrl, queue_cap: usize) -> Result<Admission> {
         self.bounded("admit", self.inner.admit(job_id, url, queue_cap))
+            .await
+    }
+
+    async fn count_skipped(&self, job_id: &str) -> Result<()> {
+        self.bounded("count_skipped", self.inner.count_skipped(job_id))
             .await
     }
 
@@ -96,6 +102,19 @@ impl FrontierStore for TimeoutStore {
     async fn set_state(&self, job_id: &str, state: JobRunState) -> Result<()> {
         self.bounded("set_state", self.inner.set_state(job_id, state))
             .await
+    }
+
+    async fn compare_and_set_state(
+        &self,
+        job_id: &str,
+        from: JobRunState,
+        to: JobRunState,
+    ) -> Result<bool> {
+        self.bounded(
+            "compare_and_set_state",
+            self.inner.compare_and_set_state(job_id, from, to),
+        )
+        .await
     }
 
     async fn state(&self, job_id: &str) -> Result<Option<JobRunState>> {

@@ -1,157 +1,77 @@
 //! Concurrency & Thread Safety Tests (P2)
 //!
-//! All frontier components (UrlDedup, PriorityQueue, PolitenessScheduler,
-//! LinkGraph, NearDuplicateDetector) use parking_lot::RwLock internally.
-//! These tests verify correct behavior under concurrent access.
+//! The frontier store, PolitenessScheduler, LinkGraph and
+//! NearDuplicateDetector are shared between tasks. These tests verify correct
+//! behavior under concurrent access.
 
 use scrapix_core::CrawlUrl;
-use scrapix_frontier::{
-    LinkGraph, NearDuplicateDetector, PolitenessScheduler, PriorityQueue, UrlDedup,
-};
+use scrapix_frontier::{LinkGraph, NearDuplicateDetector, PolitenessScheduler};
+use scrapix_tests::TestFrontier;
 use std::sync::Arc;
 use std::thread;
 
 // ============================================================================
-// UrlDedup concurrent access
+// Frontier store concurrent access
 // ============================================================================
 
-#[test]
-fn test_dedup_concurrent_mark_and_check() {
-    let dedup = Arc::new(UrlDedup::for_capacity(100_000, 0.01));
-    let mut handles = vec![];
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_admission_takes_each_url_once() {
+    let frontier = Arc::new(TestFrontier::new().await);
 
-    // 10 threads each marking 1000 URLs
-    for t in 0..10 {
-        let dedup = Arc::clone(&dedup);
-        handles.push(thread::spawn(move || {
-            for i in 0..1000 {
-                let url = format!("https://example.com/thread-{t}/page-{i}");
-                dedup.mark_seen(&url);
-            }
-        }));
-    }
-
-    for h in handles {
-        h.join().unwrap();
-    }
-
-    // All URLs should be seen
-    for t in 0..10 {
-        for i in 0..1000 {
-            let url = format!("https://example.com/thread-{t}/page-{i}");
-            assert!(dedup.is_seen(&url), "URL should be seen: {url}");
-        }
-    }
-}
-
-#[test]
-fn test_dedup_concurrent_check_and_mark_no_double_crawl() {
-    let dedup = Arc::new(UrlDedup::for_capacity(10_000, 0.01));
-    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-
-    let mut handles = vec![];
-
-    // 10 threads all trying to check_and_mark the same 100 URLs
+    // 10 tasks all offering the same 100 URLs
+    let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..10 {
-        let dedup = Arc::clone(&dedup);
-        let counter = Arc::clone(&counter);
-        handles.push(thread::spawn(move || {
+        let frontier = Arc::clone(&frontier);
+        tasks.spawn(async move {
+            let mut new = 0;
             for i in 0..100 {
-                let url = format!("https://example.com/page-{i}");
-                if !dedup.check_and_mark(&url) {
-                    // URL was new (not seen before)
-                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let url = CrawlUrl::new(format!("https://example.com/page-{i}"), 1);
+                if frontier.offer(url).await {
+                    new += 1;
                 }
             }
-        }));
+            new
+        });
     }
-
-    for h in handles {
-        h.join().unwrap();
-    }
-
-    // Each URL should be marked as new at most a handful of times
-    // (bloom filter + lock means near-perfect, but bloom filter has no atomicity guarantee
-    // between check and mark, so we allow some slack)
-    let total_new = counter.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(
-        total_new <= 200,
-        "Expected ~100 unique URLs but got {total_new} 'new' marks — possible race condition"
-    );
-    assert!(
-        total_new >= 100,
-        "Expected at least 100 unique URLs but got {total_new}"
-    );
+    let new: i32 = tasks.join_all().await.into_iter().sum();
+    assert_eq!(new, 100);
+    assert_eq!(frontier.queued().await, 100);
 }
 
-// ============================================================================
-// PriorityQueue concurrent access
-// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_admit_and_pop_lose_nothing() {
+    let frontier = Arc::new(TestFrontier::new().await);
 
-#[test]
-fn test_priority_queue_concurrent_push_pop() {
-    let queue = Arc::new(PriorityQueue::with_defaults());
-    let mut handles = vec![];
-
-    // 5 producer threads
+    let mut tasks = tokio::task::JoinSet::new();
     for t in 0..5 {
-        let queue = Arc::clone(&queue);
-        handles.push(thread::spawn(move || {
+        let (producer, consumer) = (Arc::clone(&frontier), Arc::clone(&frontier));
+        tasks.spawn(async move {
             for i in 0..200 {
-                queue.push(CrawlUrl::new(format!("https://example.com/t{t}/p{i}"), 1));
+                let url = CrawlUrl::new(format!("https://example.com/t{t}/p{i}"), 1);
+                assert!(producer.offer(url).await);
             }
-        }));
-    }
-
-    // 5 consumer threads
-    let consumed = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    for _ in 0..5 {
-        let queue = Arc::clone(&queue);
-        let consumed = Arc::clone(&consumed);
-        handles.push(thread::spawn(move || {
+            Vec::new()
+        });
+        tasks.spawn(async move {
+            let mut popped = Vec::new();
             for _ in 0..200 {
-                if queue.pop().is_some() {
-                    consumed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+                popped.extend(consumer.next(1).await);
+                tokio::task::yield_now().await;
             }
-        }));
+            popped
+        });
     }
-
-    for h in handles {
-        h.join().unwrap();
-    }
-
-    let total_consumed = consumed.load(std::sync::atomic::Ordering::Relaxed);
-    let remaining = queue.len();
-
-    // Total produced = 1000, so consumed + remaining should equal 1000
-    assert_eq!(
-        total_consumed + remaining as u64,
-        1000,
-        "No items should be lost: consumed={total_consumed}, remaining={remaining}"
-    );
-}
-
-#[test]
-fn test_priority_queue_pop_returns_none_when_empty() {
-    let queue = PriorityQueue::with_defaults();
-    assert!(queue.pop().is_none());
-    assert!(queue.is_empty());
-}
-
-#[test]
-fn test_priority_queue_push_many_and_pop_many() {
-    let queue = PriorityQueue::with_defaults();
-    let urls: Vec<CrawlUrl> = (0..50)
-        .map(|i| CrawlUrl::new(format!("https://example.com/p{i}"), 1))
+    let mut popped: Vec<String> = tasks
+        .join_all()
+        .await
+        .into_iter()
+        .flatten()
+        .map(|u| u.url)
         .collect();
-
-    queue.push_many(urls);
-    assert_eq!(queue.len(), 50);
-
-    let batch = queue.pop_many(20);
-    assert_eq!(batch.len(), 20);
-    assert_eq!(queue.len(), 30);
+    popped.extend(frontier.next(1000).await.into_iter().map(|u| u.url));
+    popped.sort();
+    popped.dedup();
+    assert_eq!(popped.len(), 1000);
 }
 
 // ============================================================================

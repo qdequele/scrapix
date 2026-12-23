@@ -98,7 +98,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 
 use scrapix_ai::{
     gateway_codes, AiClient, AiService, AiUsageContext, ExtractionConfig,
@@ -1542,11 +1542,12 @@ impl AppState {
     /// Publish a `JobControl` to the pipeline (frontier + workers). Queued,
     /// so a slow or blocked publish never delays the caller (a finalize
     /// batch, an HTTP request), and published by a single drainer task in
-    /// request order (a Pause and the Resume after it never swap). Best
-    /// effort: a send that fails or times out (5 s) is logged and dropped;
-    /// a lost Cancel/Finish/Pause is re-published by the self-heal on the
-    /// job's next pipeline event (`heal_control`), a lost Resume by
-    /// `heal_silent_running`.
+    /// request order (a Pause and the Resume after it never swap). A Cancel
+    /// or a Finish whose send fails or times out (5 s) is sent again until it
+    /// passes: the job may have no event left to heal it, and the frontier
+    /// would keep its state. After a restart `republish_finished` does it.
+    /// A lost Pause is re-published on the job's next pipeline event
+    /// (`heal_control`), a lost Resume by `heal_silent_running`.
     fn publish_control(&self, job_id: &str, action: JobAction) {
         self.ensure_control_drainer();
         self.controls_pending
@@ -1571,23 +1572,63 @@ impl AppState {
         let producer = self.producer.clone();
         let pending = self.controls_pending.clone();
         tokio::spawn(async move {
-            while let Some(control) = rx.recv().await {
-                let (job_id, action) = (control.job_id.clone(), control.action);
-                match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    producer.send(topic_names::JOB_STATUS, Some(&job_id), &control),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => {
-                        warn!(job_id = %job_id, ?action, error = %e, "Failed to publish JobControl")
+            // The Cancel/Finish still to send again, one per job.
+            let mut owed: HashMap<String, JobControl> = HashMap::new();
+            let mut retry = tokio::time::interval(CONTROL_RETRY_EVERY);
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    control = rx.recv() => {
+                        let Some(control) = control else { return };
+                        let ends_job =
+                            matches!(control.action, JobAction::Cancel | JobAction::Finish);
+                        let sent = send_control(&producer, &control).await;
+                        if ends_job && sent {
+                            owed.remove(&control.job_id);
+                        } else if ends_job {
+                            if owed.is_empty() {
+                                retry.reset();
+                            }
+                            owed.insert(control.job_id.clone(), control);
+                        }
+                        pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     }
-                    Err(_) => warn!(job_id = %job_id, ?action, "Timed out publishing JobControl"),
+                    _ = retry.tick(), if !owed.is_empty() => {
+                        let controls: Vec<JobControl> = owed.values().cloned().collect();
+                        for control in controls {
+                            if !send_control(&producer, &control).await {
+                                break;
+                            }
+                            owed.remove(&control.job_id);
+                        }
+                    }
                 }
-                pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
+    }
+
+    /// Tell the pipeline again, at startup, that the crawls that ended lately
+    /// are over: the process may have stopped before their Cancel or Finish
+    /// was sent. Applying one twice changes nothing.
+    async fn republish_finished(&self, store: &dyn job_store::JobStore) {
+        let since = chrono::Utc::now() - REPUBLISH_FINISHED_WITHIN;
+        let ended = match store
+            .recently_finished_crawls(since, MAX_REPUBLISHED_FINISHED)
+            .await
+        {
+            Ok(ended) => ended,
+            Err(e) => {
+                warn!(error = %e, "Failed to read the crawls that ended lately");
+                return;
+            }
+        };
+        for (job_id, status) in ended {
+            let action = match status {
+                JobStatus::Cancelled => JobAction::Cancel,
+                _ => JobAction::Finish,
+            };
+            self.publish_control(&job_id, action);
+        }
     }
 
     /// Wait (at most `timeout`) until every queued control was published.
@@ -2118,6 +2159,12 @@ impl AppState {
         if !batch.snapshots.is_empty() {
             if let Err(e) = store.flush_job_counters(&batch.snapshots).await {
                 warn!(error = %e, "Failed to flush job counters");
+                // A paused job may have no later event to mark it dirty: its
+                // status would stay `running` in the store.
+                if !matches!(e, job_store::StoreError::SchemaMissing(_)) {
+                    let ids = batch.snapshots.iter().map(|j| j.job_id.clone());
+                    self.crawl.dirty_jobs.write().extend(ids);
+                }
             }
         }
         let accounting = match store.flush_job_accounting(&batch.accounting).await {
@@ -2165,6 +2212,11 @@ impl AppState {
         if let Some(ref b) = self.analytics.job_event_batcher {
             if let Err(e) = b.flush().await {
                 warn!(error = %e, "Failed to flush ClickHouse job event batcher");
+            }
+        }
+        if let Some(ref b) = self.analytics.page_event_batcher {
+            if let Err(e) = b.flush().await {
+                warn!(error = %e, "Failed to flush ClickHouse page event batcher");
             }
         }
         if let Some(ref store) = self.job_store {
@@ -2555,6 +2607,7 @@ impl AppState {
                             j.warnings.push(message.clone());
                         }
                     });
+                    self.crawl.dirty_jobs.write().insert(job_id.to_string());
                 }
             }
             CrawlEvent::AiUsage { .. } => {
@@ -2780,6 +2833,20 @@ impl ElapsedSince for Option<std::time::Instant> {
     }
 }
 
+/// Publish one control; false (logged) if it failed or took more than 5 s.
+async fn send_control(producer: &AnyProducer, control: &JobControl) -> bool {
+    let (job_id, action) = (&control.job_id, control.action);
+    let send = producer.send(topic_names::JOB_STATUS, Some(job_id), control);
+    match tokio::time::timeout(Duration::from_secs(5), send).await {
+        Ok(Ok(_)) => return true,
+        Ok(Err(e)) => {
+            warn!(job_id = %job_id, ?action, error = %e, "Failed to publish JobControl")
+        }
+        Err(_) => warn!(job_id = %job_id, ?action, "Timed out publishing JobControl"),
+    }
+    false
+}
+
 /// Maximum distinct warnings kept per job.
 const MAX_JOB_WARNINGS: usize = 100;
 /// A paused job's in-flight pages may still report for this long before
@@ -2787,6 +2854,12 @@ const MAX_JOB_WARNINGS: usize = 100;
 const PAUSE_HEAL_GRACE: Duration = Duration::from_secs(5);
 /// At most one self-heal `JobControl` re-publish per job per this window.
 const CONTROL_REPUBLISH_EVERY: Duration = Duration::from_secs(10);
+/// Wait before a Cancel or a Finish that could not be sent is sent again.
+const CONTROL_RETRY_EVERY: Duration = Duration::from_secs(10);
+/// Crawls whose Cancel or Finish is sent again at startup: those that ended
+/// within this time, at most `MAX_REPUBLISHED_FINISHED` of them.
+const REPUBLISH_FINISHED_WITHIN: chrono::Duration = chrono::Duration::hours(24);
+const MAX_REPUBLISHED_FINISHED: i64 = 1_000;
 /// Bound on the per-job re-publish timestamps kept for rate limiting.
 const MAX_CONTROL_REPUBLISH_ENTRIES: usize = 10_000;
 
@@ -3475,6 +3548,7 @@ use crate::auth::AuthenticatedAccount;
 
 /// Resolved tenant context for an authenticated hosted request (any
 /// credential): the Lab project the request acts in.
+#[derive(Clone)]
 pub(crate) struct AccountContext {
     /// The tenant: jobs, usage, quotas and targets are the project's.
     pub project_id: String,
@@ -3806,6 +3880,37 @@ impl ScrapeSelector {
                 selectors: v.clone(),
             }),
             Self::Definition(d) => d.clone(),
+        }
+    }
+}
+
+impl ScrapeRequest {
+    /// The first requested option only a browser can provide, if any: such a
+    /// page is rendered, whatever `render_js` says.
+    fn browser_feature(&self) -> Option<&'static str> {
+        if self.render_js {
+            Some("JS rendering")
+        } else if self.formats.contains(&ScrapeFormat::Screenshot) {
+            Some("The screenshot format")
+        } else if !self.actions.is_empty() {
+            Some("Page actions")
+        } else if self.mobile {
+            Some("Mobile emulation")
+        } else {
+            None
+        }
+    }
+
+    /// Refuse a request that needs a browser on a server without one.
+    fn check_browser(&self, state: &AppState) -> Result<(), ApiError> {
+        match self.browser_feature() {
+            Some(feature) if state.browser_renderer.is_none() => Err(ApiError::new(
+                format!(
+                    "{feature} requires a browser, which is not available on this server (Chrome/Chromium not found)"
+                ),
+                "render_js_unavailable",
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -4285,6 +4390,48 @@ pub(crate) fn validate_selector_count(request: &ScrapeRequest) -> Result<(), Api
     Ok(())
 }
 
+/// Most bytes [`cut_elements`] may search: a fraction of a second.
+const MAX_CUT_SEARCH_BYTES: usize = 500_000_000;
+
+/// `html` without the `excluded` elements (serialization to number of
+/// elements), `None` when their text does not tell where they are. It does
+/// when it appears once per excluded element, in the page and in its
+/// serialization `normalized`: more in either is another part of the page
+/// with the same markup, which has to stay. `None` too when there is too much
+/// to search: each distinct element takes a pass over the page.
+fn cut_elements(html: &str, normalized: &str, excluded: &HashMap<String, usize>) -> Option<String> {
+    if excluded.len().saturating_mul(html.len()) > MAX_CUT_SEARCH_BYTES {
+        return None;
+    }
+    let mut cuts = Vec::new();
+    for (outer, count) in excluded {
+        let found = cuts.len();
+        cuts.extend(
+            html.match_indices(outer.as_str())
+                .take(count + 1)
+                .map(|(at, _)| at..at + outer.len()),
+        );
+        if cuts.len() - found != *count
+            || normalized
+                .match_indices(outer.as_str())
+                .take(count + 1)
+                .count()
+                != *count
+        {
+            return None;
+        }
+    }
+    cuts.sort_by_key(|cut| cut.start);
+    let mut kept = String::with_capacity(html.len());
+    let mut from = 0;
+    for cut in cuts {
+        kept.push_str(html.get(from..cut.start)?);
+        from = cut.end;
+    }
+    kept.push_str(html.get(from..)?);
+    Some(kept)
+}
+
 /// Apply the include/exclude CSS selectors to `html`, of which `document`
 /// is the parse. Returns the resulting HTML (`html` itself when nothing
 /// changed) and, when it is at hand, the parse of that result.
@@ -4293,7 +4440,8 @@ pub(crate) fn validate_selector_count(request: &ScrapeRequest) -> Result<(), Api
 /// elements are cut out of the source text, which keeps every other byte
 /// of the page as it was sent. That only works for an element whose
 /// serialization is its source text (quoted attributes, explicit closing
-/// tags, ...): when one is not found, the elements are detached from the
+/// tags, ...) and is not repeated elsewhere in the page: otherwise the
+/// elements are detached from the
 /// tree and the tree is serialized instead, so the element is removed
 /// (and the rest of the page comes out normalized by the HTML parser)
 /// rather than silently kept.
@@ -4377,27 +4525,15 @@ fn preprocess_document<'a>(
         return (working, Some(document));
     }
 
-    let mut result = working.into_owned();
-    let mut all_found = true;
+    // How many excluded elements share each serialization.
+    let mut excluded: HashMap<String, usize> = HashMap::new();
     for id in &targets {
-        let Some(outer) = document
-            .tree
-            .get(*id)
-            .and_then(ElementRef::wrap)
-            .map(|element| element.html())
-        else {
-            continue;
-        };
-        match result.find(&outer) {
-            Some(at) => result.replace_range(at..at + outer.len(), ""),
-            None => {
-                all_found = false;
-                break;
-            }
+        if let Some(element) = document.tree.get(*id).and_then(ElementRef::wrap) {
+            *excluded.entry(element.html()).or_default() += 1;
         }
     }
-    if all_found {
-        return (Cow::Owned(result), None);
+    if let Some(cut) = cut_elements(&working, &document.html(), &excluded) {
+        return (Cow::Owned(cut), None);
     }
 
     for id in &targets {
@@ -4819,16 +4955,12 @@ pub(crate) async fn perform_scrape(
     // plan that includes it.
     if let (Some(ref lab), Some(ref ctx)) = (&state.lab_api, &account_ctx) {
         billing::check_credits(lab, &ctx.project_id).await?;
-        let wants_browser = request.render_js
-            || request.formats.contains(&ScrapeFormat::Screenshot)
-            || !request.actions.is_empty()
-            || request.mobile;
         engine_jobs::enforce_limits(
             ctx,
             0,
             engine_jobs::PlanCheck {
                 max_depth: None,
-                js_rendering: wants_browser,
+                js_rendering: request.browser_feature().is_some(),
             },
         )?;
     }
@@ -4871,27 +5003,8 @@ pub(crate) async fn perform_scrape(
         .then(|| ScreenshotOptions {
             full_page: request.screenshot.as_ref().is_none_or(|s| s.full_page),
         });
-    let use_browser = request.render_js
-        || screenshot_opts.is_some()
-        || !request.actions.is_empty()
-        || request.mobile;
-    if use_browser && state.browser_renderer.is_none() {
-        let reason = if request.render_js {
-            "JS rendering"
-        } else if screenshot_opts.is_some() {
-            "The screenshot format"
-        } else if !request.actions.is_empty() {
-            "Page actions"
-        } else {
-            "Mobile emulation"
-        };
-        return Err(ApiError::new(
-            format!(
-                "{reason} requires a browser, which is not available on this server (Chrome/Chromium not found)"
-            ),
-            "render_js_unavailable",
-        ));
-    }
+    let use_browser = request.browser_feature().is_some();
+    request.check_browser(state)?;
 
     info!(url = %request.url, render_js = use_browser, "Scraping URL");
 
@@ -5622,6 +5735,11 @@ fn fan_out_worker_wakes() {
     }
 }
 
+/// Maximum start URLs of a crawl.
+const MAX_START_URLS: usize = 10_000;
+/// Seed URLs of a crawl published at once.
+const SEED_PUBLISH_CONCURRENCY: usize = 32;
+
 /// Validate a `CrawlConfig`, mapping `validator` errors to a 4xx `ApiError`.
 ///
 /// Extracted from `do_create_crawl` so it can be unit-tested without the
@@ -5631,6 +5749,16 @@ pub(crate) fn validate_crawl_config(config: &mut CrawlConfig) -> Result<(), ApiE
     config
         .validate()
         .map_err(|errors| ApiError::new(errors.to_string(), "validation_error"))?;
+    if config.start_urls.len() > MAX_START_URLS {
+        return Err(ApiError::new(
+            format!(
+                "start_urls: {} URLs, at most {MAX_START_URLS} per crawl (list more in a \
+                 sitemap and set sitemap.urls, or split the crawl)",
+                config.start_urls.len()
+            ),
+            "validation_error",
+        ));
+    }
     for (i, url) in config.start_urls.iter().enumerate() {
         check_http_url(url)
             .map_err(|msg| ApiError::new(format!("start_urls[{i}]: {msg}"), "validation_error"))?;
@@ -5971,6 +6099,29 @@ pub(crate) async fn do_create_crawl(
     // and published, since the frontier treats `None` as unbounded.
     engine_jobs::cap_unspecified_depth(&mut config.max_depth, account_ctx);
 
+    // In a task of its own: a client that disconnects drops this future, and
+    // a job stopped halfway would wait for seeds that were never published.
+    let start = start_crawl(state.clone(), config, account_ctx.cloned(), warnings);
+    tokio::spawn(start.in_current_span())
+        .await
+        .unwrap_or_else(|e| {
+            error!(error = %e, "Crawl creation task failed");
+            Err(ApiError::new(
+                "Failed to create the crawl",
+                "internal_error",
+            ))
+        })
+}
+
+/// Create the job of a checked `config`, store it and publish its seeds.
+async fn start_crawl(
+    state: Arc<AppState>,
+    config: CrawlConfig,
+    account_ctx: Option<AccountContext>,
+    warnings: Vec<String>,
+) -> Result<CreateCrawlResponse, ApiError> {
+    let account_ctx = account_ctx.as_ref();
+
     // Generate job ID
     let job_id = uuid::Uuid::new_v4().to_string();
 
@@ -6109,6 +6260,7 @@ pub(crate) async fn do_create_crawl(
         j.config = redact_crawl_config_for_storage(&config);
         // Real (unredacted) webhooks, kept in memory only, for delivery (SCR-72).
         j.webhooks = config.webhooks.iter().cloned().map(Arc::new).collect();
+        j.warnings = warnings.clone();
         j.started_at = Some(chrono::Utc::now());
         j.swap_temp_index = None;
         j.swap_meilisearch_url = replace_url;
@@ -6135,8 +6287,9 @@ pub(crate) async fn do_create_crawl(
     }
     state.mark_overlapping_runs(&job_id);
 
-    for url in &config.start_urls {
-        let crawl_url = CrawlUrl::seed(url);
+    use futures::StreamExt as _;
+    let seeds = config.start_urls.clone().into_iter().map(|url| {
+        let crawl_url = CrawlUrl::seed(&url);
         // Use pipeline_index_uid (temp index if replace_index, otherwise target)
         let msg = if has_patterns {
             UrlMessage::with_patterns(
@@ -6161,12 +6314,18 @@ pub(crate) async fn do_create_crawl(
         } else {
             msg
         };
-
-        match state
-            .producer
-            .send(topic_names::URL_FRONTIER, Some(&job_id), &msg)
-            .await
-        {
+        let (state, job_id) = (state.clone(), job_id.clone());
+        async move {
+            let sent = state
+                .producer
+                .send(topic_names::URL_FRONTIER, Some(&job_id), &msg)
+                .await;
+            (url, sent)
+        }
+    });
+    let mut sends = futures::stream::iter(seeds).buffer_unordered(SEED_PUBLISH_CONCURRENCY);
+    while let Some((url, sent)) = sends.next().await {
+        match sent {
             Ok(_) => {
                 urls_published += 1;
                 debug!(url = %url, job_id = %job_id, "Published seed URL to frontier");
@@ -6339,9 +6498,9 @@ enum MapFetchOutcome {
     Page(MapFetchResult),
     /// 429 or 503, or no answer in time: the site is pushing back, so
     /// `/map` lowers its concurrency.
-    Throttled,
-    /// Any other failure (non-2xx, not HTML, robots.txt, network).
-    Failed,
+    Throttled(ApiError),
+    /// Any other failure (non-2xx, robots.txt, network).
+    Failed(ApiError),
 }
 
 /// Links of an HTML document, relative ones resolved against its `<base
@@ -6563,16 +6722,29 @@ impl MapConcurrency {
     }
 }
 
-/// Fetch one page for `/map`: its title and description, and its links
-/// unless `head_only` (then only the `<head>` is downloaded).
+/// What a `/map` call reads of a page.
+#[derive(Clone, Copy, PartialEq)]
+enum MapRead {
+    /// Its links, title and description.
+    Links,
+    /// Its title and description: only the `<head>` is downloaded.
+    Head,
+    /// The same, best effort: a slow page goes without.
+    QuickHead,
+}
+
+/// Fetch one page for `/map`. A 2xx page that is not HTML has no title and
+/// no links.
 async fn map_fetch(
     fetcher: Arc<HttpFetcher>,
     browser: Option<Arc<CdpRenderer>>,
     url: String,
     domain: String,
-    head_only: bool,
+    read: MapRead,
 ) -> MapFetchOutcome {
     use scrapix_core::ScrapixError;
+
+    let head_only = read != MapRead::Links;
 
     let crawl_url = CrawlUrl::seed(&url);
     let result = if let Some(renderer) = browser {
@@ -6591,11 +6763,11 @@ async fn map_fetch(
             .await
             .map(|rendered| CdpRenderer::raw_page(&crawl_url, rendered))
     } else {
-        // A missing title is fine; a page whose links we follow gets more
-        // time and a retry (when the first attempt fails fast, e.g. a 503),
-        // since losing it loses everything below it. `budget` bounds the
+        // A missing title is fine; a page the rest of the map depends on
+        // gets more time and a retry (when the first attempt fails fast,
+        // e.g. a 503). `budget` bounds the
         // attempts and the backoff together.
-        let (budget, max_retries) = if head_only {
+        let (budget, max_retries) = if read == MapRead::QuickHead {
             (MAP_PAGE_TIMEOUT, 0)
         } else {
             (MAP_LINK_PAGE_TIMEOUT, 1)
@@ -6608,14 +6780,46 @@ async fn map_fetch(
         };
         match tokio::time::timeout(budget, fetcher.fetch_with_options(&crawl_url, options)).await {
             Ok(result) => result,
-            Err(_) => return MapFetchOutcome::Throttled,
+            Err(_) => {
+                return MapFetchOutcome::Throttled(ApiError::new(
+                    format!("{url} did not answer within {} s", budget.as_secs()),
+                    "timeout",
+                ))
+            }
         }
     };
     let page = match result {
         Ok(page) if (200..300).contains(&page.status) => page,
-        Ok(page) if matches!(page.status, 429 | 503) => return MapFetchOutcome::Throttled,
-        Err(ScrapixError::Timeout(_)) => return MapFetchOutcome::Throttled,
-        _ => return MapFetchOutcome::Failed,
+        Ok(page) => {
+            let status = page.status;
+            let reason = scrapix_crawler::bot_protection::detect(status, &page.headers, &page.html)
+                .map_or_else(|| format!("HTTP {status}"), |p| p.describe(status));
+            let error = ApiError::new(format!("Failed to fetch {url}: {reason}"), "fetch_error");
+            return if matches!(status, 429 | 503) {
+                MapFetchOutcome::Throttled(error)
+            } else {
+                MapFetchOutcome::Failed(error)
+            };
+        }
+        Err(e) if scrapix_crawler::is_unsupported_content_type(&e) => {
+            return MapFetchOutcome::Page(MapFetchResult {
+                title: None,
+                description: None,
+                child_links: Vec::new(),
+            })
+        }
+        Err(e @ ScrapixError::Timeout(_)) => {
+            return MapFetchOutcome::Throttled(ApiError::new(
+                format!("Failed to fetch {url}: {e}"),
+                "timeout",
+            ))
+        }
+        Err(e) => {
+            return MapFetchOutcome::Failed(ApiError::new(
+                format!("Failed to fetch {url}: {e}"),
+                "fetch_error",
+            ))
+        }
     };
 
     // Parsing a large page for its links is CPU work: off the runtime.
@@ -6644,7 +6848,10 @@ async fn map_fetch(
     }
     match tokio::task::spawn_blocking(parse).await {
         Ok(page) => MapFetchOutcome::Page(page),
-        Err(_) => MapFetchOutcome::Failed,
+        Err(_) => MapFetchOutcome::Failed(ApiError::new(
+            "Reading the page failed".to_string(),
+            "internal_error",
+        )),
     }
 }
 
@@ -6657,9 +6864,9 @@ async fn map_fetch_page(
     base_url: url::Url,
 ) -> Option<MapFetchResult> {
     let domain = base_url.host_str().unwrap_or("").to_string();
-    match map_fetch(fetcher, browser, url, domain, false).await {
+    match map_fetch(fetcher, browser, url, domain, MapRead::Links).await {
         MapFetchOutcome::Page(page) => Some(page),
-        MapFetchOutcome::Throttled | MapFetchOutcome::Failed => None,
+        MapFetchOutcome::Throttled(_) | MapFetchOutcome::Failed(_) => None,
     }
 }
 
@@ -6769,7 +6976,7 @@ pub(crate) async fn run_map(
         let url = request.url.clone();
         let domain = base_domain.clone();
         tasks.spawn(async move {
-            let outcome = map_fetch(fetcher, browser, url, domain, false).await;
+            let outcome = map_fetch(fetcher, browser, url, domain, MapRead::Links).await;
             (MAP_SEED_PENDING, 0, outcome)
         })
     });
@@ -6821,8 +7028,21 @@ pub(crate) async fn run_map(
         }
     }
 
-    // If no sitemap results (or sitemap disabled), seed with the input URL
-    if results.is_empty() {
+    // If no sitemap results (or sitemap disabled), seed with the input URL.
+    // The map then rests on that page alone: without an answer from it, the
+    // site was not reached and there is no map.
+    let from_start_page = results.is_empty();
+    let mut unreached = from_start_page.then(|| {
+        ApiError::new(
+            format!(
+                "{} did not answer within the map's {} s",
+                request.url,
+                MAP_DEADLINE.as_secs()
+            ),
+            "timeout",
+        )
+    });
+    if from_start_page {
         visited.insert(request.url.clone());
         results.push(MapLink {
             url: request.url.clone(),
@@ -6871,15 +7091,23 @@ pub(crate) async fn run_map(
             };
             // Once `limit` URLs are known, no new link would be kept.
             let follow_links = depth < max_depth && visited.len() < limit;
-            if !follow_links && !needs_html_fetch {
+            let is_start_page = from_start_page && index == 0;
+            if !follow_links && !needs_html_fetch && !is_start_page {
                 continue;
             }
+            let read = if follow_links {
+                MapRead::Links
+            } else if is_start_page {
+                MapRead::Head
+            } else {
+                MapRead::QuickHead
+            };
             let url = results[index].url.clone();
             let fetcher = fetcher.clone();
             let browser = browser.clone();
             let domain = base_domain.clone();
             tasks.spawn(async move {
-                let outcome = map_fetch(fetcher, browser, url, domain, !follow_links).await;
+                let outcome = map_fetch(fetcher, browser, url, domain, read).await;
                 (index, depth, outcome)
             });
         }
@@ -6906,6 +7134,7 @@ pub(crate) async fn run_map(
         };
         match outcome {
             MapFetchOutcome::Page(page) => {
+                unreached = None;
                 concurrency.on_success();
                 let link = &mut results[index];
                 if request.get_title {
@@ -6932,18 +7161,24 @@ pub(crate) async fn run_map(
                     queue.push_back((results.len() - 1, depth + 1));
                 }
             }
-            MapFetchOutcome::Throttled => {
+            MapFetchOutcome::Throttled(error) => {
+                unreached = unreached.map(|_| error);
                 concurrency.on_throttle(std::time::Instant::now());
                 debug!(
                     limit = concurrency.limit(),
                     "Map: site pushing back, lowering concurrency"
                 );
             }
-            MapFetchOutcome::Failed => {}
+            MapFetchOutcome::Failed(error) => unreached = unreached.map(|_| error),
         }
     }
     // Fetches still running past the deadline are not needed anymore.
     tasks.abort_all();
+
+    if let Some(error) = unreached {
+        warn!(url = %request.url, error = %error.error, "Map failed: the site could not be reached");
+        return Err(error);
+    }
 
     let mut links = results;
 
@@ -7543,7 +7778,7 @@ async fn get_job_events_history(
                 return ApiError::new(format!("filter: {message}"), "validation_error");
             }
             error!("get_page_events query failed for job {}: {}", job_id, e);
-            ApiError::new(format!("Failed to query event history: {e}"), "query_error")
+            ApiError::new("Event history is temporarily unavailable", "query_error")
         })?;
 
     let returned = raw_events.len();
@@ -8057,10 +8292,10 @@ async fn wire_mode(settings: &settings::EngineSettings) -> anyhow::Result<ModeWi
             info!(backend = store.backend(), "Job store ready (engine-owned)");
             let lab_api = Arc::new(lab_api);
             Ok(ModeWiring {
-                auth_mode: auth::AuthMode::Saas(Arc::new(auth::AuthState::new(
-                    lab_api.clone(),
-                    Some(lab_cfg.service_token.clone()),
-                ))),
+                auth_mode: auth::AuthMode::Saas(Arc::new(
+                    auth::AuthState::new(lab_api.clone(), Some(lab_cfg.service_token.clone()))
+                        .with_origins(auth::AllowedOrigins::from_env()),
+                )),
                 lab_outbox: Some(store.lab_outbox()),
                 job_store: store,
                 meili: Arc::new(meili::LabMeilisearchResolver {
@@ -8321,6 +8556,7 @@ pub async fn run_with_bus(
                 store.backend()
             );
         }
+        state.republish_finished(store.as_ref()).await;
     }
 
     // Shutdown coordination
@@ -8372,6 +8608,7 @@ pub async fn run_with_bus(
     let has_flush_work = request_batcher.is_some()
         || ai_usage_batcher.is_some()
         || job_event_batcher.is_some()
+        || page_event_batcher.is_some()
         || state.job_store.is_some();
     let (served_tx, served_rx) = tokio::sync::oneshot::channel::<()>();
     let flush_handle = if has_flush_work {
@@ -8445,33 +8682,11 @@ pub async fn run_with_bus(
     // body-size limits (CORS is added below).
     let mut app = router::build_router(state.clone(), &auth_mode);
 
-    // CORS: credential-aware
-    // When CORS_ORIGINS is set (comma-separated URLs), use those + *.meilisearch.com wildcard.
-    // When unset, fall back to localhost defaults.
-    let extra_origins: Vec<axum::http::HeaderValue> =
-        if let Ok(origins) = std::env::var("CORS_ORIGINS") {
-            origins
-                .split(',')
-                .filter_map(|s| s.trim().parse().ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
+    // CORS: credential-aware (built-in origins plus `CORS_ORIGINS`)
+    let origins = auth::AllowedOrigins::from_env();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _| {
-            let origin_str = origin.to_str().unwrap_or("");
-            // Always allow localhost dev
-            if origin_str == "http://localhost:3001" || origin_str == "http://127.0.0.1:3001" {
-                return true;
-            }
-            // Allow any *.meilisearch.com subdomain (https only)
-            if let Some(host) = origin_str.strip_prefix("https://") {
-                if host == "meilisearch.com" || host.ends_with(".meilisearch.com") {
-                    return true;
-                }
-            }
-            // Allow explicitly configured origins
-            extra_origins.iter().any(|allowed| allowed == origin)
+            origins.allows(origin)
         }))
         .allow_methods([
             axum::http::Method::GET,
@@ -8486,6 +8701,8 @@ pub async fn run_with_bus(
             axum::http::header::AUTHORIZATION,
             axum::http::header::COOKIE,
             axum::http::HeaderName::from_static("x-api-key"),
+            axum::http::HeaderName::from_static("x-project-id"),
+            axum::http::HeaderName::from_static("x-account-id"),
         ])
         .allow_credentials(true)
         .expose_headers([axum::http::header::SET_COOKIE]);
@@ -8749,6 +8966,49 @@ mod tests {
         let result = preprocess_html(html, &[".nonexistent".to_string()], &[]);
         // When include selector matches nothing, return original HTML
         assert!(result.contains("Hello"));
+    }
+
+    /// Only the matched element goes, not another one with the same markup.
+    #[test]
+    fn preprocess_html_excludes_the_matched_element_not_its_twin() {
+        let page = |note: &str| {
+            format!("<html><head></head><body><main><p class=\"n\">x</p></main><aside>{note}</aside></body></html>")
+        };
+        // As the parser writes it, and not.
+        for note in [r#"<p class="n">x</p>"#, "<p class=n>x</p>"] {
+            assert_eq!(
+                preprocess_html(&page(note), &[], &["aside .n".to_string()]),
+                page(""),
+                "{note}"
+            );
+        }
+        // Every twin is excluded: the rest of the page is untouched.
+        assert_eq!(
+            preprocess_html(
+                "<main><p class=\"n\">x</p><br/></main><aside><p class=\"n\">x</p></aside>",
+                &[],
+                &[".n".to_string()]
+            ),
+            "<main><br/></main><aside></aside>"
+        );
+    }
+
+    /// A page with thousands of different excluded elements takes the way
+    /// whose time does not grow with their number.
+    #[test]
+    fn preprocess_html_excludes_many_elements_quickly() {
+        let link = |i: usize| {
+            format!(
+                "<li><a href=\"/page/{i}\">Item number {i} {}</a></li>",
+                "x".repeat(60)
+            )
+        };
+        let html = format!("<ul>{}</ul>", (0..20_000).map(link).collect::<String>());
+        let many = (0..20_000).map(|i| (i.to_string(), 1)).collect();
+        assert!(cut_elements(&html, &html, &many).is_none());
+        let kept = preprocess_html(&html, &[], &["a".to_string()]);
+        assert_eq!(kept.matches("<li></li>").count(), 20_000);
+        assert!(!kept.contains("Item number"));
     }
 
     /// Nested matches come out once, in document order, whatever the order
@@ -9390,7 +9650,7 @@ mod tests {
         assert!(validate_crawl_config(&mut cfg).is_ok());
     }
 
-    fn crawl_config(v: serde_json::Value) -> CrawlConfig {
+    pub(super) fn crawl_config(v: serde_json::Value) -> CrawlConfig {
         serde_json::from_value(v).unwrap()
     }
 
@@ -10167,6 +10427,13 @@ mod lifecycle_tests {
         ) -> Result<Vec<(String, serde_json::Value)>, job_store::StoreError> {
             Ok(Vec::new())
         }
+        async fn recently_finished_crawls(
+            &self,
+            _: chrono::DateTime<chrono::Utc>,
+            _: i64,
+        ) -> Result<Vec<(String, JobStatus)>, job_store::StoreError> {
+            Ok(Vec::new())
+        }
         async fn get_job(&self, _: &str, _: Option<&str>) -> Option<JobState> {
             None
         }
@@ -10253,6 +10520,93 @@ mod lifecycle_tests {
             vec![(created.job_id, JobStatus::Running, false)],
             "one insert, of the running job, before any seed was published"
         );
+    }
+
+    /// A client that disconnects while the seeds are being published: they
+    /// are all published, or the job could never balance.
+    #[tokio::test]
+    async fn a_client_that_disconnects_does_not_stop_the_publishing_of_seeds() {
+        // One message per topic: a second seed waits until the first is read.
+        let bus = ChannelBus::with_capacity(1);
+        let frontier = bus.consumer();
+        frontier.subscribe(&[topic_names::URL_FRONTIER]).unwrap();
+        let state = Arc::new(test_state(&bus));
+        let urls: Vec<String> = (0..50).map(|n| format!("https://a.test/{n}")).collect();
+        let config = super::tests::crawl_config(serde_json::json!({
+            "start_urls": urls, "index_uid": "a",
+            "meilisearch": {"url": "http://127.0.0.1:7700", "api_key": "k"}
+        }));
+        let request = {
+            let state = state.clone();
+            tokio::spawn(async move { do_create_crawl(&state, config, None).await.map(|_| ()) })
+        };
+        let next_seed = || frontier.poll_one::<UrlMessage>(Duration::from_millis(500));
+        let mut published = vec![next_seed().await.unwrap().expect("first seed").url.url];
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+
+        while let Some(seed) = next_seed().await.unwrap() {
+            published.push(seed.url.url);
+        }
+        published.sort();
+        let mut urls = urls;
+        urls.sort();
+        assert_eq!(published, urls);
+        let job = state.list_jobs(1, 0).remove(0);
+        let accounting = state.crawl.accounting.read();
+        assert_eq!(accounting[&job.job_id].seeds_published, 50);
+    }
+
+    #[test]
+    fn a_crawl_has_at_most_max_start_urls() {
+        let config = |n: usize| {
+            super::tests::crawl_config(serde_json::json!({
+                "start_urls": vec!["https://a.test"; n], "index_uid": "a",
+                "meilisearch": {"url": "http://127.0.0.1:7700", "api_key": "k"}
+            }))
+        };
+        assert!(validate_crawl_config(&mut config(MAX_START_URLS)).is_ok());
+        let err = validate_crawl_config(&mut config(MAX_START_URLS + 1)).unwrap_err();
+        assert_eq!(err.code, "validation_error");
+        assert!(err.error.contains("at most 10000"), "{}", err.error);
+    }
+
+    /// The warnings about the config, and those of the workers, are read back
+    /// from the store once the job is no longer in memory.
+    #[tokio::test]
+    async fn job_warnings_survive_a_restart() {
+        let bus = ChannelBus::new();
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("w.db").display());
+        let store: Arc<dyn job_store::JobStore> =
+            Arc::new(job_store::SqliteJobStore::open(&url).await.unwrap());
+        let mut state = test_state(&bus);
+        state.job_store = Some(store.clone());
+        let state = Arc::new(state);
+        let config = super::tests::crawl_config(serde_json::json!({
+            "start_urls": ["https://a.test/"], "index_uid": "a",
+            "concurrency": {"browser_pool_size": 77},
+            "meilisearch": {"url": "http://127.0.0.1:7700", "api_key": "k"}
+        }));
+
+        let created = do_create_crawl(&state, config, None).await.unwrap();
+        assert_eq!(created.warnings.len(), 1);
+        let id = created.job_id;
+        assert_eq!(state.get_job(&id).unwrap().warnings, created.warnings);
+        assert_eq!(
+            store.get_job(&id, None).await.unwrap().warnings,
+            created.warnings
+        );
+
+        let raised = CrawlEvent::JobWarning {
+            job_id: id.clone(),
+            message: "from a worker".into(),
+            timestamp: 0,
+        };
+        state.process_event(&id, &raised);
+        state.flush_to_db(store.as_ref()).await;
+        let stored = store.get_job(&id, None).await.unwrap().warnings;
+        assert_eq!(stored, [created.warnings[0].as_str(), "from a worker"]);
     }
 
     #[tokio::test]
@@ -10698,6 +11052,8 @@ mod lifecycle_tests {
         active: parking_lot::Mutex<Vec<String>>,
         /// Whether `insert_job` fails.
         refuses_inserts: std::sync::atomic::AtomicBool,
+        /// Whether `flush_job_counters` fails.
+        refuses_counters: std::sync::atomic::AtomicBool,
     }
 
     impl TerminalStore {
@@ -10743,6 +11099,9 @@ mod lifecycle_tests {
             &self,
             snapshots: &[JobState],
         ) -> Result<(), job_store::StoreError> {
+            if self.refuses_counters.load(Ordering::Relaxed) {
+                return Err(job_store::StoreError::Other("down".into()));
+            }
             self.counters.lock().extend(
                 snapshots
                     .iter()
@@ -10762,6 +11121,13 @@ mod lifecycle_tests {
         async fn load_active_job_accounting(
             &self,
         ) -> Result<Vec<(String, serde_json::Value)>, job_store::StoreError> {
+            Ok(Vec::new())
+        }
+        async fn recently_finished_crawls(
+            &self,
+            _: chrono::DateTime<chrono::Utc>,
+            _: i64,
+        ) -> Result<Vec<(String, JobStatus)>, job_store::StoreError> {
             Ok(Vec::new())
         }
         async fn get_job(&self, _: &str, _: Option<&str>) -> Option<JobState> {
@@ -13575,6 +13941,82 @@ mod lifecycle_tests {
         assert!(next_control(&control).await.is_none());
     }
 
+    /// A Finish that could not be sent is sent again without waiting for an
+    /// event of its job: a completed job has none left.
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_that_could_not_be_sent_is_sent_again() {
+        // One message per topic: the second control is stuck behind the first.
+        let bus = ChannelBus::with_capacity(1);
+        let control = bus.consumer();
+        control.subscribe(&[topic_names::JOB_STATUS]).unwrap();
+        let state = test_state(&bus);
+        state.publish_control("a", JobAction::Finish);
+        state.publish_control("b", JobAction::Finish);
+        state.publish_control("c", JobAction::Pause);
+        assert!(state.drain_controls(Duration::from_secs(60)).await);
+
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            if let Some(ctl) = next_control(&control).await {
+                got.push((ctl.job_id, ctl.action));
+            }
+        }
+        let finish = |id: &str| (id.to_string(), JobAction::Finish);
+        assert_eq!(got, vec![finish("a"), finish("b")]);
+    }
+
+    #[tokio::test]
+    async fn crawls_that_ended_lately_are_finished_again_at_startup() {
+        use job_store::JobStore as _;
+        let bus = ChannelBus::new();
+        let control = bus.consumer();
+        control.subscribe(&[topic_names::JOB_STATUS]).unwrap();
+        let state = test_state(&bus);
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("f.db").display());
+        let store = job_store::SqliteJobStore::open(&url).await.unwrap();
+        for (id, status, hours) in [
+            ("done", JobStatus::Completed, 1),
+            ("cancelled", JobStatus::Cancelled, 2),
+            ("old", JobStatus::Completed, 25),
+        ] {
+            let mut job = JobState::new(id, "idx");
+            job.status = status;
+            job.completed_at = Some(chrono::Utc::now() - chrono::Duration::hours(hours));
+            store.insert_job(&job).await.unwrap();
+        }
+
+        state.republish_finished(&store).await;
+
+        for expected in [
+            ("done", JobAction::Finish),
+            ("cancelled", JobAction::Cancel),
+        ] {
+            let ctl = next_control(&control).await.expect("control published");
+            assert_eq!((ctl.job_id.as_str(), ctl.action), expected);
+        }
+        assert!(next_control(&control).await.is_none());
+    }
+
+    /// A paused job has no later event: a failed counter flush must keep it
+    /// dirty, or the store says `running` and a restart resumes the crawl.
+    #[tokio::test]
+    async fn a_pause_is_stored_after_a_failed_counter_flush() {
+        let bus = ChannelBus::new();
+        let state = test_state(&bus);
+        running_job(&state, "j1", 1);
+        state.pause("j1").unwrap();
+        let store = TerminalStore::default();
+        store.refuses_counters.store(true, Ordering::Relaxed);
+        state.flush_to_db(&store).await;
+        store.refuses_counters.store(false, Ordering::Relaxed);
+        state.flush_to_db(&store).await;
+        let stored = store.counters.lock().clone();
+        assert_eq!(stored, vec![("j1".to_string(), JobStatus::Paused)]);
+        state.flush_to_db(&store).await;
+        assert_eq!(store.counters.lock().len(), 1, "written once");
+    }
+
     /// Final review fix 2b: a Running job that is not balanced and has had
     /// no event for `resume_heal_after` may have lost its Resume: re-publish
     /// Resume, at most once per `CONTROL_REPUBLISH_EVERY`.
@@ -14301,6 +14743,20 @@ mod lifecycle_tests {
             let rows = usize::from(end != "nothing");
             assert_eq!(batcher.pending_count(), rows, "{end}");
         }
+    }
+
+    #[tokio::test]
+    async fn page_events_are_flushed_with_the_others() {
+        let bus = ChannelBus::new();
+        let mut state = test_state(&bus);
+        let storage = ClickHouseStorage::new(offline_clickhouse()).await.unwrap();
+        let batcher = Arc::new(PageEventBatcher::new(storage, 100, "page_events"));
+        state.analytics.page_event_batcher = Some(batcher.clone());
+        let event = crawl_event_to_page_event("j1", &crawled("j1", "m1")).unwrap();
+        batcher.add(event).await.unwrap();
+
+        state.flush_all().await;
+        assert_eq!(batcher.pending_count(), 0);
     }
 
     #[tokio::test]

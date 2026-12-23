@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use scrapix_core::JobState;
+use scrapix_core::{JobState, JobStatus};
 use serde_json::value::{RawValue, Value};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
@@ -10,7 +10,7 @@ use sqlx::sqlite::{
 use sqlx::Row;
 use tracing::{debug, warn};
 
-use super::{status_to_str, str_to_status, JobStore, StoreError};
+use super::{status_to_str, stored_warnings, str_to_status, without_nul, JobStore, StoreError};
 
 /// The engine's own schema (`jobs`, `job_results`, `lab_events`), tracked in
 /// `_sqlx_migrations`.
@@ -38,6 +38,10 @@ fn json_text(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".into())
 }
 
+fn warnings_text(job: &JobState) -> String {
+    json_text(&stored_warnings(job))
+}
+
 /// The AI usage kept in the row's `accounting` snapshot (see the Postgres
 /// store's `stored_ai_usage`); empty when there is none.
 fn stored_ai_usage(row: &SqliteRow) -> scrapix_core::AiUsage {
@@ -54,6 +58,7 @@ fn row_to_job(row: &SqliteRow) -> JobState {
     let job_id: String = row.get("job_id");
     let start_urls: String = row.get("start_urls");
     let config: Option<String> = row.get("config");
+    let warnings: String = row.get("warnings");
     JobState {
         status: str_to_status(&row.get::<String, _>("status")),
         index_uid: row.get("index_uid"),
@@ -78,7 +83,7 @@ fn row_to_job(row: &SqliteRow) -> JobState {
         swap_temp_index: row.get("swap_temp_index"),
         swap_meilisearch_url: row.get("swap_meilisearch_url"),
         swap_meilisearch_api_key: row.get("swap_meilisearch_api_key"),
-        warnings: Vec::new(),
+        warnings: serde_json::from_str(&warnings).unwrap_or_default(),
         ai_usage: stored_ai_usage(row),
         // Webhook auth secrets are never persisted; a job recovered from
         // SQLite after a restart has no real webhooks to deliver to.
@@ -144,8 +149,9 @@ impl JobStore for SqliteJobStore {
             "INSERT INTO jobs (job_id, status, index_uid, project_id, api_key_id,
                 pages_crawled, pages_indexed, documents_sent, errors, bytes_downloaded,
                 started_at, completed_at, crawl_rate, eta_seconds, error_message,
-                start_urls, max_pages, config, swap_temp_index, swap_meilisearch_url, swap_meilisearch_api_key)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                start_urls, max_pages, config, swap_temp_index, swap_meilisearch_url, swap_meilisearch_api_key,
+                warnings)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT (job_id) DO NOTHING",
         )
         .bind(&job.job_id)
@@ -162,13 +168,14 @@ impl JobStore for SqliteJobStore {
         .bind(ts(job.completed_at))
         .bind(job.crawl_rate)
         .bind(job.eta_seconds.map(|v| v as i64))
-        .bind(&job.error_message)
+        .bind(job.error_message.as_deref().map(without_nul))
         .bind(serde_json::to_string(&job.start_urls).unwrap_or_else(|_| "[]".into()))
         .bind(job.max_pages.map(|v| v as i64))
         .bind(job.config.as_ref().map(json_text))
         .bind(&job.swap_temp_index)
         .bind(&job.swap_meilisearch_url)
         .bind(&job.swap_meilisearch_api_key)
+        .bind(warnings_text(job))
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -182,7 +189,7 @@ impl JobStore for SqliteJobStore {
         sqlx::query(
             "UPDATE jobs SET status = ?, pages_crawled = ?, pages_indexed = ?, documents_sent = ?,
                 errors = ?, bytes_downloaded = ?, started_at = ?, completed_at = ?,
-                crawl_rate = ?, eta_seconds = ?, error_message = ?
+                crawl_rate = ?, eta_seconds = ?, error_message = ?, warnings = ?
              WHERE job_id = ?",
         )
         .bind(status_to_str(&job.status))
@@ -195,7 +202,8 @@ impl JobStore for SqliteJobStore {
         .bind(ts(job.completed_at))
         .bind(job.crawl_rate)
         .bind(job.eta_seconds.map(|v| v as i64))
-        .bind(&job.error_message)
+        .bind(job.error_message.as_deref().map(without_nul))
+        .bind(warnings_text(job))
         .bind(&job.job_id)
         .execute(&self.pool)
         .await
@@ -215,7 +223,7 @@ impl JobStore for SqliteJobStore {
         for j in snapshots {
             let result = sqlx::query(
                 "UPDATE jobs SET status = ?, pages_crawled = ?, pages_indexed = ?, documents_sent = ?,
-                    errors = ?, bytes_downloaded = ?, crawl_rate = ?, eta_seconds = ?
+                    errors = ?, bytes_downloaded = ?, crawl_rate = ?, eta_seconds = ?, warnings = ?
                  WHERE job_id = ? AND status NOT IN ('completed','failed','cancelled')
                    AND ? NOT IN ('completed','failed','cancelled')",
             )
@@ -227,6 +235,7 @@ impl JobStore for SqliteJobStore {
             .bind(j.bytes_downloaded as i64)
             .bind(j.crawl_rate)
             .bind(j.eta_seconds.map(|v| v as i64))
+            .bind(warnings_text(j))
             .bind(&j.job_id)
             .bind(status_to_str(&j.status))
             .execute(&mut *tx)
@@ -300,6 +309,28 @@ impl JobStore for SqliteJobStore {
                 let acc: String = r.try_get("accounting").ok()?;
                 Some((id, serde_json::from_str(&acc).ok()?))
             })
+            .collect())
+    }
+
+    async fn recently_finished_crawls(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+        limit: i64,
+    ) -> Result<Vec<(String, JobStatus)>, StoreError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT job_id, status FROM jobs
+             WHERE status IN ('completed','failed','cancelled') AND completed_at >= ?
+               AND COALESCE(json_extract(config, '$.job_type'), 'crawl') = 'crawl'
+             ORDER BY completed_at DESC LIMIT ?",
+        )
+        .bind(ts(Some(since)))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(other)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, status)| (id, str_to_status(&status)))
             .collect())
     }
 

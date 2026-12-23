@@ -71,7 +71,7 @@ In distributed mode, each service scales independently, except the API.
 | API overloaded | High latency on `/crawl` endpoint | Give the API more CPU and memory (it runs as one instance) |
 
 <Warning>
-The API is a single instance: it keeps the running jobs and their accounting in memory. A second instance takes part of their events, and those jobs never complete. Run one, and stop the old one before starting the new one when you upgrade. The other services scale out.
+The API is a single instance: it keeps the running jobs and their accounting in memory. A second instance takes part of their events, and those jobs never complete. It also marks the batch scrapes, extractions and crawl suggestions the first one is running as failed, since it takes them for jobs a stopped process left behind. Run one, and stop the old one before starting the new one when you upgrade. The other services scale out.
 </Warning>
 
 ### Horizontal Pod Autoscaling (Kubernetes)
@@ -101,7 +101,7 @@ spec:
 
 ### KEDA Autoscaling (Kafka Lag-Based)
 
-The Scaleway overlay uses KEDA for Kafka-lag-based scaling — workers scale to zero when there's no work:
+The Scaleway overlay uses KEDA for Kafka-lag-based scaling — crawlers and content workers scale to zero when there's no work. The frontier keeps one replica: its queued URLs wait in Redis, so Kafka lag does not show them.
 
 ```yaml
 apiVersion: keda.sh/v1alpha1
@@ -110,6 +110,7 @@ metadata:
   name: crawler-scaledobject
 spec:
   scaleTargetRef:
+    kind: StatefulSet
     name: scrapix-worker-crawler
   minReplicaCount: 0
   maxReplicaCount: 20

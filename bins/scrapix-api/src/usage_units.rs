@@ -9,22 +9,20 @@ use scrapix_core::FeaturesConfig;
 /// Feature formats requested for one page of `/scrape`, a document scrape
 /// or a `/parse` upload: `markdown`, `links`, `metadata`, `screenshot`,
 /// `schema`, `blocks`. Base formats (`html`, `rawhtml`, `content`) are not
-/// counted. Reported as that page's `feature_pages` unit.
+/// counted, and a format asked for twice counts once. Reported as that page's
+/// `feature_pages` unit.
 pub(crate) fn feature_format_count(formats: &[ScrapeFormat]) -> u64 {
-    formats
-        .iter()
-        .filter(|f| {
-            matches!(
-                f,
-                ScrapeFormat::Markdown
-                    | ScrapeFormat::Links
-                    | ScrapeFormat::Metadata
-                    | ScrapeFormat::Screenshot
-                    | ScrapeFormat::Schema
-                    | ScrapeFormat::Blocks
-            )
-        })
-        .count() as u64
+    [
+        ScrapeFormat::Markdown,
+        ScrapeFormat::Links,
+        ScrapeFormat::Metadata,
+        ScrapeFormat::Screenshot,
+        ScrapeFormat::Schema,
+        ScrapeFormat::Blocks,
+    ]
+    .iter()
+    .filter(|f| formats.contains(f))
+    .count() as u64
 }
 
 /// Enabled non-AI page features of a crawl (`metadata`, `markdown`,
@@ -72,6 +70,18 @@ mod tests {
                 ScrapeFormat::Html,
             ]),
             6
+        );
+    }
+
+    #[test]
+    fn a_repeated_format_counts_once() {
+        assert_eq!(
+            feature_format_count(&[
+                ScrapeFormat::Markdown,
+                ScrapeFormat::Markdown,
+                ScrapeFormat::Links
+            ]),
+            2
         );
     }
 

@@ -593,10 +593,10 @@ impl SitemapParser {
         let (mut values, mut known) = (Seen::default(), Seen::default());
         let mut unread = status_may_pass(response.status().as_u16());
         if response.status().is_success() {
-            let announced = response.content_length().unwrap_or(0);
-            let content = crate::robots::read_capped_text(response).await;
-            // A body that broke off is given as empty.
-            unread = content.is_empty() && announced > 0;
+            // A body that broke off may declare sitemaps too.
+            let body = crate::robots::read_capped_text(response).await;
+            unread = body.is_err();
+            let content = body.unwrap_or_default();
             for line in content.lines() {
                 let line = line.trim();
                 // `get`: a multi-byte character can sit across byte 8.

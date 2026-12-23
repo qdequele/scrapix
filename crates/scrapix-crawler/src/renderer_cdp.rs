@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chromiumoxide::browser::{Browser, BrowserConfig};
-use chromiumoxide::cdp::browser_protocol::browser::CloseParams as CloseBrowserParams;
+use chromiumoxide::cdp::browser_protocol::browser::{
+    BrowserContextId, CloseParams as CloseBrowserParams,
+};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, EventResponseReceived, LoaderId, ResourceType, SetBlockedUrLsParams,
     SetBlockedUrLsReturns, SetCookiesParams,
@@ -408,6 +410,37 @@ const SNAPSHOT_ATTEMPTS: usize = 3;
 
 /// How often a document that is still loading is looked at again.
 const LOAD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Load `url` in `page`, until `deadline`.
+///
+/// `Page::goto` gives up after 30 s, but only on its side: the browser goes
+/// on loading, and past that the document itself is asked.
+async fn navigate(
+    page: &Page,
+    url: &str,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<(), chromiumoxide::error::CdpError> {
+    use chromiumoxide::error::CdpError::Timeout;
+    let load = async {
+        match page.goto(url).await {
+            Err(Timeout) => {}
+            navigation => return navigation.map(|_| ()),
+        }
+        loop {
+            // A tab still on its first document waits for an answer.
+            match document_progress(page).await {
+                Ok((frame, _)) if frame.unreachable_url.is_some() => return Err(Timeout),
+                Ok((frame, progress)) if frame.url != "about:blank" && progress == "loaded" => {
+                    return Ok(())
+                }
+                _ => tokio::time::sleep(REPLACED_POLL_INTERVAL).await,
+            }
+        }
+    };
+    tokio::time::timeout_at(deadline, load)
+        .await
+        .unwrap_or(Err(Timeout))
+}
 
 /// How often a page is checked for a new document while its screenshot is
 /// taken.
@@ -891,7 +924,7 @@ pub struct CdpConfig {
     #[serde(default = "default_viewport_height")]
     pub viewport_height: u32,
 
-    /// Page load timeout
+    /// Page load timeout, whatever a render's own `timeout`
     #[serde(default = "default_timeout")]
     pub timeout: Duration,
 
@@ -1211,6 +1244,13 @@ const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// Longest wait between two launches.
 const MAX_RELAUNCH_DELAY: Duration = Duration::from_secs(30);
 
+/// Longest a tab may take to close before the browser is checked.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long after its `timeout` a render is given up from outside. It ends by
+/// itself at its `timeout`, but not while the browser is opening its tab.
+const ANSWER_GRACE: Duration = Duration::from_millis(250);
+
 /// Longest a render waits for a browser that is being replaced.
 const RESTART_WAIT: Duration = Duration::from_secs(45);
 
@@ -1439,7 +1479,8 @@ impl CdpRenderer {
     /// (user agent, headers, screenshot, ...) to the page only.
     ///
     /// Dropping the returned future stops the render. Its tab and context
-    /// are still closed, and its browser slot is freed only after that.
+    /// are still closed, and its browser slot is freed only after that; the
+    /// caller never waits for it.
     #[instrument(skip(self, req), fields(url = %url))]
     pub async fn render_page(&self, url: &str, req: &PageOptions) -> Result<RenderResult> {
         let inner = &self.inner;
@@ -1448,9 +1489,14 @@ impl CdpRenderer {
         } else {
             inner.robots_cache.as_deref()
         };
-        check_render_target(url, inner.config.allow_private_ips, robots).await?;
-
         let mut deadline = req.timeout.map(|t| tokio::time::Instant::now() + t);
+        let check = check_render_target(url, inner.config.allow_private_ips, robots);
+        match deadline {
+            Some(deadline) if !req.timeout_after_slot => tokio::time::timeout_at(deadline, check)
+                .await
+                .map_err(|_| render_timed_out(req))?,
+            _ => check.await,
+        }?;
 
         // Acquire semaphore
         let acquire = inner.semaphore.clone().acquire_owned();
@@ -1466,19 +1512,21 @@ impl CdpRenderer {
         }
 
         // The tab lives in a task of its own, so that a caller dropping
-        // this future cannot skip its cleanup. `_caller` going away is what
+        // this future cannot skip its cleanup. `result` going away is what
         // tells the task to stop.
-        let (_caller, caller_gone) = oneshot::channel::<()>();
-        let render = inner.clone().render_in_tab(
-            url.to_string(),
-            req.clone(),
-            deadline,
-            permit,
-            caller_gone,
-        );
-        tokio::spawn(render.in_current_span())
-            .await
-            .unwrap_or_else(|e| Err(ScrapixError::Crawl(format!("Render task failed: {e}"))))
+        let (answer, result) = oneshot::channel();
+        let render =
+            inner
+                .clone()
+                .render_in_tab(url.to_string(), req.clone(), deadline, permit, answer);
+        tokio::spawn(render.in_current_span());
+        let result = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline + ANSWER_GRACE, result)
+                .await
+                .map_err(|_| render_timed_out(req))?,
+            None => result.await,
+        };
+        result.unwrap_or_else(|_| Err(ScrapixError::Crawl("Render task failed".to_string())))
     }
 
     /// Render a page and take a full-page screenshot of it (one page load:
@@ -1633,25 +1681,59 @@ fn render_timed_out(req: &PageOptions) -> ScrapixError {
     ))
 }
 
+/// A render's browser context, and the tab in it, to be closed.
+struct OpenTab {
+    browser: Arc<Launched>,
+    context: BrowserContextId,
+    page: Option<Page>,
+}
+
+impl OpenTab {
+    async fn close(self) {
+        let Self {
+            browser,
+            context,
+            page,
+        } = self;
+        // Disposing the context closes every tab in it, popups included,
+        // without running their `beforeunload` handlers.
+        let close = async {
+            if let Err(e) = browser.browser.dispose_browser_context(context).await {
+                warn!(error = %e, "Could not dispose of a render's browser context");
+                if let Some(page) = page {
+                    let _ = page.close().await;
+                }
+            }
+        };
+        if tokio::time::timeout(CLOSE_TIMEOUT, close).await.is_err() {
+            warn!("Closing a render's tab takes too long");
+            browser.give_up_unless_responding().await;
+        }
+    }
+}
+
 impl Inner {
-    /// Open a tab, render `url` in it and close it, whatever happens in
-    /// between: an error, `deadline`, or the caller going away. `permit` is
-    /// held until the tab and its context are gone, so the tabs open at any
-    /// time never exceed the renderer's slots.
+    /// Open a tab, render `url` in it, send the result to `answer` and close
+    /// the tab, whatever happens in between: an error, `deadline`, or the
+    /// caller going away. `permit` is held until the tab and its context are
+    /// gone, so the tabs open at any time never exceed the renderer's slots.
     async fn render_in_tab(
         self: Arc<Self>,
         url: String,
         req: PageOptions,
         deadline: Option<tokio::time::Instant>,
         permit: OwnedSemaphorePermit,
-        caller_gone: oneshot::Receiver<()>,
-    ) -> Result<RenderResult> {
-        let result = self.with_tab(&url, &req, deadline, caller_gone).await;
+        mut answer: oneshot::Sender<Result<RenderResult>>,
+    ) {
+        let (result, tab) = self.with_tab(&url, &req, deadline, &mut answer).await;
+        let _ = answer.send(result);
+        if let Some(tab) = tab {
+            tab.close().await;
+        }
         // In this order: `CdpRenderer::close` takes every permit, then
         // expects to be the last one holding the browser.
         drop(self);
         drop(permit);
-        result
     }
 
     /// The browser that runs now, or the next one when it was lost: at most
@@ -1676,35 +1758,37 @@ impl Inner {
         url: &str,
         req: &PageOptions,
         deadline: Option<tokio::time::Instant>,
-        mut caller_gone: oneshot::Receiver<()>,
-    ) -> Result<RenderResult> {
+        answer: &mut oneshot::Sender<Result<RenderResult>>,
+    ) -> (Result<RenderResult>, Option<OpenTab>) {
         let browser = tokio::select! {
-            browser = self.running_browser(deadline) => browser?,
-            _ = &mut caller_gone => {
-                return Err(ScrapixError::Crawl("render cancelled".to_string()));
-            }
+            browser = self.running_browser(deadline) => browser,
+            () = answer.closed() => Err(ScrapixError::Crawl("render cancelled".to_string())),
         };
-        let result = self
-            .with_tab_of(&browser, url, req, deadline, caller_gone)
-            .await;
-        match result {
+        let browser = match browser {
+            Ok(browser) => browser,
+            Err(e) => return (Err(e), None),
+        };
+        let (result, tab) = self.with_tab_of(&browser, url, req, deadline, answer).await;
+        let result = match result {
             // Whatever the render ran into, it is not the page's fault.
             Err(e) if browser.is_lost() && !matches!(e, ScrapixError::Refused(_)) => {
                 debug!(url, error = %e, "Render lost with its browser");
                 Err(CdpError::ConnectionLost.into())
             }
             result => result,
-        }
+        };
+        (result, tab)
     }
 
+    /// Render in a new tab, returned to be closed.
     async fn with_tab_of(
         &self,
-        browser: &Launched,
+        browser: &Arc<Launched>,
         url: &str,
         req: &PageOptions,
         deadline: Option<tokio::time::Instant>,
-        caller_gone: oneshot::Receiver<()>,
-    ) -> Result<RenderResult> {
+        answer: &mut oneshot::Sender<Result<RenderResult>>,
+    ) -> (Result<RenderResult>, Option<OpenTab>) {
         let start = Instant::now();
 
         // Every render gets a browser context of its own (cookies, storage,
@@ -1716,23 +1800,28 @@ impl Inner {
         let lookups = Lookups::of(url);
         let egress = match self.config.proxy {
             Some(_) => None,
-            None => Some(
-                EgressProxy::start(self.config.allow_private_ips, lookups.clone())
-                    .await
-                    .map_err(|e| CdpError::LaunchFailed(format!("egress proxy: {e}")))?,
-            ),
+            None => {
+                match EgressProxy::start(self.config.allow_private_ips, lookups.clone()).await {
+                    Ok(egress) => Some(egress),
+                    Err(e) => {
+                        let e = CdpError::LaunchFailed(format!("egress proxy: {e}"));
+                        return (Err(e.into()), None);
+                    }
+                }
+            }
         };
         if let Some(egress) = &egress {
             new_context.proxy_server = Some(egress.url());
             new_context.proxy_bypass_list = Some(BYPASS_NOTHING.to_string());
         }
+        // Not cut short at `deadline`: a context or a tab the browser makes
+        // late must still be closed.
         let context = match browser.browser.create_browser_context(new_context).await {
             Ok(context) => context,
             Err(e) => {
                 browser.give_up_unless_responding().await;
-                return Err(ScrapixError::Connection(format!(
-                    "Failed to create browser context: {e}"
-                )));
+                let e = ScrapixError::Connection(format!("Failed to create browser context: {e}"));
+                return (Err(e), None);
             }
         };
         let mut new_tab = CreateTargetParams::new("about:blank");
@@ -1751,7 +1840,7 @@ impl Inner {
                 };
                 let result = tokio::select! {
                     result = render => result,
-                    _ = caller_gone => {
+                    () = answer.closed() => {
                         debug!(url, "Render dropped by its caller; closing its tab");
                         Err(ScrapixError::Crawl("render cancelled".to_string()))
                     }
@@ -1768,15 +1857,12 @@ impl Inner {
         // The page is read: its connections end here, however long the
         // browser takes to close it.
         drop(egress);
-        // Disposing the context closes every tab in it, popups included,
-        // without running their `beforeunload` handlers.
-        if let Err(e) = browser.browser.dispose_browser_context(context).await {
-            warn!(error = %e, "Could not dispose of a render's browser context");
-            if let Some(page) = page {
-                let _ = page.close().await;
-            }
-        }
-        result
+        let tab = OpenTab {
+            browser: browser.clone(),
+            context,
+            page,
+        };
+        (result, Some(tab))
     }
 
     /// Set the tab up, load `url` in it, run the actions and capture the
@@ -1904,6 +1990,7 @@ impl Inner {
         cookies?;
 
         // Navigate to URL
+        let load_deadline = tokio::time::Instant::now() + self.config.timeout;
         let refused = async {
             match interception.as_ref() {
                 Some(interception) => interception.document_refused().await,
@@ -1919,7 +2006,7 @@ impl Inner {
                     "redirected to a refused target: {host}"
                 )))
             }
-            navigation = page.goto(url) => navigation,
+            navigation = navigate(page, url, load_deadline) => navigation,
         };
         if let Err(e) = navigation {
             // Chrome fails the navigation of an error response without a
@@ -1947,7 +2034,7 @@ impl Inner {
         }
 
         // Wait for page load based on configuration.
-        self.wait_for_page(page).await?;
+        self.wait_for_page(page, load_deadline).await?;
 
         // Extra wait if configured
         if let Some(extra_wait) = self.config.extra_wait {
@@ -2081,9 +2168,7 @@ impl Inner {
     }
 
     /// Wait for page to load based on configuration
-    async fn wait_for_page(&self, page: &Page) -> Result<()> {
-        let timeout = self.config.timeout;
-
+    async fn wait_for_page(&self, page: &Page, deadline: tokio::time::Instant) -> Result<()> {
         let (label, settle) = match self.config.wait_until {
             WaitUntil::Load => ("Page load timeout", false),
             // DOMContentLoaded is typically faster
@@ -2091,7 +2176,7 @@ impl Inner {
             // Wait for navigation then additional time for network
             WaitUntil::NetworkIdle | WaitUntil::NetworkAlmostIdle => ("Navigation timeout", true),
         };
-        tokio::time::timeout(timeout, page.wait_for_navigation_response())
+        tokio::time::timeout_at(deadline, page.wait_for_navigation_response())
             .await
             .map_err(|_| CdpError::Timeout(label.to_string()))?
             .map_err(|e| navigation_error(&e))?;
@@ -2909,6 +2994,40 @@ mod tests {
         drop(browser);
         until("not replaced", || renderer.is_available()).await;
         assert_ne!(browser_pid(&renderer).await, pid);
+        renderer.close().await;
+    }
+
+    /// A render ends at its own limit though the browser does not answer.
+    /// What the browser opens for it later is closed before its slot is free.
+    #[tokio::test]
+    async fn a_render_does_not_wait_for_a_browser_that_does_not_answer() {
+        let Some(renderer) = test_renderer(1).await else {
+            eprintln!("SCRAPIX_TEST_CHROME not set; skipping browser test");
+            return;
+        };
+        let (_server, base) = fast_and_slow().await;
+        let before = open_tabs_and_contexts(&renderer).await;
+        let pid = browser_pid(&renderer).await;
+        signal("-STOP", &pid);
+        let options = PageOptions {
+            timeout: Some(Duration::from_secs(1)),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let error = renderer
+            .render_page(&format!("{base}/fast"), &options)
+            .await;
+        let took = started.elapsed();
+        assert_eq!(renderer.inner.semaphore.available_permits(), 0);
+        signal("-CONT", &pid);
+        assert!(matches!(error, Err(ScrapixError::Timeout(_))), "{error:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+
+        let slot = renderer.inner.semaphore.acquire().await.unwrap();
+        assert_eq!(open_tabs_and_contexts(&renderer).await, before);
+        drop(slot);
+        let result = renderer.render(&format!("{base}/fast")).await.unwrap();
+        assert!(result.html.contains("fast"));
         renderer.close().await;
     }
 

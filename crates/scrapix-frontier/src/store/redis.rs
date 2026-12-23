@@ -10,7 +10,7 @@
 //!
 //! Only commands and Lua features supported by both Redis 7 (production)
 //! and DragonflyDB (dev) are used: `EVAL`/`EVALSHA`, `ZADD`, `ZPOPMIN`,
-//! `ZRANGEBYSCORE`, `ZREMRANGEBYSCORE`, `ZCARD`, `SADD`, `SREM`,
+//! `ZRANGEBYSCORE`, `ZREMRANGEBYRANK`, `ZCARD`, `SADD`, `SREM`,
 //! `SMEMBERS`, `HSET`, `HMGET`, `HGET`, `HINCRBY`, `SET NX PX`, `GET`,
 //! `PEXPIRE`, `EXISTS`, `DEL`. Every key a script touches is passed in
 //! `KEYS` (Dragonfly rejects undeclared key access by default). No Redis
@@ -61,15 +61,16 @@ use redis::{AsyncCommands, Script};
 use scrapix_core::{CrawlUrl, Result, ScrapixError};
 
 use super::memory::{hash_url, not_found};
-use super::{Admission, FrontierStore, JobCounters, JobRunState};
+use super::{promote_limit, Admission, FrontierStore, JobCounters, JobRunState};
 
-/// `KEYS`: meta, tpl, jobs. `ARGV`: template, max_pages, max_depth, job_id.
+/// `KEYS`: meta, tpl, jobs. `ARGV`: template, max_pages, max_depth, job_id,
+/// state. Returns whether the job was created.
 /// First writer wins: a no-op if the job already exists (including during a
 /// released job's retention window, like the memory store).
 const ENSURE_JOB_LUA: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
 redis.call('HSET', KEYS[1],
-  'state', 'Paused', 'max_pages', ARGV[2], 'max_depth', ARGV[3],
+  'state', ARGV[5], 'max_pages', ARGV[2], 'max_depth', ARGV[3],
   'received', 0, 'admitted', 0, 'dispatched', 0, 'rejected', 0,
   'dropped', 0, 'seq', 0)
 redis.call('SET', KEYS[2], ARGV[1])
@@ -77,7 +78,7 @@ redis.call('SADD', KEYS[3], ARGV[4])
 return 1
 "#;
 
-/// `KEYS`: meta, seen, q, later.
+/// `KEYS`: meta, seen, q, later, tpl.
 /// `ARGV`: url hash, depth, is_retry ("1"/"0"), queue_cap, url JSON,
 /// -(priority), not_before_ms ("" = none).
 ///
@@ -91,7 +92,7 @@ redis.call('HINCRBY', KEYS[1], 'received', 1)
 local m = redis.call('HMGET', KEYS[1], 'state', 'max_depth', 'max_pages', 'admitted')
 local is_retry = ARGV[3] == '1'
 local outcome = 0
-if m[1] ~= 'Running' and m[1] ~= 'Paused' then
+if (m[1] ~= 'Running' and m[1] ~= 'Paused') or redis.call('EXISTS', KEYS[5]) == 0 then
   outcome = 5
 elseif m[2] and m[2] ~= '' and tonumber(ARGV[2]) > tonumber(m[2]) then
   outcome = 2
@@ -116,16 +117,28 @@ end
 return 0
 "#;
 
-/// `KEYS`: meta, q, later. `ARGV`: n (clamped to i64::MAX by Rust), now_ms.
+/// `KEYS`: meta. Counts one URL as received and rejected. Returns 0 for an
+/// unknown job, 1 otherwise.
+const COUNT_SKIPPED_LUA: &str = r#"
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('HINCRBY', KEYS[1], 'received', 1)
+redis.call('HINCRBY', KEYS[1], 'rejected', 1)
+return 1
+"#;
+
+/// `KEYS`: meta, q, later. `ARGV`: n (clamped to i64::MAX by Rust), now_ms,
+/// most URLs to promote.
 ///
-/// Phase 1 promotes every `later` member with `not_before_ms <= now_ms` into
-/// `q` with a fresh seq (O(k log n), k = promoted); phase 2 `ZPOPMIN`s up to
+/// Phase 1 promotes the first `later` members with `not_before_ms <= now_ms`
+/// into `q` with a fresh seq (O(k log n), k = promoted, bounded so that one
+/// call never holds Redis for long); they are the lowest ranks of `later`,
+/// so they are removed by rank. Phase 2 `ZPOPMIN`s up to
 /// n members from `q` (which holds only ready URLs, so nothing is skipped),
 /// strips the seq prefix, and adds the count to `dispatched`. An unknown job
 /// returns an empty array.
 const POP_READY_LUA: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 0 then return {} end
-local due = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[2])
+local due = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[2], 'LIMIT', 0, ARGV[3])
 if #due > 0 then
   for _, member in ipairs(due) do
     local sep = string.find(member, '|', 22, true)
@@ -134,7 +147,7 @@ if #due > 0 then
     local seq = string.format('%020d', redis.call('HINCRBY', KEYS[1], 'seq', 1))
     redis.call('ZADD', KEYS[2], negprio, seq .. '|' .. json)
   end
-  redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', ARGV[2])
+  redis.call('ZREMRANGEBYRANK', KEYS[3], 0, #due - 1)
 end
 local out = {}
 if ARGV[1] ~= '0' then
@@ -180,6 +193,14 @@ return 1
 const SET_STATE_LUA: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
 redis.call('HSET', KEYS[1], 'state', ARGV[1])
+return 1
+"#;
+
+/// `KEYS`: meta. `ARGV`: expected state, new state. Returns 1 when the job
+/// was in the expected state and moved, 0 otherwise (unknown job included).
+const COMPARE_AND_SET_STATE_LUA: &str = r#"
+if redis.call('HGET', KEYS[1], 'state') ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[1], 'state', ARGV[2])
 return 1
 "#;
 
@@ -286,6 +307,8 @@ pub struct RedisFrontierStore {
     pop_ready: Script,
     requeue: Script,
     set_state: Script,
+    compare_and_set_state: Script,
+    count_skipped: Script,
     release: Script,
     try_lease: Script,
     mark_seen: Script,
@@ -305,6 +328,8 @@ impl RedisFrontierStore {
             pop_ready: Script::new(POP_READY_LUA),
             requeue: Script::new(REQUEUE_LUA),
             set_state: Script::new(SET_STATE_LUA),
+            compare_and_set_state: Script::new(COMPARE_AND_SET_STATE_LUA),
+            count_skipped: Script::new(COUNT_SKIPPED_LUA),
             release: Script::new(RELEASE_LUA),
             try_lease: Script::new(TRY_LEASE_LUA),
             mark_seen: Script::new(MARK_SEEN_LUA),
@@ -344,9 +369,10 @@ impl FrontierStore for RedisFrontierStore {
         template_json: &str,
         max_pages: Option<u64>,
         max_depth: Option<u32>,
-    ) -> Result<()> {
+        state: JobRunState,
+    ) -> Result<bool> {
         let mut conn = self.conn.clone();
-        let _: i64 = self
+        let created: i64 = self
             .ensure_job
             .key(self.job_key(job_id, "meta"))
             .key(self.job_key(job_id, "tpl"))
@@ -355,10 +381,11 @@ impl FrontierStore for RedisFrontierStore {
             .arg(max_pages.map(|v| v.to_string()).unwrap_or_default())
             .arg(max_depth.map(|v| v.to_string()).unwrap_or_default())
             .arg(job_id)
+            .arg(state_to_str(state))
             .invoke_async(&mut conn)
             .await
             .map_err(storage_err)?;
-        Ok(())
+        Ok(created == 1)
     }
 
     async fn job_template(&self, job_id: &str) -> Result<Option<String>> {
@@ -379,6 +406,7 @@ impl FrontierStore for RedisFrontierStore {
             .key(self.job_key(job_id, "seen"))
             .key(self.job_key(job_id, "q"))
             .key(self.job_key(job_id, "later"))
+            .key(self.job_key(job_id, "tpl"))
             .arg(hash)
             .arg(url.depth)
             .arg(is_retry)
@@ -393,6 +421,20 @@ impl FrontierStore for RedisFrontierStore {
             return Err(not_found(job_id));
         }
         admission_from_code(code)
+    }
+
+    async fn count_skipped(&self, job_id: &str) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let found: i64 = self
+            .count_skipped
+            .key(self.job_key(job_id, "meta"))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(storage_err)?;
+        if found == 0 {
+            return Err(not_found(job_id));
+        }
+        Ok(())
     }
 
     async fn mark_seen(&self, job_id: &str, url: &str) -> Result<()> {
@@ -421,6 +463,7 @@ impl FrontierStore for RedisFrontierStore {
             .key(self.job_key(job_id, "later"))
             .arg(n.to_string())
             .arg(now_ms)
+            .arg(promote_limit(n).to_string())
             .invoke_async(&mut conn)
             .await
             .map_err(storage_err)?;
@@ -495,6 +538,24 @@ impl FrontierStore for RedisFrontierStore {
             return Err(not_found(job_id));
         }
         Ok(())
+    }
+
+    async fn compare_and_set_state(
+        &self,
+        job_id: &str,
+        from: JobRunState,
+        to: JobRunState,
+    ) -> Result<bool> {
+        let mut conn = self.conn.clone();
+        let moved: i64 = self
+            .compare_and_set_state
+            .key(self.job_key(job_id, "meta"))
+            .arg(state_to_str(from))
+            .arg(state_to_str(to))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(storage_err)?;
+        Ok(moved == 1)
     }
 
     async fn state(&self, job_id: &str) -> Result<Option<JobRunState>> {

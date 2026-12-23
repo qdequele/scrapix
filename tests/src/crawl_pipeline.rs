@@ -8,9 +8,9 @@
 
 use scrapix_core::CrawlUrl;
 use scrapix_crawler::{HttpFetcherBuilder, RobotsCache, RobotsConfig, UrlExtractor};
-use scrapix_frontier::{extract_domain, PriorityQueue, UrlDedup};
+use scrapix_frontier::extract_domain;
 use scrapix_parser::HtmlParserBuilder;
-use scrapix_tests::{create_raw_page, fixtures, init_test_tracing};
+use scrapix_tests::{create_raw_page, fixtures, init_test_tracing, TestFrontier};
 use std::sync::Arc;
 
 // ============================================================================
@@ -196,8 +196,8 @@ fn test_parser_with_extractor() {
 // Crawl Pipeline Simulation Tests (no external HTTP)
 // ============================================================================
 
-#[test]
-fn test_crawl_pipeline_simulation() {
+#[tokio::test]
+async fn test_crawl_pipeline_simulation() {
     init_test_tracing();
 
     // Simulate crawl pipeline without real HTTP requests
@@ -205,8 +205,7 @@ fn test_crawl_pipeline_simulation() {
 
     let extractor = UrlExtractor::with_defaults();
     let parser = HtmlParserBuilder::new().extract_content(true).build();
-    let dedup = UrlDedup::for_capacity(100, 0.01);
-    let queue = PriorityQueue::with_defaults();
+    let frontier = TestFrontier::new().await;
 
     // Simulate pages as if they were fetched
     let pages = [
@@ -216,15 +215,13 @@ fn test_crawl_pipeline_simulation() {
     ];
 
     // Add seed URL
-    if !dedup.check_and_mark("https://example.com/") {
-        queue.push(CrawlUrl::seed("https://example.com/"));
-    }
+    assert!(frontier.offer(CrawlUrl::seed("https://example.com/")).await);
 
     // Simulate crawling
     let mut crawled = Vec::new();
     let mut page_index = 0;
 
-    while let Some(url) = queue.pop() {
+    while let Some(url) = frontier.next(1).await.pop() {
         if page_index >= pages.len() {
             break;
         }
@@ -246,8 +243,8 @@ fn test_crawl_pipeline_simulation() {
         // Extract links
         let links = extractor.extract(&page, url.depth);
         for link in links {
-            if !dedup.check_and_mark(&link.url) && link.depth < 3 {
-                queue.push(link);
+            if link.depth < 3 {
+                frontier.offer(link).await;
             }
         }
 
@@ -277,17 +274,15 @@ async fn test_fetcher_builder() {
     assert!(fetcher.is_ok(), "Fetcher should build successfully");
 }
 
-#[test]
-fn test_crawl_dedup_integration() {
+#[tokio::test]
+async fn test_crawl_dedup_integration() {
     init_test_tracing();
 
-    let dedup = UrlDedup::for_capacity(100, 0.01);
-    let queue = PriorityQueue::with_defaults();
+    let frontier = TestFrontier::new().await;
     let extractor = UrlExtractor::with_defaults();
 
     // Add seed
-    queue.push(CrawlUrl::seed("https://example.com/"));
-    dedup.mark_seen("https://example.com/");
+    frontier.offer(CrawlUrl::seed("https://example.com/")).await;
 
     // Simulate extracting links from a page
     let page = create_raw_page("https://example.com/", fixtures::PAGE_WITH_LINKS);
@@ -296,8 +291,7 @@ fn test_crawl_dedup_integration() {
     // Add unique links to queue
     let mut added = 0;
     for link in links {
-        if !dedup.check_and_mark(&link.url) {
-            queue.push(link);
+        if frontier.offer(link).await {
             added += 1;
         }
     }
@@ -306,20 +300,16 @@ fn test_crawl_dedup_integration() {
     assert!(added > 0);
 
     // Queue should have the links
-    assert!(!queue.is_empty());
+    assert_eq!(frontier.queued().await, added + 1);
 
     // Trying to add same links again should not increase queue
     let page2 = create_raw_page("https://example.com/page1", fixtures::PAGE_WITH_LINKS);
     let links2 = extractor.extract(&page2, 1);
 
     for link in links2 {
-        if !dedup.check_and_mark(&link.url) {
-            queue.push(link);
-        }
+        assert!(!frontier.offer(link).await);
     }
-
-    // Duplicates should be filtered
-    // (queue may have more if there were new links, but no duplicates)
+    assert_eq!(frontier.queued().await, added + 1);
 }
 
 // ============================================================================

@@ -100,7 +100,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use scrapix_core::Result;
 use tracing::{debug, warn};
 
@@ -479,6 +479,11 @@ struct Slot {
     started: Instant,
 }
 
+/// How long the state of a domain nobody asks about is kept.
+pub(crate) const DOMAIN_STATE_TTL: Duration = Duration::from_secs(86_400);
+/// How often the in-memory scheduler looks for such domains, at most.
+const DOMAIN_SWEEP_EVERY: Duration = Duration::from_secs(600);
+
 /// How long an idle [`Backoff`] is kept.
 pub(crate) const BACKOFF_TTL: Duration = Duration::from_secs(3600);
 
@@ -548,10 +553,12 @@ struct DomainState {
     consecutive_errors: u32,
     /// Jobs backed off on their own, by job id
     backoffs: HashMap<String, Backoff>,
+    /// Last time a slot was asked for or a fetch reported
+    touched: Instant,
 }
 
 impl DomainState {
-    fn new(delay_ms: u64) -> Self {
+    fn new(delay_ms: u64, now: Instant) -> Self {
         Self {
             last_request: None,
             last_grant: None,
@@ -563,7 +570,19 @@ impl DomainState {
             paused_until: None,
             consecutive_errors: 0,
             backoffs: HashMap::new(),
+            touched: now,
         }
+    }
+
+    /// Whether the state can be dropped: not used for `DOMAIN_STATE_TTL`,
+    /// and neither paused nor waiting for a fetch.
+    fn is_stale(&self, slot_ttl: Duration, now: Instant) -> bool {
+        now.saturating_duration_since(self.touched) >= DOMAIN_STATE_TTL
+            && self.pause_left(now).is_none()
+            && self
+                .in_flight
+                .iter()
+                .all(|s| now.saturating_duration_since(s.started) >= slot_ttl)
     }
 
     fn live_in_flight(&self, ttl: Duration) -> usize {
@@ -637,6 +656,8 @@ pub struct PolitenessScheduler {
     domains: RwLock<HashMap<String, DomainState>>,
     /// Per-job in-flight slots: job id → (token, start).
     jobs: RwLock<HashMap<String, Vec<(String, Instant)>>>,
+    /// Last time the stale domains were dropped
+    swept: Mutex<Option<Instant>>,
 }
 
 impl PolitenessScheduler {
@@ -646,6 +667,7 @@ impl PolitenessScheduler {
             config,
             domains: RwLock::new(HashMap::new()),
             jobs: RwLock::new(HashMap::new()),
+            swept: Mutex::new(None),
         }
     }
 
@@ -700,11 +722,32 @@ impl PolitenessScheduler {
     }
 
     fn with_state<R>(&self, domain: &str, f: impl FnOnce(&mut DomainState) -> R) -> R {
+        self.with_state_at(domain, Instant::now(), f)
+    }
+
+    fn with_state_at<R>(
+        &self,
+        domain: &str,
+        now: Instant,
+        f: impl FnOnce(&mut DomainState) -> R,
+    ) -> R {
         let mut domains = self.domains.write();
         let state = domains
             .entry(domain.to_string())
-            .or_insert_with(|| DomainState::new(self.config.default_delay_ms));
+            .or_insert_with(|| DomainState::new(self.config.default_delay_ms, now));
+        state.touched = now;
         f(state)
+    }
+
+    /// Drop the domains nobody asked about for `DOMAIN_STATE_TTL`, at most
+    /// every `DOMAIN_SWEEP_EVERY`.
+    fn sweep(&self, domains: &mut HashMap<String, DomainState>, now: Instant) {
+        let mut swept = self.swept.lock();
+        if swept.is_some_and(|at| now.saturating_duration_since(at) < DOMAIN_SWEEP_EVERY) {
+            return;
+        }
+        *swept = Some(now);
+        domains.retain(|_, state| !state.is_stale(self.config.slot_ttl, now));
     }
 
     /// Record that a request is starting
@@ -939,9 +982,11 @@ impl PolitenessScheduler {
         let ttl = self.config.slot_ttl;
         let mut domains = self.domains.write();
         let mut jobs = self.jobs.write();
+        self.sweep(&mut domains, now);
         let state = domains
             .entry(req.domain.to_string())
-            .or_insert_with(|| DomainState::new(self.config.default_delay_ms));
+            .or_insert_with(|| DomainState::new(self.config.default_delay_ms, now));
+        state.touched = now;
         state.expire(ttl, now);
         let mut backoff = state.backoffs.remove(req.job_id).filter(|b| b.is_live(now));
         let job_pause = backoff.as_ref().and_then(|b| b.pause_left(now));
@@ -1049,7 +1094,7 @@ impl PolitenessScheduler {
     #[doc(hidden)]
     pub fn apply_report_at(&self, r: &FetchReport<'_>, now: Instant, now_ms: i64) {
         let owned = self.free_token(r.domain, r.job_id, r.token);
-        self.with_state(r.domain, |state| {
+        self.with_state_at(r.domain, now, |state| {
             if r.crawl_delay_ms.is_some() || r.robots_checked {
                 state.robots = RobotsInfo {
                     crawl_delay_ms: r.crawl_delay_ms,
@@ -1140,6 +1185,39 @@ pub struct DomainStats {
 mod tests {
     use super::*;
     use std::thread::sleep;
+
+    #[test]
+    fn idle_domains_are_forgotten_after_the_state_ttl() {
+        let p = fast(1);
+        let t0 = Instant::now();
+        let ask = |domain: &str, job: &str, now: Instant| {
+            let tokens = [format!("{domain}-{job}")];
+            p.acquire_many_at(
+                &SlotsRequest {
+                    domain,
+                    job_id: job,
+                    tokens: &tokens,
+                    limits: JobLimits::default(),
+                },
+                now,
+            )
+        };
+        ask("old.test", "j", t0);
+        ask("used.test", "j", t0);
+        ask(
+            "used.test",
+            "j",
+            t0 + DOMAIN_STATE_TTL - Duration::from_secs(1),
+        );
+        assert_eq!(p.tracked_domain_count(), 2);
+        ask("new.test", "j", t0 + DOMAIN_STATE_TTL);
+        // Swept less than `DOMAIN_SWEEP_EVERY` ago: nothing dropped yet.
+        assert_eq!(p.tracked_domain_count(), 3);
+        ask("new.test", "j", t0 + DOMAIN_STATE_TTL + DOMAIN_SWEEP_EVERY);
+        let mut left = p.tracked_domains();
+        left.sort();
+        assert_eq!(left, ["new.test", "used.test"]);
+    }
 
     #[test]
     fn slot_is_held_until_feedback() {
