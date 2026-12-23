@@ -163,6 +163,12 @@ impl RecrawlScheduler {
 
     /// Determine if a URL should be crawled
     pub fn should_crawl(&self, url: &CrawlUrl) -> RecrawlDecision {
+        self.should_crawl_in("", url)
+    }
+
+    /// Determine if a URL should be crawled, from its history in `scope`
+    /// (see [`UrlHistory::record_crawl_in`])
+    pub fn should_crawl_in(&self, scope: &str, url: &CrawlUrl) -> RecrawlDecision {
         if !self.config.enabled {
             return RecrawlDecision::Skip {
                 reason: SkipReason::Disabled,
@@ -170,7 +176,7 @@ impl RecrawlScheduler {
             };
         }
 
-        let record = self.history.get_record(&url.url);
+        let record = self.history.get_record_in(scope, &url.url);
 
         match record {
             None => {

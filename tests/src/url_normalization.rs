@@ -1,13 +1,13 @@
 //! URL Normalization Consistency Tests (P1)
 //!
-//! URLs are normalized in multiple places: dedup bloom filter, link extractor,
+//! URLs are normalized in multiple places: frontier admission, link extractor,
 //! partition key computation. If these normalize differently, URLs get crawled
 //! twice or dedup misses them.
 
 use scrapix_core::{CrawlUrl, RawPage};
 use scrapix_crawler::UrlExtractor;
-use scrapix_frontier::UrlDedup;
 use scrapix_queue::UrlMessage;
+use scrapix_tests::TestFrontier;
 use std::collections::HashMap;
 
 fn make_page(url: &str, html: &str) -> RawPage {
@@ -24,141 +24,65 @@ fn make_page(url: &str, html: &str) -> RawPage {
     }
 }
 
+/// Whether a frontier that admitted `first` takes `second` for the same page.
+async fn same_page(first: &str, second: &str) -> bool {
+    let frontier = TestFrontier::new().await;
+    assert!(frontier.offer(CrawlUrl::seed(first)).await);
+    !frontier.offer(CrawlUrl::seed(second)).await
+}
+
 // ============================================================================
 // Dedup normalization
 // ============================================================================
 
-#[test]
-fn test_dedup_trailing_slash_consistency() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-
-    dedup.mark_seen("https://example.com/page/");
-    assert!(
-        dedup.is_seen("https://example.com/page"),
-        "URL without trailing slash should match URL with trailing slash"
-    );
-
-    dedup.mark_seen("https://example.com/other");
-    assert!(
-        dedup.is_seen("https://example.com/other/"),
-        "URL with trailing slash should match URL without trailing slash"
-    );
+#[tokio::test]
+async fn test_dedup_spellings_of_one_page() {
+    for (first, second) in [
+        ("https://example.com/page/", "https://example.com/page"),
+        ("https://example.com/other", "https://example.com/other/"),
+        ("https://EXAMPLE.COM/page", "https://Example.Com/page"),
+        ("https://example.com/page#a", "https://example.com/page#b"),
+        ("https://example.com:443/page", "https://example.com/page"),
+        ("http://example.com/page", "https://example.com/page"),
+    ] {
+        assert!(same_page(first, second).await, "{first} and {second}");
+    }
 }
 
-#[test]
-fn test_dedup_case_insensitive_host() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-
-    dedup.mark_seen("https://EXAMPLE.COM/page");
-    assert!(dedup.is_seen("https://example.com/page"));
-    assert!(dedup.is_seen("https://Example.Com/page"));
-}
-
-#[test]
-fn test_dedup_fragment_stripped() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-
-    dedup.mark_seen("https://example.com/page#section-1");
-    assert!(dedup.is_seen("https://example.com/page"));
-    assert!(dedup.is_seen("https://example.com/page#other-section"));
-}
-
-#[test]
-fn test_dedup_query_params_stripped() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-
-    dedup.mark_seen("https://example.com/page?utm_source=google&ref=123");
-    assert!(dedup.is_seen("https://example.com/page"));
-    assert!(dedup.is_seen("https://example.com/page?other=param"));
-}
-
-#[test]
-fn test_dedup_default_port_handling() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-
-    // https default port is 443
-    dedup.mark_seen("https://example.com:443/page");
-    // After normalization by url::Url, :443 is stripped for https
-    assert!(
-        dedup.is_seen("https://example.com/page"),
-        "Default port should be normalized away"
-    );
+#[tokio::test]
+async fn test_dedup_different_pages() {
+    for (first, second) in [
+        ("https://example.com/Page", "https://example.com/page"),
+        // A query names that exact page (links arrive without one).
+        ("https://example.com/p?id=1", "https://example.com/p?id=2"),
+    ] {
+        assert!(!same_page(first, second).await, "{first} and {second}");
+    }
 }
 
 // ============================================================================
 // Dedup ↔ Extractor consistency
 // ============================================================================
 
-#[test]
-fn test_dedup_and_extractor_agree_on_trailing_slash() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
+#[tokio::test]
+async fn test_dedup_and_extractor_agree() {
     let extractor = UrlExtractor::with_defaults();
-
-    // Extractor normalizes links from HTML
-    let page = make_page(
-        "https://example.com",
-        r#"<html><body><a href="https://example.com/docs/">Docs</a></body></html>"#,
-    );
-
-    let extracted = extractor.extract_urls(&page);
-    assert_eq!(extracted.len(), 1);
-
-    // Mark the extracted URL as seen
-    dedup.mark_seen(&extracted[0]);
-
-    // The same URL without trailing slash should be seen
-    assert!(
-        dedup.is_seen("https://example.com/docs"),
-        "Dedup should recognize the URL without trailing slash after extractor normalized it"
-    );
-}
-
-#[test]
-fn test_dedup_and_extractor_agree_on_fragment_removal() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-    let extractor = UrlExtractor::with_defaults();
-
-    let page = make_page(
-        "https://example.com",
-        r#"<html><body><a href="https://example.com/page#section">Link</a></body></html>"#,
-    );
-
-    let extracted = extractor.extract_urls(&page);
-
-    // Extractor should strip fragments
-    for url in &extracted {
-        assert!(
-            !url.contains('#'),
-            "Extractor should strip fragments, got: {url}"
-        );
-    }
-
-    // Mark extracted URL in dedup
-    if !extracted.is_empty() {
-        dedup.mark_seen(&extracted[0]);
-        assert!(dedup.is_seen("https://example.com/page"));
-    }
-}
-
-#[test]
-fn test_dedup_and_extractor_agree_on_query_param_removal() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-    let extractor = UrlExtractor::with_defaults();
-
-    let page = make_page(
-        "https://example.com",
-        r#"<html><body><a href="https://example.com/search?q=test&page=2">Search</a></body></html>"#,
-    );
-
-    let extracted = extractor.extract_urls(&page);
-
-    // Both should agree on what the normalized URL is
-    if !extracted.is_empty() {
-        dedup.mark_seen(&extracted[0]);
-
-        // All these variants should be seen
-        assert!(dedup.is_seen("https://example.com/search"));
-        assert!(dedup.is_seen("https://example.com/search?q=other"));
+    for (href, page) in [
+        ("https://example.com/docs/", "https://example.com/docs"),
+        (
+            "https://example.com/page#section",
+            "https://example.com/page",
+        ),
+        (
+            "https://example.com/search?q=test&page=2",
+            "https://example.com/search",
+        ),
+    ] {
+        let html = format!(r#"<html><body><a href="{href}">Link</a></body></html>"#);
+        let extracted = extractor.extract_urls(&make_page("https://example.com", &html));
+        assert_eq!(extracted.len(), 1);
+        assert!(!extracted[0].contains('#'));
+        assert!(same_page(&extracted[0], page).await, "{href} and {page}");
     }
 }
 

@@ -2462,7 +2462,7 @@ impl ContentWorker {
 
         let mut history_msg = CrawlHistoryMessage::new(&msg.url, msg.status, &msg.job_id)
             .with_content_hash(&content_hash)
-            .with_content_length(msg.html.len() as u64)
+            .with_content_length(downloaded_bytes(msg))
             .with_content_changed(true); // Assume changed since we processed it
         if let Some(ref etag) = msg.etag {
             history_msg = history_msg.with_etag(etag);
@@ -2546,7 +2546,7 @@ impl ContentWorker {
         }
 
         let start = Instant::now();
-        let page_size = msg.html.len() as u64;
+        let page_size = downloaded_bytes(msg);
 
         let raw_page = RawPage {
             url: msg.url.clone(),
@@ -2652,7 +2652,7 @@ impl ContentWorker {
 
     /// Process a page that was returned as server-provided markdown (e.g. Cloudflare "Markdown for Agents")
     async fn process_markdown_page(&self, msg: &RawPageMessage) -> PageOutcome {
-        let page_size = msg.html.len() as u64;
+        let page_size = downloaded_bytes(msg);
         let parsed = {
             let (url, markdown) = (msg.final_url.clone(), msg.html.clone());
             run_cpu_bound(&self.parse_slots, move || {
@@ -3672,6 +3672,15 @@ pub async fn run_with_bus(
     );
 
     result
+}
+
+/// The size of the page as it was downloaded: the `html` of a binary document
+/// is its base64 text. `0` in a message of an older crawler.
+fn downloaded_bytes(msg: &RawPageMessage) -> u64 {
+    match msg.content_length {
+        0 => msg.html.len() as u64,
+        bytes => bytes,
+    }
 }
 
 #[cfg(test)]

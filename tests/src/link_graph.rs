@@ -1,7 +1,8 @@
 //! Integration tests for link graph functionality
 
 use scrapix_core::CrawlUrl;
-use scrapix_frontier::{LinkGraph, LinkGraphBuilder, LinkGraphConfig, PriorityQueue};
+use scrapix_frontier::{LinkGraph, LinkGraphBuilder, LinkGraphConfig};
+use scrapix_tests::TestFrontier;
 
 /// Test basic link recording and score computation
 #[test]
@@ -98,11 +99,11 @@ fn test_link_graph_priority_boost() {
     assert!(hub_boost > 0, "Hub should get positive boost");
 }
 
-/// Test integration with priority queue
-#[test]
-fn test_link_graph_with_priority_queue() {
+/// Test integration with the frontier
+#[tokio::test]
+async fn test_link_graph_orders_the_frontier() {
     let graph = LinkGraph::with_defaults();
-    let queue = PriorityQueue::with_defaults();
+    let frontier = TestFrontier::new().await;
 
     // Build link structure
     let important = "https://example.com/important";
@@ -125,12 +126,12 @@ fn test_link_graph_with_priority_queue() {
     let mut normal_url = CrawlUrl::new(normal, 1);
     normal_url.priority += graph.get_priority_boost(normal);
 
-    // Push to queue (in any order)
-    queue.push(normal_url);
-    queue.push(important_url);
+    // Offer them in the other order
+    assert!(frontier.offer(normal_url).await);
+    assert!(frontier.offer(important_url).await);
 
     // Important should come out first due to priority boost
-    let first = queue.pop().unwrap();
+    let first = frontier.next(1).await.remove(0);
     assert_eq!(first.url, important, "Important page should be first");
 }
 

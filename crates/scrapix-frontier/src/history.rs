@@ -196,13 +196,25 @@ impl UrlHistory {
 
     /// Get the crawl record for a URL
     pub fn get_record(&self, url: &str) -> Option<CrawlRecord> {
-        let key = normalize_url(url);
+        self.get_record_in("", url)
+    }
+
+    /// Get the crawl record of a URL in `scope` (see
+    /// [`record_crawl_in`](Self::record_crawl_in))
+    pub fn get_record_in(&self, scope: &str, url: &str) -> Option<CrawlRecord> {
+        let key = scoped_key(scope, url);
         self.records.read().get(&key).cloned()
     }
 
     /// Record a new crawl of a URL
-    pub fn record_crawl(&self, url: &str, mut record: CrawlRecord) {
-        let key = normalize_url(url);
+    pub fn record_crawl(&self, url: &str, record: CrawlRecord) {
+        self.record_crawl_in("", url, record)
+    }
+
+    /// Record a new crawl of a URL in `scope`: records of the same URL in
+    /// different scopes (tenants, indexes) are independent.
+    pub fn record_crawl_in(&self, scope: &str, url: &str, mut record: CrawlRecord) {
+        let key = scoped_key(scope, url);
         let mut records = self.records.write();
 
         // Check if we need to evict old entries
@@ -425,11 +437,19 @@ pub fn fingerprint_bytes(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
-/// Normalize a URL for consistent key lookup
+/// Normalize a URL for consistent key lookup, like the frontier does on
+/// admission (only the scheme and host are case-insensitive)
 fn normalize_url(url: &str) -> String {
-    // Simple normalization: lowercase the scheme and host
-    // In production, use a proper URL normalization library
-    url.trim().to_lowercase()
+    scrapix_core::url_normalize::normalize_entry_url(url).unwrap_or_else(|| url.trim().to_string())
+}
+
+/// The key of `url` in `scope`; the empty scope is the bare URL.
+fn scoped_key(scope: &str, url: &str) -> String {
+    if scope.is_empty() {
+        normalize_url(url)
+    } else {
+        format!("{scope}\n{}", normalize_url(url))
+    }
 }
 
 /// Result of checking if content has changed
@@ -571,6 +591,22 @@ mod tests {
             headers.if_modified_since,
             Some("Wed, 21 Oct 2023 07:28:00 GMT".to_string())
         );
+    }
+
+    #[test]
+    fn records_are_per_scope_and_path_case() {
+        let history = UrlHistory::with_defaults();
+        history.record_crawl_in("a", "https://Example.com/Page/", CrawlRecord::new());
+        assert!(history
+            .get_record_in("a", "https://example.com/Page")
+            .is_some());
+        assert!(history
+            .get_record_in("a", "https://example.com/page")
+            .is_none());
+        assert!(history
+            .get_record_in("b", "https://example.com/Page")
+            .is_none());
+        assert!(history.get_record("https://example.com/Page").is_none());
     }
 
     #[test]

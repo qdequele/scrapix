@@ -13,9 +13,6 @@ serde = { workspace = true }
 url = { workspace = true }
 async-trait = { workspace = true }
 
-# Bloom filter for deduplication
-bloomfilter = { workspace = true }
-
 # Message queue (Redpanda/Kafka) - optional for distributed frontier
 rdkafka = { workspace = true, optional = true }
 

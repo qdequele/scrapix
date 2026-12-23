@@ -1,11 +1,11 @@
 //! PostgreSQL job store: `jobs`, `job_results` and `lab_events` in the
 //! engine's own database, in both modes (never the Lab's database).
 
-use scrapix_core::JobState;
+use scrapix_core::{JobState, JobStatus};
 use serde_json::value::RawValue;
 use tracing::{debug, warn};
 
-use super::{status_to_str, str_to_status, JobStore, StoreError};
+use super::{status_to_str, stored_warnings, str_to_status, without_nul, JobStore, StoreError};
 
 /// Postgres SQLSTATEs meaning the schema is missing (42703
 /// undefined_column, 42P01 undefined_table).
@@ -91,7 +91,11 @@ fn row_to_job_state(row: &sqlx::postgres::PgRow) -> JobState {
         swap_temp_index: row.get("swap_temp_index"),
         swap_meilisearch_url: row.get("swap_meilisearch_url"),
         swap_meilisearch_api_key: row.get("swap_meilisearch_api_key"),
-        warnings: Vec::new(),
+        warnings: row
+            .try_get::<serde_json::Value, _>("warnings")
+            .ok()
+            .and_then(|w| serde_json::from_value(w).ok())
+            .unwrap_or_default(),
         ai_usage: stored_ai_usage(row),
         // Webhook auth secrets are never persisted (redacted before the
         // `config` blob is stored); a job recovered from Postgres after a
@@ -140,13 +144,15 @@ impl JobStore for PgJobStore {
             pages_crawled, pages_indexed, documents_sent, errors, bytes_downloaded,
             started_at, completed_at, crawl_rate, eta_seconds,
             error_message, start_urls, max_pages, config,
-            swap_temp_index, swap_meilisearch_url, swap_meilisearch_api_key
+            swap_temp_index, swap_meilisearch_url, swap_meilisearch_api_key,
+            warnings
         ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9, $10,
             $11, $12, $13, $14,
             $15, $16, $17, $18,
-            $19, $20, $21
+            $19, $20, $21,
+            $22
         ) ON CONFLICT (job_id) DO NOTHING",
         )
         .bind(&job.job_id)
@@ -163,13 +169,14 @@ impl JobStore for PgJobStore {
         .bind(job.completed_at)
         .bind(job.crawl_rate)
         .bind(job.eta_seconds.map(|v| v as i64))
-        .bind(&job.error_message)
+        .bind(job.error_message.as_deref().map(without_nul))
         .bind(&start_urls)
         .bind(job.max_pages.map(|v| v as i64))
         .bind(&job.config)
         .bind(&job.swap_temp_index)
         .bind(&job.swap_meilisearch_url)
         .bind(&job.swap_meilisearch_api_key)
+        .bind(stored_warnings(job))
         .execute(&self.pool)
         .await;
 
@@ -194,7 +201,7 @@ impl JobStore for PgJobStore {
             errors = $6, bytes_downloaded = $7,
             started_at = $8, completed_at = $9,
             crawl_rate = $10, eta_seconds = $11,
-            error_message = $12
+            error_message = $12, warnings = $13
         WHERE job_id = $1",
         )
         .bind(&job.job_id)
@@ -208,7 +215,8 @@ impl JobStore for PgJobStore {
         .bind(job.completed_at)
         .bind(job.crawl_rate)
         .bind(job.eta_seconds.map(|v| v as i64))
-        .bind(&job.error_message)
+        .bind(job.error_message.as_deref().map(without_nul))
+        .bind(stored_warnings(job))
         .execute(&self.pool)
         .await;
 
@@ -248,6 +256,7 @@ impl JobStore for PgJobStore {
             .iter()
             .map(|j| j.eta_seconds.map(|v| v as i64))
             .collect();
+        let warnings: Vec<serde_json::Value> = snapshots.iter().map(stored_warnings).collect();
 
         let result = sqlx::query(
             "UPDATE jobs AS j SET
@@ -258,18 +267,21 @@ impl JobStore for PgJobStore {
             errors = d.errors,
             bytes_downloaded = d.bytes_downloaded,
             crawl_rate = d.crawl_rate,
-            eta_seconds = d.eta_seconds
+            eta_seconds = d.eta_seconds,
+            warnings = d.warnings
         FROM (
             SELECT * FROM unnest(
                 $1::text[], $2::text[],
                 $3::bigint[], $4::bigint[], $5::bigint[],
                 $6::bigint[], $7::bigint[],
-                $8::double precision[], $9::bigint[]
+                $8::double precision[], $9::bigint[],
+                $10::jsonb[]
             ) AS t(
                 job_id, status,
                 pages_crawled, pages_indexed, documents_sent,
                 errors, bytes_downloaded,
-                crawl_rate, eta_seconds
+                crawl_rate, eta_seconds,
+                warnings
             )
         ) AS d
         WHERE j.job_id = d.job_id AND j.status NOT IN ('completed', 'failed', 'cancelled')
@@ -284,6 +296,7 @@ impl JobStore for PgJobStore {
         .bind(&bytes_downloaded)
         .bind(&crawl_rates)
         .bind(&eta_secs)
+        .bind(&warnings)
         .execute(&self.pool)
         .await;
 
@@ -381,6 +394,28 @@ impl JobStore for PgJobStore {
                 let acc: serde_json::Value = row.try_get("accounting").ok()?;
                 Some((id, acc))
             })
+            .collect())
+    }
+
+    async fn recently_finished_crawls(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+        limit: i64,
+    ) -> Result<Vec<(String, JobStatus)>, StoreError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT job_id, status FROM jobs
+             WHERE status IN ('completed', 'failed', 'cancelled') AND completed_at >= $1
+               AND COALESCE(config->>'job_type', 'crawl') = 'crawl'
+             ORDER BY completed_at DESC LIMIT $2",
+        )
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, status)| (id, str_to_status(&status)))
             .collect())
     }
 

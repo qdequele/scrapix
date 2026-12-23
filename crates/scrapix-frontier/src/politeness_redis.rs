@@ -54,11 +54,11 @@ use scrapix_core::{Result, ScrapixError};
 
 use crate::politeness::{
     Acquire, FetchReport, FetchSignal, Grants, PolitenessConfig, PolitenessStore, SlotRequest,
-    SlotsRequest, BACKOFF_TTL,
+    SlotsRequest, BACKOFF_TTL, DOMAIN_STATE_TTL,
 };
 
 /// Idle domain state is forgotten after a day.
-const DOMAIN_STATE_TTL_MS: u64 = 86_400_000;
+const DOMAIN_STATE_TTL_MS: u64 = DOMAIN_STATE_TTL.as_millis() as u64;
 /// Window of [`RedisPoliteness::tracked_domain_count`].
 const RECENT_DOMAIN_WINDOW: Duration = Duration::from_secs(600);
 

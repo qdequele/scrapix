@@ -5,6 +5,7 @@ import {
   APIConnectionError,
   APIError,
   APITimeoutError,
+  APIUserAbortError,
   AuthenticationError,
   BadRequestError,
   ConflictError,
@@ -170,6 +171,51 @@ describe("errors", () => {
       });
     const client = new Scrapix({ baseUrl: BASE, fetch: slowFetch, timeoutMs: 10, maxRetries: 0 });
     await expect(client.health()).rejects.toBeInstanceOf(APITimeoutError);
+  });
+
+  /** Answers the headers and a first chunk; the body only ends with the request's signal. */
+  const stalledBody = (status: number) => {
+    let calls = 0;
+    const fetch = async (_url: string, init: RequestInit) => {
+      calls++;
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"job_id":'));
+          init.signal?.addEventListener("abort", () =>
+            controller.error(new DOMException("aborted", "AbortError")),
+          );
+        },
+      });
+      return new Response(body, { status });
+    };
+    return { fetch, calls: () => calls };
+  };
+
+  it("times out a body that stalls after the headers", async () => {
+    const { fetch } = stalledBody(200);
+    const client = new Scrapix({ baseUrl: BASE, fetch, timeoutMs: 20, maxRetries: 0 });
+    await expect(client.health()).rejects.toBeInstanceOf(APITimeoutError);
+  });
+
+  it("aborts while the body is read", async () => {
+    const { fetch } = stalledBody(200);
+    const client = new Scrapix({ baseUrl: BASE, fetch, timeoutMs: 0, maxRetries: 0 });
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 20);
+    await expect(client.health({ signal: abort.signal })).rejects.toBeInstanceOf(APIUserAbortError);
+  });
+
+  it("does not start a job twice when the body is lost", async () => {
+    const { fetch, calls } = stalledBody(200);
+    const client = new Scrapix({ baseUrl: BASE, fetch, timeoutMs: 20 });
+    await expect(client.crawl({ start_urls: ["https://a.test"] })).rejects.toBeInstanceOf(APITimeoutError);
+    expect(calls()).toBe(1);
+  });
+
+  it("keeps the status of an error whose body stalls", async () => {
+    const { fetch } = stalledBody(404);
+    const client = new Scrapix({ baseUrl: BASE, fetch, timeoutMs: 20, maxRetries: 0 });
+    await expect(client.getJob("j")).rejects.toBeInstanceOf(NotFoundError);
   });
 });
 

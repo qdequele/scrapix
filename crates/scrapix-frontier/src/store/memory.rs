@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use scrapix_core::{CrawlUrl, Result, ScrapixError};
 
-use super::{Admission, FrontierStore, JobCounters, JobRunState};
+use super::{promote_limit, Admission, FrontierStore, JobCounters, JobRunState};
 
 /// Stable 64-bit hash of a URL, used only for the seen-set. `siphasher` with
 /// fixed keys (the default `SipHasher13::new()`) is deterministic across
@@ -50,12 +50,17 @@ struct JobEntry {
 }
 
 impl JobEntry {
-    fn new(template: &str, max_pages: Option<u64>, max_depth: Option<u32>) -> Self {
+    fn new(
+        template: &str,
+        max_pages: Option<u64>,
+        max_depth: Option<u32>,
+        state: JobRunState,
+    ) -> Self {
         Self {
             template: Some(template.to_string()),
             max_pages,
             max_depth,
-            state: JobRunState::Paused,
+            state,
             counters: JobCounters::default(),
             seen: HashSet::new(),
             queue: BTreeMap::new(),
@@ -96,7 +101,9 @@ impl JobEntry {
 /// state -> depth -> retry bypass (skips budget + dedup) -> budget ->
 /// capacity -> dedup -> enqueue.
 fn decide_admission(entry: &JobEntry, url: &CrawlUrl, queue_cap: usize, hash: u64) -> Admission {
-    if !matches!(entry.state, JobRunState::Running | JobRunState::Paused) {
+    if entry.template.is_none()
+        || !matches!(entry.state, JobRunState::Running | JobRunState::Paused)
+    {
         return Admission::JobNotRunning;
     }
     if let Some(max_depth) = entry.max_depth {
@@ -149,12 +156,18 @@ impl FrontierStore for MemoryFrontierStore {
         template_json: &str,
         max_pages: Option<u64>,
         max_depth: Option<u32>,
-    ) -> Result<()> {
+        state: JobRunState,
+    ) -> Result<bool> {
         let mut jobs = self.jobs.lock();
         evict_expired(&mut jobs);
-        jobs.entry(job_id.to_string())
-            .or_insert_with(|| JobEntry::new(template_json, max_pages, max_depth));
-        Ok(())
+        if jobs.contains_key(job_id) {
+            return Ok(false);
+        }
+        jobs.insert(
+            job_id.to_string(),
+            JobEntry::new(template_json, max_pages, max_depth, state),
+        );
+        Ok(true)
     }
 
     async fn job_template(&self, job_id: &str) -> Result<Option<String>> {
@@ -186,6 +199,15 @@ impl FrontierStore for MemoryFrontierStore {
         Ok(decision)
     }
 
+    async fn count_skipped(&self, job_id: &str) -> Result<()> {
+        let mut jobs = self.jobs.lock();
+        evict_expired(&mut jobs);
+        let entry = jobs.get_mut(job_id).ok_or_else(|| not_found(job_id))?;
+        entry.counters.received += 1;
+        entry.counters.rejected += 1;
+        Ok(())
+    }
+
     async fn mark_seen(&self, job_id: &str, url: &str) -> Result<()> {
         let mut jobs = self.jobs.lock();
         evict_expired(&mut jobs);
@@ -206,14 +228,15 @@ impl FrontierStore for MemoryFrontierStore {
             return Ok(Vec::new());
         };
 
-        // Phase 1 — promote: move every `later` entry whose `not_before_ms`
-        // has passed into `queue`, with a fresh sequence number. `later` is
-        // ordered by `(not_before_ms, seq)`, so the due entries are exactly
-        // the ones at or before `(now_ms, u64::MAX)` — an O(k log n) range
-        // operation, never a scan of the whole map.
+        // Phase 1 — promote: move the first due `later` entries (at most
+        // `promote_limit`) into `queue`, with a fresh sequence number.
+        // `later` is ordered by `(not_before_ms, seq)`, so the due entries
+        // are exactly the ones at or before `(now_ms, u64::MAX)` — an
+        // O(k log n) range operation, never a scan of the whole map.
         let due_keys: Vec<(i64, u64)> = entry
             .later
             .range(..=(now_ms, u64::MAX))
+            .take(promote_limit(n))
             .map(|(key, _)| *key)
             .collect();
         for key in due_keys {
@@ -281,6 +304,23 @@ impl FrontierStore for MemoryFrontierStore {
         Ok(())
     }
 
+    async fn compare_and_set_state(
+        &self,
+        job_id: &str,
+        from: JobRunState,
+        to: JobRunState,
+    ) -> Result<bool> {
+        let mut jobs = self.jobs.lock();
+        evict_expired(&mut jobs);
+        match jobs.get_mut(job_id) {
+            Some(entry) if entry.state == from => {
+                entry.state = to;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn state(&self, job_id: &str) -> Result<Option<JobRunState>> {
         let mut jobs = self.jobs.lock();
         evict_expired(&mut jobs);
@@ -302,9 +342,11 @@ impl FrontierStore for MemoryFrontierStore {
         evict_expired(&mut jobs);
         if let Some(entry) = jobs.get_mut(job_id) {
             entry.counters.dropped += entry.pending_len() as u64;
-            entry.queue.clear();
-            entry.later.clear();
-            entry.seen.clear();
+            // Replaced, not cleared: a cleared set keeps its allocation for
+            // the whole retention window.
+            entry.queue = BTreeMap::new();
+            entry.later = BTreeMap::new();
+            entry.seen = HashSet::new();
             entry.template = None;
             entry.release_deadline = Some(Instant::now() + retention);
         }
@@ -319,8 +361,42 @@ impl FrontierStore for MemoryFrontierStore {
             None => true,
         };
         if grant {
+            if !leases.contains_key(job_id) {
+                // A new job: forget the leases nobody renews any more.
+                leases.retain(|_, (_, expires_at)| *expires_at > now);
+            }
             leases.insert(job_id.to_string(), (owner.to_string(), now + ttl));
         }
         Ok(grant)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_released_job_keeps_no_seen_set() {
+        let store = MemoryFrontierStore::default();
+        store
+            .ensure_job("j", "{}", None, None, JobRunState::Running)
+            .await
+            .unwrap();
+        for i in 0..1000 {
+            let url = CrawlUrl::new(format!("https://a.test/{i}"), 0);
+            store.admit("j", &url, 10_000).await.unwrap();
+        }
+        store.release("j", Duration::from_secs(60)).await.unwrap();
+        assert_eq!(store.jobs.lock()["j"].seen.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_leases_are_forgotten() {
+        let store = MemoryFrontierStore::default();
+        for i in 0..100 {
+            let job = format!("j{i}");
+            assert!(store.try_lease(&job, "a", Duration::ZERO).await.unwrap());
+        }
+        assert_eq!(store.leases.lock().len(), 1);
     }
 }

@@ -392,7 +392,18 @@ impl OcrEngine {
         let mut misses: Vec<(u32, Vec<u8>, String, String)> = Vec::new();
         let mut cut: Vec<u32> = Vec::new();
         let mut unread = 0u32;
-        for (page, (image, media_type)) in planned.iter().copied().zip(images) {
+        let mut failed = 0u32;
+        let mut last_error = None;
+        for (page, image) in planned.iter().copied().zip(images) {
+            let (image, media_type) = match image {
+                Ok(image) => image,
+                Err(e) => {
+                    warn!(page, error = %e, "page could not be rasterized for OCR");
+                    failed += 1;
+                    last_error = Some(e.to_string());
+                    continue;
+                }
+            };
             let key = cache_key(&backend_name, &image);
             // First, as a version that does not know cut pages may have
             // written one as whole.
@@ -455,8 +466,7 @@ impl OcrEngine {
             .collect()
             .await;
 
-        let mut failed = 0u32;
-        let mut last_error = None;
+        let mut unrecognized = 0u32;
         for (page, key, result) in results {
             match result {
                 Ok(read) => {
@@ -482,15 +492,18 @@ impl OcrEngine {
                 }
                 Err(e) => {
                     debug!(page, error = %e, "OCR failed on page");
-                    failed += 1;
+                    unrecognized += 1;
                     last_error = Some(e.to_string());
                 }
             }
         }
+        if unrecognized > 0 {
+            self.budget.release(account, unrecognized).await;
+        }
+        failed += unrecognized;
         report.pages_failed = failed + unread;
         let mut warnings: Vec<String> = report.warning.take().into_iter().collect();
         if failed > 0 {
-            self.budget.release(account, failed).await;
             warnings.push(format!(
                 "OCR failed on {failed} page(s): {}",
                 last_error.unwrap_or_default()
@@ -528,26 +541,27 @@ impl OcrEngine {
         report
     }
 
+    /// The image of each of `pages` and its media type, or why it has none.
     async fn page_images(
         &self,
         bytes: &[u8],
         parsed: &ParsedDocument,
         pages: &[u32],
-    ) -> Result<Vec<(Vec<u8>, String)>, OcrError> {
+    ) -> Result<Vec<Result<(Vec<u8>, String), OcrError>>, OcrError> {
         if parsed.kind == DocumentKind::Image {
             let media_type = image_media_type(bytes).to_string();
-            return Ok(vec![(bytes.to_vec(), media_type)]);
+            return Ok(vec![Ok((bytes.to_vec(), media_type))]);
         }
         let rasterizer = self.rasterizer.clone();
         let pdf = bytes.to_vec();
         let pages = pages.to_vec();
         let dpi = self.settings.dpi;
-        let pngs = tokio::task::spawn_blocking(move || rasterizer.render_png(&pdf, &pages, dpi))
+        let pngs = tokio::task::spawn_blocking(move || rasterizer.render_pages(&pdf, &pages, dpi))
             .await
             .map_err(|e| OcrError::Render(format!("render task failed: {e}")))??;
         Ok(pngs
             .into_iter()
-            .map(|png| (png, "image/png".to_string()))
+            .map(|png| png.map(|png| (png, "image/png".to_string())))
             .collect())
     }
 
@@ -661,6 +675,31 @@ mod tests {
             Ok(pages
                 .iter()
                 .map(|p| format!("page-{p}").into_bytes())
+                .collect())
+        }
+    }
+
+    /// Cannot render page 2.
+    struct OneBadPageRaster;
+    impl PageRasterizer for OneBadPageRaster {
+        fn name(&self) -> &str {
+            "one-bad-page"
+        }
+        fn render_png(&self, _: &[u8], _: &[u32], _: f32) -> Result<Vec<Vec<u8>>, OcrError> {
+            Err(OcrError::Render("page 2: corrupt".into()))
+        }
+        fn render_pages(
+            &self,
+            _: &[u8],
+            pages: &[u32],
+            _: f32,
+        ) -> Result<Vec<Result<Vec<u8>, OcrError>>, OcrError> {
+            Ok(pages
+                .iter()
+                .map(|p| match p {
+                    2 => Err(OcrError::Render("page 2: corrupt".into())),
+                    _ => Ok(format!("page-{p}").into_bytes()),
+                })
                 .collect())
         }
     }
@@ -837,6 +876,30 @@ mod tests {
         assert!(report.warning.unwrap().contains("no pdfium"));
         assert_eq!(doc.markdown, "native");
         assert!(doc.needs_ocr());
+    }
+
+    #[tokio::test]
+    async fn a_page_that_cannot_be_rendered_does_not_stop_the_others() {
+        let budget = Arc::new(MemoryOcrBudget::new(2));
+        let e = OcrEngine::new(
+            Arc::new(OneBadPageRaster),
+            Arc::new(FakeBackend::default()),
+            Arc::new(MemoryOcrCache::new(10)),
+            budget.clone(),
+            OcrSettings::default(),
+        );
+        let mut doc = scanned_doc();
+
+        let report = e.apply(b"x", &mut doc, &request(OcrMode::Force)).await;
+
+        assert_eq!(report.pages, vec![1, 3]);
+        assert_eq!((report.pages_failed, report.pages_capped), (1, 0));
+        assert_eq!(report.billable_pages(), 2);
+        assert!(report.warning.unwrap().contains("page 2: corrupt"));
+        assert_eq!(doc.pages_needing_ocr, vec![2]);
+        assert!(doc.markdown.contains("OCR page-3"));
+        // The page that failed took nothing from the budget, nor gave back.
+        assert_eq!(budget.reserve("acct", 1).await, 0);
     }
 
     #[tokio::test]

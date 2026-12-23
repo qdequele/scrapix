@@ -120,6 +120,15 @@ Fields without a value are omitted.
    too with `render_js`). The whole map, sitemaps included, stops after 60
    seconds and returns what it found by then.
 
+### When the site cannot be reached
+
+Without a sitemap that lists URLs, a map starts from `url` alone and always
+reads that page. When it cannot be fetched (the host does not answer, it
+answers another status than 2xx, or its `robots.txt` refuses the page), the
+map fails with `502 fetch_error`, or `504 timeout` when it did not answer in
+time, and is not charged. A page that answers with something else than HTML
+is returned as the only link.
+
 ### Use Cases
 
 - **Pre-crawl planning** — discover URLs before starting a full crawl
@@ -130,7 +139,7 @@ Fields without a value are omitted.
 ### Example
 
 ```bash
-# URLs from sitemaps only: no page is fetched
+# URLs from sitemaps only: no page is fetched when the site has one
 curl -X POST http://localhost:8080/map \
   -H "Content-Type: application/json" \
   -d '{"url": "https://docs.example.com", "get_title": false, "get_description": false}'
@@ -153,5 +162,5 @@ curl -X POST http://localhost:8080/map \
 ```
 
 <Tip>
-  With `depth: 0` (the default) and `get_title` and `get_description` set to `false`, a map reads only sitemaps and fetches no page: the fastest map. Titles and descriptions cost one fetch per URL. Increase `depth` to discover URLs not listed in sitemaps.
+  With `depth: 0` (the default) and `get_title` and `get_description` set to `false`, a map reads only sitemaps and fetches no page (only `url` itself when the site has no sitemap): the fastest map. Titles and descriptions cost one fetch per URL. Increase `depth` to discover URLs not listed in sitemaps.
 </Tip>

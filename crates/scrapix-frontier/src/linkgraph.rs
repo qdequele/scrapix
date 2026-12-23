@@ -28,6 +28,8 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 
@@ -65,20 +67,27 @@ impl Default for LinkGraphConfig {
 #[derive(Debug, Clone, Default)]
 struct PageNode {
     /// URLs this page links to (outbound links)
-    outbound: HashSet<String>,
+    outbound: HashSet<Arc<str>>,
     /// URLs that link to this page (inbound links)
-    inbound: HashSet<String>,
-    /// Computed PageRank score
-    score: f64,
+    inbound: HashSet<Arc<str>>,
 }
 
+/// PageRank scores by URL, as of one computation
+type Scores = HashMap<Arc<str>, f64>;
+
 /// Link graph for tracking page relationships and computing importance scores
+///
+/// Scores are kept apart from the graph and replaced as a whole, so reading
+/// one ([`get_priority_boost`](Self::get_priority_boost), on every admission)
+/// never waits for a computation or for links being recorded.
 pub struct LinkGraph {
     config: LinkGraphConfig,
     /// Map from URL to page node
-    pages: RwLock<HashMap<String, PageNode>>,
+    pages: RwLock<HashMap<Arc<str>, PageNode>>,
+    /// Scores of the last computation
+    scores: RwLock<Arc<Scores>>,
     /// Whether scores need recomputation
-    dirty: RwLock<bool>,
+    dirty: AtomicBool,
 }
 
 impl LinkGraph {
@@ -87,7 +96,8 @@ impl LinkGraph {
         Self {
             config,
             pages: RwLock::new(HashMap::new()),
-            dirty: RwLock::new(false),
+            scores: RwLock::new(Arc::default()),
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -122,10 +132,10 @@ impl LinkGraph {
     ///
     /// Call this when a page is crawled to record its outbound links.
     pub fn record_links<S: AsRef<str>>(&self, source_url: &str, target_urls: Vec<S>) {
-        let source = self.normalize_url(source_url);
-        let targets: Vec<String> = target_urls
+        let source: Arc<str> = self.normalize_url(source_url).into();
+        let targets: Vec<Arc<str>> = target_urls
             .iter()
-            .map(|u| self.normalize_url(u.as_ref()))
+            .map(|u| Arc::from(self.normalize_url(u.as_ref())))
             .filter(|u| u != &source) // No self-links
             .collect();
 
@@ -135,7 +145,7 @@ impl LinkGraph {
         if self.config.max_pages > 0 && pages.len() >= self.config.max_pages {
             // Only update existing pages, don't add new ones
             // First, filter targets to only existing ones
-            let existing_targets: Vec<String> = targets
+            let existing_targets: Vec<Arc<str>> = targets
                 .iter()
                 .filter(|t| pages.contains_key(*t))
                 .cloned()
@@ -153,6 +163,14 @@ impl LinkGraph {
                 }
             }
         } else {
+            // Known URLs share the allocation of their key
+            let known = |url: Arc<str>| match pages.get_key_value(&url) {
+                Some((key, _)) => key.clone(),
+                None => url,
+            };
+            let source = known(source);
+            let targets: Vec<Arc<str>> = targets.into_iter().map(known).collect();
+
             // Get or create source node
             let source_node = pages.entry(source.clone()).or_default();
             for target in &targets {
@@ -166,7 +184,7 @@ impl LinkGraph {
             }
         }
 
-        *self.dirty.write() = true;
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// Record a single link
@@ -177,70 +195,80 @@ impl LinkGraph {
     /// Compute PageRank scores for all pages
     ///
     /// This should be called periodically (e.g., after each batch of pages)
-    /// to update importance scores.
+    /// to update importance scores. It is CPU-bound and long on a large
+    /// graph: call it from a blocking thread. The graph is locked only while
+    /// its links are copied, as indexes; the scores are replaced at the end.
     pub fn compute_scores(&self) {
-        let mut pages = self.pages.write();
+        // Links recorded from here on make the graph dirty again.
+        self.dirty.store(false, Ordering::Relaxed);
 
-        if pages.is_empty() {
+        // `inbound[starts[i]..starts[i + 1]]`: the pages linking to page `i`.
+        let (urls, outbound, starts, inbound) = {
+            let pages = self.pages.read();
+            let urls: Vec<Arc<str>> = pages.keys().cloned().collect();
+            let index: HashMap<&str, usize> =
+                urls.iter().enumerate().map(|(i, u)| (&**u, i)).collect();
+            let mut outbound = Vec::with_capacity(urls.len());
+            let mut starts = Vec::with_capacity(urls.len() + 1);
+            let mut inbound: Vec<usize> = Vec::new();
+            starts.push(0);
+            for node in pages.values() {
+                outbound.push(node.outbound.len() as f64);
+                inbound.extend(node.inbound.iter().filter_map(|u| index.get(&**u)));
+                starts.push(inbound.len());
+            }
+            drop(index);
+            (urls, outbound, starts, inbound)
+        };
+
+        if urls.is_empty() {
+            *self.scores.write() = Arc::default();
             return;
         }
 
-        let n = pages.len() as f64;
+        let n = urls.len() as f64;
         let d = self.config.damping_factor;
         let base_score = (1.0 - d) / n;
 
-        // Initialize all scores to 1/n
-        for node in pages.values_mut() {
-            node.score = 1.0 / n;
-        }
-
-        // Create a URL list for consistent ordering
-        let urls: Vec<String> = pages.keys().cloned().collect();
-
-        // Iterative PageRank computation
+        // Iterative PageRank computation, from 1/n for every page
+        let mut scores = vec![1.0 / n; urls.len()];
+        let mut next = vec![0.0; urls.len()];
         for _ in 0..self.config.iterations {
-            let mut new_scores: HashMap<String, f64> = HashMap::new();
-
-            for url in &urls {
-                let node = &pages[url];
-                let mut score = base_score;
-
+            for (i, score) in next.iter_mut().enumerate() {
                 // Sum contributions from inbound links
-                for inbound_url in &node.inbound {
-                    if let Some(inbound_node) = pages.get(inbound_url) {
-                        let outbound_count = inbound_node.outbound.len() as f64;
-                        if outbound_count > 0.0 {
-                            score += d * (inbound_node.score / outbound_count);
-                        }
-                    }
-                }
-
-                new_scores.insert(url.clone(), score);
+                let links = &inbound[starts[i]..starts[i + 1]];
+                let sum: f64 = links
+                    .iter()
+                    .filter(|&&from| outbound[from] > 0.0)
+                    .map(|&from| scores[from] / outbound[from])
+                    .sum();
+                *score = base_score + d * sum;
             }
-
-            // Update scores
-            for (url, score) in new_scores {
-                if let Some(node) = pages.get_mut(&url) {
-                    node.score = score;
-                }
-            }
+            std::mem::swap(&mut scores, &mut next);
         }
 
-        *self.dirty.write() = false;
+        let scores: Arc<Scores> = Arc::new(urls.into_iter().zip(scores).collect());
+        let old = std::mem::replace(&mut *self.scores.write(), scores);
+        // Freed after the lock is released.
+        drop(old);
     }
 
     /// Compute scores if the graph has been modified
     pub fn compute_scores_if_dirty(&self) {
-        if *self.dirty.read() {
+        if self.dirty.load(Ordering::Relaxed) {
             self.compute_scores();
         }
     }
 
-    /// Get the PageRank score for a URL
+    /// The scores of the last computation.
+    fn scores(&self) -> Arc<Scores> {
+        self.scores.read().clone()
+    }
+
+    /// Get the PageRank score for a URL, as of the last computation
     pub fn get_score(&self, url: &str) -> f64 {
         let url = self.normalize_url(url);
-        let pages = self.pages.read();
-        pages.get(&url).map(|n| n.score).unwrap_or(0.0)
+        self.scores().get(url.as_str()).copied().unwrap_or(0.0)
     }
 
     /// Get priority boost for a URL based on its PageRank score
@@ -248,7 +276,9 @@ impl LinkGraph {
     /// Returns a value between 0 and `max_priority_boost` that can be
     /// added to the URL's priority.
     pub fn get_priority_boost(&self, url: &str) -> i32 {
-        let score = self.get_score(url);
+        let scores = self.scores();
+        let url = self.normalize_url(url);
+        let score = scores.get(url.as_str()).copied().unwrap_or(0.0);
 
         if score < self.config.min_score_threshold {
             return 0;
@@ -256,13 +286,7 @@ impl LinkGraph {
 
         // Scale score to priority boost
         // PageRank scores are typically small (1/n average), so we scale up
-        let pages = self.pages.read();
-        let n = pages.len() as f64;
-        drop(pages);
-
-        if n == 0.0 {
-            return 0;
-        }
+        let n = scores.len() as f64;
 
         // Normalize: average score is 1/n, so score * n gives relative importance
         let normalized = score * n;
@@ -280,14 +304,20 @@ impl LinkGraph {
     pub fn inbound_count(&self, url: &str) -> usize {
         let url = self.normalize_url(url);
         let pages = self.pages.read();
-        pages.get(&url).map(|n| n.inbound.len()).unwrap_or(0)
+        pages
+            .get(url.as_str())
+            .map(|n| n.inbound.len())
+            .unwrap_or(0)
     }
 
     /// Get the number of outbound links for a URL
     pub fn outbound_count(&self, url: &str) -> usize {
         let url = self.normalize_url(url);
         let pages = self.pages.read();
-        pages.get(&url).map(|n| n.outbound.len()).unwrap_or(0)
+        pages
+            .get(url.as_str())
+            .map(|n| n.outbound.len())
+            .unwrap_or(0)
     }
 
     /// Get the total number of pages in the graph
@@ -301,31 +331,31 @@ impl LinkGraph {
         pages.values().map(|n| n.outbound.len()).sum()
     }
 
-    /// Get statistics about the link graph
+    /// Get statistics about the link graph (scores as of the last
+    /// computation)
     pub fn stats(&self) -> LinkGraphStats {
-        self.compute_scores_if_dirty();
-
+        let scores = self.scores();
         let pages = self.pages.read();
 
         let page_count = pages.len();
         let link_count: usize = pages.values().map(|n| n.outbound.len()).sum();
 
-        let (min_score, max_score, total_score) = if page_count > 0 {
+        let (min_score, max_score, total_score) = if !scores.is_empty() {
             let mut min = f64::INFINITY;
             let mut max = f64::NEG_INFINITY;
             let mut total = 0.0f64;
-            for n in pages.values() {
-                min = min.min(n.score);
-                max = max.max(n.score);
-                total += n.score;
+            for score in scores.values() {
+                min = min.min(*score);
+                max = max.max(*score);
+                total += score;
             }
             (min, max, total)
         } else {
             (0.0, 0.0, 0.0)
         };
 
-        let avg_score = if page_count > 0 {
-            total_score / page_count as f64
+        let avg_score = if !scores.is_empty() {
+            total_score / scores.len() as f64
         } else {
             0.0
         };
@@ -367,10 +397,10 @@ impl LinkGraph {
     pub fn top_pages(&self, n: usize) -> Vec<(String, f64)> {
         self.compute_scores_if_dirty();
 
-        let pages = self.pages.read();
-        let mut scored: Vec<(String, f64)> = pages
+        let mut scored: Vec<(String, f64)> = self
+            .scores()
             .iter()
-            .map(|(url, node)| (url.clone(), node.score))
+            .map(|(url, score)| (url.to_string(), *score))
             .collect();
 
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -383,7 +413,7 @@ impl LinkGraph {
         let pages = self.pages.read();
         let mut linked: Vec<(String, usize)> = pages
             .iter()
-            .map(|(url, node)| (url.clone(), node.inbound.len()))
+            .map(|(url, node)| (url.to_string(), node.inbound.len()))
             .collect();
 
         linked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
@@ -394,13 +424,14 @@ impl LinkGraph {
     /// Clear the link graph
     pub fn clear(&self) {
         self.pages.write().clear();
-        *self.dirty.write() = false;
+        *self.scores.write() = Arc::default();
+        self.dirty.store(false, Ordering::Relaxed);
     }
 
     /// Check if a URL exists in the graph
     pub fn contains(&self, url: &str) -> bool {
         let url = self.normalize_url(url);
-        self.pages.read().contains_key(&url)
+        self.pages.read().contains_key(url.as_str())
     }
 
     /// Get all URLs that link to a given URL
@@ -408,8 +439,8 @@ impl LinkGraph {
         let url = self.normalize_url(url);
         let pages = self.pages.read();
         pages
-            .get(&url)
-            .map(|n| n.inbound.iter().cloned().collect())
+            .get(url.as_str())
+            .map(|n| n.inbound.iter().map(|u| u.to_string()).collect())
             .unwrap_or_default()
     }
 
@@ -418,8 +449,8 @@ impl LinkGraph {
         let url = self.normalize_url(url);
         let pages = self.pages.read();
         pages
-            .get(&url)
-            .map(|n| n.outbound.iter().cloned().collect())
+            .get(url.as_str())
+            .map(|n| n.outbound.iter().map(|u| u.to_string()).collect())
             .unwrap_or_default()
     }
 }
@@ -621,11 +652,23 @@ mod tests {
         graph.record_link("https://a.com", "https://c.com");
         graph.record_link("https://b.com", "https://c.com");
 
+        graph.compute_scores();
         let stats = graph.stats();
 
         assert_eq!(stats.page_count, 3);
         assert_eq!(stats.link_count, 3);
         assert!(stats.avg_score > 0.0);
+    }
+
+    /// Admissions read a boost while links are being recorded or scores
+    /// computed: neither the graph's lock nor new links hold them back.
+    #[test]
+    fn boosts_are_read_while_the_graph_is_locked() {
+        let graph = LinkGraph::with_defaults();
+        graph.record_link("https://a.com", "https://b.com");
+        graph.compute_scores();
+        let _writing = graph.pages.write();
+        assert!(graph.get_priority_boost("https://b.com") > 0);
     }
 
     #[test]

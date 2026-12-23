@@ -24,8 +24,8 @@ use rand::distr::Alphanumeric;
 use rand::RngExt;
 use std::hint::black_box;
 
-use scrapix_core::{CrawlUrl, Document, RawPage};
-use scrapix_frontier::{PriorityQueue, UrlDedup};
+use scrapix_benchmarks::Frontier;
+use scrapix_core::{Document, RawPage};
 use scrapix_parser::HtmlParserBuilder;
 
 // =============================================================================
@@ -212,11 +212,8 @@ fn bench_wikipedia_full_pipeline(c: &mut Criterion) {
 
     for page_count in [1_000, 10_000].iter() {
         let pages = generate_wikipedia_batch(*page_count);
-        let _urls: Vec<_> = pages.iter().map(|(url, _)| url.clone()).collect();
 
         group.bench_with_input(BenchmarkId::new("pages", page_count), &pages, |b, pages| {
-            let dedup = UrlDedup::for_capacity(*page_count * 2, 0.01);
-            let queue = PriorityQueue::with_defaults();
             let parser = HtmlParserBuilder::new()
                 .extract_content(true)
                 .convert_to_markdown(true)
@@ -225,10 +222,9 @@ fn bench_wikipedia_full_pipeline(c: &mut Criterion) {
 
             b.iter(|| {
                 // Phase 1: URL deduplication
+                let frontier = Frontier::new();
                 for (i, (url, _)) in pages.iter().enumerate() {
-                    if !dedup.check_and_mark(url) {
-                        queue.push(CrawlUrl::new(url.clone(), (i % 5) as u32));
-                    }
+                    frontier.offer(url, (i % 5) as u32);
                 }
 
                 // Phase 2: Parse pages and create documents
@@ -245,8 +241,6 @@ fn bench_wikipedia_full_pipeline(c: &mut Criterion) {
                 }
 
                 black_box(documents);
-                dedup.clear();
-                queue.clear();
             });
         });
     }
@@ -271,13 +265,10 @@ fn bench_wikipedia_100k_estimate(c: &mut Criterion) {
     // Measure single-threaded throughput
     group.bench_function("baseline_10k", |b| {
         b.iter(|| {
-            let dedup = UrlDedup::for_capacity(20_000, 0.01);
-            let queue = PriorityQueue::with_defaults();
+            let frontier = Frontier::new();
 
             for (i, (url, page)) in pages.iter().enumerate() {
-                if !dedup.check_and_mark(url) {
-                    queue.push(CrawlUrl::new(url.clone(), (i % 5) as u32));
-                }
+                frontier.offer(url, (i % 5) as u32);
                 black_box(parser.parse(page).unwrap());
             }
         });
@@ -286,14 +277,14 @@ fn bench_wikipedia_100k_estimate(c: &mut Criterion) {
     // Measure multi-threaded throughput (simulating worker pool)
     group.bench_function("parallel_10k_4_threads", |b| {
         b.iter(|| {
-            let dedup = Arc::new(UrlDedup::for_capacity(20_000, 0.01));
+            let frontier = Arc::new(Frontier::new());
             let parsed_count = Arc::new(AtomicU64::new(0));
 
             let chunk_size = pages.len() / 4;
             let handles: Vec<_> = (0..4)
                 .map(|t| {
                     let pages_chunk: Vec<_> = pages[t * chunk_size..(t + 1) * chunk_size].to_vec();
-                    let dedup = Arc::clone(&dedup);
+                    let frontier = Arc::clone(&frontier);
                     let parsed_count = Arc::clone(&parsed_count);
                     let parser = HtmlParserBuilder::new()
                         .extract_content(true)
@@ -303,7 +294,7 @@ fn bench_wikipedia_100k_estimate(c: &mut Criterion) {
 
                     std::thread::spawn(move || {
                         for (url, page) in pages_chunk {
-                            if !dedup.check_and_mark(&url) && parser.parse(&page).is_ok() {
+                            if frontier.offer(&url, 0) && parser.parse(&page).is_ok() {
                                 parsed_count.fetch_add(1, Ordering::Relaxed);
                             }
                         }

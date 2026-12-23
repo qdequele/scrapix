@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::sync::Arc;
 use tracing::debug;
 
-use super::{AuthState, AuthenticatedAccount};
+use super::{AuthState, AuthenticatedAccount, StreamRoute};
 use crate::lab_client::{CredentialKind, Identity, LabError};
 
 /// Header naming the project a Lab service call acts for (hosted only,
@@ -76,6 +76,16 @@ impl AuthError {
         }
     }
 
+    /// A page of another site tried to open a live stream with the session
+    /// cookie the browser added.
+    pub(crate) fn origin_refused() -> Self {
+        Self {
+            error: "This origin cannot open a live stream with a session".into(),
+            code: "forbidden".into(),
+            status: StatusCode::FORBIDDEN,
+        }
+    }
+
     /// The Lab could not answer: fail closed with a retryable 503.
     pub(crate) fn unavailable() -> Self {
         Self {
@@ -129,6 +139,23 @@ fn uuid_header(request: &Request, name: &str) -> Option<String> {
         .get(name)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.parse::<uuid::Uuid>().ok())
+        .map(|u| u.to_string())
+}
+
+/// A hint of a session: its header or, on a route a browser cannot set
+/// headers on, the query parameter `param`. The header wins.
+fn session_hint(
+    request: &Request,
+    header: &str,
+    param: &str,
+    stream: Option<StreamRoute>,
+) -> Option<String> {
+    if stream.is_none() || request.headers().contains_key(header) {
+        return uuid_header(request, header);
+    }
+    url::form_urlencoded::parse(request.uri().query()?.as_bytes())
+        .find(|(k, _)| k == param)
+        .and_then(|(_, v)| v.parse::<uuid::Uuid>().ok())
         .map(|u| u.to_string())
 }
 
@@ -250,11 +277,17 @@ pub(crate) async fn validate_api_key_or_session(
         ));
     }
 
+    let stream = request.extensions().get::<StreamRoute>().copied();
+    if stream.is_some_and(|s| !s.may_use_session(request.headers(), &auth_state.origins)) {
+        return Err(AuthError::origin_refused());
+    }
+
     // A session's hints: X-Account-Id selects the team, X-Project-Id the
     // project (the tenant), which the Lab answers back when it is a live
-    // project of that team.
-    let selected = uuid_header(&request, "X-Account-Id");
-    let project = uuid_header(&request, PROJECT_HEADER);
+    // project of that team. A live stream also takes them as `account_id`
+    // and `project_id` in the query.
+    let selected = session_hint(&request, "X-Account-Id", "account_id", stream);
+    let project = session_hint(&request, PROJECT_HEADER, "project_id", stream);
 
     let id = resolved(
         lab.introspect(
@@ -534,6 +567,28 @@ mod tests {
             call(app(s), r).await,
             (200, format!("{PROJECT}|free|viewer"))
         );
+        let sent = lab.introspections();
+        assert_eq!(sent[0]["account_id"], json!(FakeLab::TEAM));
+        assert_eq!(sent[0]["project_id"], json!(PROJECT));
+    }
+
+    /// On a live route the query's `project_id` and `account_id` reach the
+    /// Lab as the headers do.
+    #[tokio::test]
+    async fn a_live_route_passes_the_query_hints_to_the_lab() {
+        const PROJECT: &str = "33333333-3333-3333-3333-333333333333";
+        let (lab, s) = state().await;
+        lab.set_credential("session", "jwt1", FakeLab::identity(ACCT, "free", 1));
+        let app = app(s).route_layer(axum::Extension(StreamRoute::WebSocket));
+        let r = HttpRequest::get(format!(
+            "/p?project_id={PROJECT}&account_id={}",
+            FakeLab::TEAM
+        ))
+        .header("Cookie", "scrapix_session=jwt1")
+        .header("Origin", "https://lab.meilisearch.com")
+        .body(Body::empty())
+        .unwrap();
+        assert_eq!(call(app, r).await, (200, format!("{PROJECT}|free|")));
         let sent = lab.introspections();
         assert_eq!(sent[0]["account_id"], json!(FakeLab::TEAM));
         assert_eq!(sent[0]["project_id"], json!(PROJECT));

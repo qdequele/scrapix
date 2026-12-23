@@ -49,10 +49,11 @@ pub(super) fn domain_row(s: &DomainStats) -> Value {
 }
 
 /// A failed ClickHouse query: `500 {"error": <message>, "code": "QUERY_ERROR"}`.
+/// ClickHouse's own words (tables, SQL, version) are for the log only.
 fn query_error(pipe: &'static str) -> impl FnOnce(ClickHouseError) -> ApiError {
     move |e| {
         error!(pipe, error = %e, "analytics query failed");
-        ApiError::new(e.to_string(), "QUERY_ERROR")
+        ApiError::new("Analytics are temporarily unavailable", "QUERY_ERROR")
     }
 }
 

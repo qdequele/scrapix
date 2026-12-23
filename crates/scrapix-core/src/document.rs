@@ -433,8 +433,8 @@ pub struct JobState {
     #[serde(default, skip_serializing_if = "crate::AiUsage::is_empty")]
     pub ai_usage: crate::AiUsage,
 
-    /// Job-level warnings raised by workers (`JobWarning` events), deduped,
-    /// in arrival order. In-memory only (not persisted).
+    /// Job-level warnings, deduped, in arrival order: about the config at
+    /// creation, then from the workers (`JobWarning` events).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 

@@ -11,6 +11,8 @@ use meilisearch_sdk::{
     client::{Client, SwapIndexes},
     documents::{DocumentDeletionQuery, DocumentsQuery},
     indexes::Index,
+    request::{HttpClient, Method},
+    reqwest::ReqwestClient,
     settings::{PaginationSetting, Settings},
     task_info::TaskInfo,
     tasks::TasksSearchQuery,
@@ -324,15 +326,62 @@ pub(crate) fn is_permanent(e: &meilisearch_sdk::errors::Error) -> bool {
 
 /// `filterable` plus the fields the Replace cleanup filters on
 /// (`_crawl_job_id`, `_crawl_scope`); `None` when it already had them.
-fn with_cleanup_fields(mut filterable: Vec<String>) -> Option<Vec<String>> {
-    let mut changed = false;
+///
+/// They go before the first object: Meilisearch applies the first entry that
+/// matches a field, and a pattern may turn equality filters off.
+fn with_cleanup_fields(mut filterable: Vec<serde_json::Value>) -> Option<Vec<serde_json::Value>> {
+    let mut at = filterable
+        .iter()
+        .position(|f| !f.is_string())
+        .unwrap_or(filterable.len());
+    let before = filterable.len();
     for field in [CRAWL_JOB_ID_FIELD, CRAWL_SCOPE_FIELD] {
         if !filterable.iter().any(|f| f == field) {
-            filterable.push(field.to_string());
-            changed = true;
+            filterable.insert(at, field.into());
+            at += 1;
         }
     }
-    changed.then_some(filterable)
+    (filterable.len() > before).then_some(filterable)
+}
+
+/// The filterable attributes of `index` as Meilisearch wrote them: names, and
+/// objects (`attributePatterns`, `features`) that are given back unchanged.
+async fn filterable_attributes(
+    index: &Index,
+) -> std::result::Result<Vec<serde_json::Value>, meilisearch_sdk::errors::Error> {
+    let method = Method::<(), ()>::Get { query: () };
+    filterable_attributes_request(index, method, 200).await
+}
+
+/// Replace the filterable attributes of `index`.
+async fn set_filterable_attributes(
+    index: &Index,
+    filterable: Vec<serde_json::Value>,
+) -> std::result::Result<TaskInfo, meilisearch_sdk::errors::Error> {
+    let method = Method::Put {
+        query: (),
+        body: filterable,
+    };
+    filterable_attributes_request(index, method, 202).await
+}
+
+async fn filterable_attributes_request<B, T>(
+    index: &Index,
+    method: Method<(), B>,
+    expected_status: u16,
+) -> std::result::Result<T, meilisearch_sdk::errors::Error>
+where
+    B: serde::Serialize + Send + Sync,
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    let url = format!(
+        "{}/indexes/{}/settings/filterable-attributes",
+        index.client.get_host(),
+        index.uid
+    );
+    ReqwestClient::new(index.client.get_api_key())?
+        .request(&url, method, expected_status)
+        .await
 }
 
 /// A Meilisearch filter string literal (double-quoted, `"` and `\` escaped).
@@ -1363,7 +1412,7 @@ impl MeilisearchStorage {
     /// `_crawl_scope`) to an existing index's filterable attributes when
     /// missing, leaving every other setting as is.
     async fn ensure_cleanup_filterable(&self, index: &Index) -> bool {
-        let filterable = match self.bounded(index.get_filterable_attributes()).await {
+        let filterable = match self.bounded(filterable_attributes(index)).await {
             Ok(f) => f,
             Err(e) => {
                 warn!(index = %index.uid, error = %e.message(), "Failed to read filterable attributes");
@@ -1374,7 +1423,7 @@ impl MeilisearchStorage {
             return true;
         };
         match self
-            .bounded(index.set_filterable_attributes(&filterable))
+            .bounded(set_filterable_attributes(index, filterable))
             .await
         {
             Ok(_) => {
@@ -1475,11 +1524,16 @@ impl MeilisearchStorage {
                 settings = settings.with_synonyms(v.clone());
             }
         }
-        let mut filterable = with_cleanup_fields(filterable.clone()).unwrap_or(filterable);
-        if features.block_split_enabled()
-            && !filterable.iter().any(|f| f == PARENT_DOCUMENT_ID_FIELD)
+        let parent = features
+            .block_split_enabled()
+            .then_some(PARENT_DOCUMENT_ID_FIELD);
+        for field in [CRAWL_JOB_ID_FIELD, CRAWL_SCOPE_FIELD]
+            .into_iter()
+            .chain(parent)
         {
-            filterable.push(PARENT_DOCUMENT_ID_FIELD.to_string());
+            if !filterable.iter().any(|f| f == field) {
+                filterable.push(field.to_string());
+            }
         }
 
         settings = settings
@@ -1832,7 +1886,7 @@ impl MeilisearchStorage {
     /// Make the cleanup's filter fields filterable on `index` when missing,
     /// and wait for the settings task.
     async fn ensure_cleanup_filterable_with_client(client: &Client, index: &Index) -> Result<()> {
-        let filterable = index.get_filterable_attributes().await.map_err(|e| {
+        let filterable = filterable_attributes(index).await.map_err(|e| {
             ScrapixError::Storage(format!(
                 "Failed to read filterable attributes of {}: {}",
                 index.uid, e
@@ -1842,8 +1896,7 @@ impl MeilisearchStorage {
             return Ok(());
         };
         info!(index = %index.uid, "Making _crawl_job_id and _crawl_scope filterable before stale cleanup");
-        let task_info = index
-            .set_filterable_attributes(&filterable)
+        let task_info = set_filterable_attributes(index, filterable)
             .await
             .map_err(|e| {
                 ScrapixError::Storage(format!(

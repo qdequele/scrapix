@@ -5,7 +5,7 @@
 
 use scrapix_core::{Document, RawPage};
 use scrapix_extractor::{BlockSplitter, Extractor, MetadataExtractor, SchemaExtractor};
-use scrapix_frontier::{NearDuplicateDetector, PolitenessScheduler, PriorityQueue, UrlDedup};
+use scrapix_frontier::{NearDuplicateDetector, PolitenessScheduler};
 use scrapix_parser::HtmlParser;
 use std::collections::HashMap;
 
@@ -263,72 +263,24 @@ fn test_block_splitter_handles_many_headings() {
 // Frontier resilience
 // ============================================================================
 
-#[test]
-fn test_dedup_handles_empty_string() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-    dedup.mark_seen("");
-    assert!(dedup.is_seen(""));
-    assert_eq!(dedup.count(), 1);
-}
+#[tokio::test]
+async fn test_frontier_handles_odd_urls() {
+    let frontier = scrapix_tests::TestFrontier::new().await;
 
-#[test]
-fn test_dedup_handles_very_long_url() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-    let long_url = format!("https://example.com/{}", "a".repeat(10_000));
-
-    dedup.mark_seen(&long_url);
-    assert!(dedup.is_seen(&long_url));
-}
-
-#[test]
-fn test_dedup_handles_unicode_urls() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-
-    dedup.mark_seen("https://example.com/日本語/ページ");
-    assert!(dedup.is_seen("https://example.com/日本語/ページ"));
-
-    dedup.mark_seen("https://example.com/путь/страница");
-    assert!(dedup.is_seen("https://example.com/путь/страница"));
-}
-
-#[test]
-fn test_dedup_batch_operations_with_duplicates() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-
-    let urls = vec![
-        "https://example.com/1".to_string(),
-        "https://example.com/2".to_string(),
-        "https://example.com/1".to_string(), // duplicate
-        "https://example.com/3".to_string(),
-        "https://example.com/2".to_string(), // duplicate
-    ];
-
-    dedup.mark_seen_batch(&urls);
-    assert_eq!(dedup.count(), 3); // only 3 unique
-}
-
-#[test]
-fn test_priority_queue_push_pop_order() {
-    let queue = PriorityQueue::with_defaults();
-
-    // Higher priority items should come out first
-    let url_low = scrapix_core::CrawlUrl::new("https://example.com/low", 5);
-    let url_high = scrapix_core::CrawlUrl::new("https://example.com/high", 0);
-
-    queue.push(url_low);
-    queue.push(url_high);
-
-    // Depth 0 has higher priority than depth 5
-    let first = queue.pop().expect("should have item");
-    assert_eq!(first.depth, 0);
-}
-
-#[test]
-fn test_priority_queue_empty_pop() {
-    let queue = PriorityQueue::with_defaults();
-    assert!(queue.pop().is_none());
-    assert!(queue.is_empty());
-    assert_eq!(queue.len(), 0);
+    // Not a page: refused, without an error
+    for url in ["", "not a url", "ftp://example.com/file"] {
+        assert!(!frontier.offer(scrapix_core::CrawlUrl::new(url, 1)).await);
+    }
+    for url in [
+        format!("https://example.com/{}", "a".repeat(10_000)),
+        "https://example.com/日本語/ページ".to_string(),
+        "https://example.com/путь/страница".to_string(),
+    ] {
+        let url = scrapix_core::CrawlUrl::new(url, 1);
+        assert!(frontier.offer(url.clone()).await);
+        assert!(!frontier.offer(url).await);
+    }
+    assert_eq!(frontier.queued().await, 3);
 }
 
 #[test]
@@ -360,35 +312,6 @@ fn test_politeness_scheduler_handles_unknown_domain() {
     let can_fetch = scheduler.can_fetch("never-seen-before.example.com");
     // Should allow first request to unknown domain
     assert!(can_fetch);
-}
-
-#[test]
-fn test_dedup_clear_resets_state() {
-    let dedup = UrlDedup::for_capacity(1000, 0.01);
-
-    dedup.mark_seen("https://example.com/page");
-    assert!(dedup.is_seen("https://example.com/page"));
-    assert_eq!(dedup.count(), 1);
-
-    dedup.clear();
-    assert!(!dedup.is_seen("https://example.com/page"));
-    assert_eq!(dedup.count(), 0);
-}
-
-#[test]
-fn test_dedup_stats_accurate() {
-    let dedup = UrlDedup::for_capacity(10_000, 0.01);
-
-    for i in 0..100 {
-        dedup.mark_seen(&format!("https://example.com/page/{i}"));
-    }
-
-    let stats = dedup.stats();
-    assert_eq!(stats.items_count, 100);
-    assert_eq!(stats.expected_capacity, 10_000);
-    assert!(stats.bitmap_bits > 0);
-    assert!(stats.hash_functions > 0);
-    assert!(stats.estimated_memory_bytes > 0);
 }
 
 // ============================================================================

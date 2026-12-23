@@ -223,9 +223,11 @@ pub struct SearchRequest {
 pub struct SearchResponse {
     pub hits: Vec<serde_json::Value>,
     pub query: String,
-    #[serde(default)]
+    // The API answers as Meilisearch does, in camelCase; `--json` output
+    // keeps the names it has always had.
+    #[serde(default, alias = "processingTimeMs")]
     pub processing_time_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "estimatedTotalHits")]
     pub estimated_total_hits: Option<u64>,
 }
 
@@ -269,161 +271,6 @@ pub struct ConfigRow {
     pub enabled: String,
     #[tabled(rename = "Last Run")]
     pub last_run: String,
-}
-
-// ============================================================================
-// Engines
-// ============================================================================
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct EngineRecord {
-    pub id: String,
-    pub name: String,
-    pub url: String,
-    #[serde(default)]
-    pub is_default: Option<bool>,
-    #[serde(default)]
-    pub created_at: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CreateEngineRequest {
-    pub name: String,
-    pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_default: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct UpdateEngineRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-}
-
-#[derive(Tabled)]
-pub struct EngineRow {
-    #[tabled(rename = "ID")]
-    pub id: String,
-    #[tabled(rename = "Name")]
-    pub name: String,
-    #[tabled(rename = "URL")]
-    pub url: String,
-    #[tabled(rename = "Default")]
-    pub is_default: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct EngineIndex {
-    pub uid: String,
-    #[serde(default)]
-    pub primary_key: Option<String>,
-    #[serde(default)]
-    pub number_of_documents: Option<u64>,
-}
-
-// ============================================================================
-// API Keys
-// ============================================================================
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct ApiKeyRecord {
-    pub id: String,
-    pub name: String,
-    pub prefix: String,
-    #[serde(default)]
-    pub key: Option<String>,
-    #[serde(default)]
-    pub created_at: Option<String>,
-    #[serde(default)]
-    pub revoked: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CreateApiKeyRequest {
-    pub name: String,
-}
-
-#[derive(Tabled)]
-pub struct ApiKeyRow {
-    #[tabled(rename = "ID")]
-    pub id: String,
-    #[tabled(rename = "Name")]
-    pub name: String,
-    #[tabled(rename = "Prefix")]
-    pub prefix: String,
-    #[tabled(rename = "Revoked")]
-    pub revoked: String,
-}
-
-// ============================================================================
-// Billing
-// ============================================================================
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct BillingResponse {
-    pub credits_balance: i64,
-    #[serde(default)]
-    pub tier: Option<String>,
-    #[serde(default)]
-    pub auto_topup_enabled: Option<bool>,
-    #[serde(default)]
-    pub auto_topup_amount: Option<i64>,
-    #[serde(default)]
-    pub monthly_spend_limit: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct TransactionRecord {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub tx_type: String,
-    pub amount: i64,
-    pub balance_after: i64,
-    #[serde(default)]
-    pub description: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Tabled)]
-pub struct TransactionRow {
-    #[tabled(rename = "Date")]
-    pub date: String,
-    #[tabled(rename = "Type")]
-    pub tx_type: String,
-    #[tabled(rename = "Amount")]
-    pub amount: String,
-    #[tabled(rename = "Balance")]
-    pub balance: String,
-    #[tabled(rename = "Description")]
-    pub description: String,
-}
-
-// ============================================================================
-// Auth
-// ============================================================================
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct WhoamiResponse {
-    #[serde(default)]
-    pub user_id: Option<String>,
-    #[serde(default)]
-    pub email: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub account_id: Option<String>,
-    #[serde(default)]
-    pub account_name: Option<String>,
-    #[serde(default)]
-    pub tier: Option<String>,
-    #[serde(default)]
-    pub credits_balance: Option<i64>,
 }
 
 // ============================================================================

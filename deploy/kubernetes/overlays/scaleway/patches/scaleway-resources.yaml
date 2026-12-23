@@ -21,7 +21,7 @@ spec:
               memory: "1Gi"
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-frontier
   namespace: scrapix
@@ -40,7 +40,7 @@ spec:
               memory: "2Gi"
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-worker-crawler
   namespace: scrapix
@@ -68,7 +68,7 @@ spec:
                 topologyKey: kubernetes.io/hostname
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-worker-content
   namespace: scrapix
@@ -205,7 +205,7 @@ spec:
             storage: 50Gi
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: dragonfly
   namespace: scrapix
@@ -221,3 +221,12 @@ spec:
             limits:
               cpu: "1000m"
               memory: "2Gi"
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: scw-bssd
+        resources:
+          requests:
+            storage: 10Gi

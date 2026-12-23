@@ -11,7 +11,7 @@ Scrapix is a high-performance, distributed web crawler and search indexer built 
 
 - **Fast** — Concurrent HTTP fetching with configurable parallelism (50+ simultaneous requests)
 - **Smart Extraction** — Readability-based content extraction, markdown conversion, structured data (JSON-LD, microdata)
-- **Duplicate Detection** — SimHash + MinHash near-duplicate detection at the frontier level
+- **Duplicate Detection** — Each URL is crawled once per job; optional SimHash or MinHash near-duplicate detection of the page contents
 - **AI Enrichment** — Optional summarization, extraction, and embeddings via OpenAI
 - **Browser Rendering** — JavaScript rendering for SPAs via headless Chromium
 - **Incremental Crawling** — ETag/Last-Modified tracking to skip unchanged pages

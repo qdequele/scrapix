@@ -22,16 +22,16 @@ patches:
 images:
   - name: scrapix-api
     newName: ghcr.io/qdequele/scrapix-api
-    newTag: v0.1.0
+    newTag: v0.7.1
   - name: scrapix-frontier-service
     newName: ghcr.io/qdequele/scrapix-frontier-service
-    newTag: v0.1.0
+    newTag: v0.7.1
   - name: scrapix-worker-crawler
     newName: ghcr.io/qdequele/scrapix-worker-crawler
-    newTag: v0.1.0
+    newTag: v0.7.1
   - name: scrapix-worker-content
     newName: ghcr.io/qdequele/scrapix-worker-content
-    newTag: v0.1.0
+    newTag: v0.7.1
 
 # Secret generator for production secrets
 # NOTE: In production, use external secrets manager (e.g., Sealed Secrets, External Secrets)

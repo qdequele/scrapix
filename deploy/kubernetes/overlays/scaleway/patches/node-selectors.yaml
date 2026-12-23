@@ -22,7 +22,7 @@ spec:
 ---
 # Workers pool: Frontier
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-frontier
   namespace: scrapix
@@ -34,7 +34,7 @@ spec:
 ---
 # Workers pool: Crawler
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-worker-crawler
   namespace: scrapix
@@ -46,7 +46,7 @@ spec:
 ---
 # Workers pool: Content
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-worker-content
   namespace: scrapix
@@ -106,7 +106,7 @@ spec:
 ---
 # Infra pool: Dragonfly
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: dragonfly
   namespace: scrapix

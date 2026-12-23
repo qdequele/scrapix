@@ -18,7 +18,7 @@ spec:
               memory: "256Mi"
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-frontier
   namespace: scrapix
@@ -36,7 +36,7 @@ spec:
               memory: "512Mi"
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-worker-crawler
   namespace: scrapix
@@ -54,7 +54,7 @@ spec:
               memory: "256Mi"
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-worker-content
   namespace: scrapix
@@ -122,7 +122,7 @@ spec:
               memory: "1Gi"
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: dragonfly
   namespace: scrapix

@@ -52,10 +52,7 @@ pub enum Commands {
     /// Clear stored credentials
     Logout,
 
-    /// Show current user and account
-    Whoami,
-
-    /// Show auth status and credits remaining
+    /// Show the API URL and the stored credentials
     Status,
 
     // ── Core API ────────────────────────────────────────
@@ -214,32 +211,20 @@ pub enum Commands {
         action: ConfigAction,
     },
 
-    // ── Engines ─────────────────────────────────────────
-    /// List Meilisearch engines
-    Engines,
-
-    /// Manage a Meilisearch engine
-    Engine {
-        #[command(subcommand)]
-        action: EngineAction,
-    },
-
-    // ── API Keys ────────────────────────────────────────
-    /// List API keys
-    ApiKeys,
-
-    /// Create or revoke an API key
-    ApiKey {
-        #[command(subcommand)]
-        action: ApiKeyAction,
-    },
-
-    // ── Billing ─────────────────────────────────────────
-    /// Show billing info and credits
-    Billing {
-        #[command(subcommand)]
-        action: Option<BillingAction>,
-    },
+    // ── Moved to the console ────────────────────────────
+    // The Lab takes a signed-in user, not an API key, for these.
+    #[command(hide = true, disable_help_flag = true)]
+    Whoami(MovedArgs),
+    #[command(hide = true, disable_help_flag = true)]
+    Engines(MovedArgs),
+    #[command(hide = true, disable_help_flag = true)]
+    Engine(MovedArgs),
+    #[command(hide = true, disable_help_flag = true)]
+    ApiKeys(MovedArgs),
+    #[command(hide = true, disable_help_flag = true)]
+    ApiKey(MovedArgs),
+    #[command(hide = true, disable_help_flag = true)]
+    Billing(MovedArgs),
 
     // ── Diagnostics ─────────────────────────────────────
     /// System statistics
@@ -359,64 +344,11 @@ pub enum ConfigAction {
     Trigger { id: String },
 }
 
-#[derive(Subcommand, Debug)]
-pub enum EngineAction {
-    /// Show engine details
-    Show { id: String },
-    /// Create a new engine
-    Create {
-        /// Engine name
-        #[arg(long)]
-        name: String,
-        /// Meilisearch URL
-        #[arg(long)]
-        url: String,
-        /// Meilisearch API key
-        #[arg(long)]
-        api_key: Option<String>,
-        /// Set as default
-        #[arg(long)]
-        default: bool,
-    },
-    /// Update engine
-    Update {
-        id: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        api_key: Option<String>,
-    },
-    /// Delete engine
-    Delete { id: String },
-    /// Set as default engine
-    Default { id: String },
-    /// List indexes on engine
-    Indexes { id: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ApiKeyAction {
-    /// Create a new API key
-    Create {
-        /// Key name
-        #[arg(long)]
-        name: String,
-    },
-    /// Revoke an API key
-    Revoke { id: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum BillingAction {
-    /// List billing transactions
-    Transactions {
-        #[arg(short, long, default_value = "20")]
-        limit: usize,
-        #[arg(long, default_value = "0")]
-        offset: usize,
-    },
+/// Whatever an old script still passes to a command that has moved.
+#[derive(clap::Args, Debug)]
+pub struct MovedArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -586,6 +518,15 @@ pub async fn run(cli: Cli) -> i32 {
     }
 }
 
+/// The error of a command only the Lab's console offers now.
+fn moved(command: &str) -> anyhow::Error {
+    CodedError::validation(format!(
+        "'scrapix {command}' was removed: an API key cannot do this. \
+         Use the console instead: https://lab.meilisearch.com"
+    ))
+    .into()
+}
+
 async fn run_inner(cli: Cli) -> Result<()> {
     let json = cli.json;
 
@@ -612,7 +553,6 @@ async fn run_inner(cli: Cli) -> Result<()> {
         // ── Authentication ──────────────────────────────
         Commands::Login => commands::auth::handle_login(&api_url).await,
         Commands::Logout => commands::auth::handle_logout().await,
-        Commands::Whoami => commands::auth::handle_whoami(&client, json).await,
         Commands::Status => commands::auth::handle_status_auth(&client, json).await,
 
         // ── Core API ────────────────────────────────────
@@ -721,61 +661,13 @@ async fn run_inner(cli: Cli) -> Result<()> {
             }
         },
 
-        // ── Engines ─────────────────────────────────────
-        Commands::Engines => commands::engines::handle_engines_list(&client, json).await,
-
-        Commands::Engine { action } => match action {
-            EngineAction::Show { id } => {
-                commands::engines::handle_engine_show(&client, &id, json).await
-            }
-            EngineAction::Create {
-                name,
-                url,
-                api_key,
-                default,
-            } => {
-                commands::engines::handle_engine_create(&client, name, url, api_key, default, json)
-                    .await
-            }
-            EngineAction::Update {
-                id,
-                name,
-                url,
-                api_key,
-            } => {
-                commands::engines::handle_engine_update(&client, &id, name, url, api_key, json)
-                    .await
-            }
-            EngineAction::Delete { id } => {
-                commands::engines::handle_engine_delete(&client, &id, json).await
-            }
-            EngineAction::Default { id } => {
-                commands::engines::handle_engine_default(&client, &id, json).await
-            }
-            EngineAction::Indexes { id } => {
-                commands::engines::handle_engine_indexes(&client, &id, json).await
-            }
-        },
-
-        // ── API Keys ────────────────────────────────────
-        Commands::ApiKeys => commands::api_keys::handle_api_keys_list(&client, json).await,
-
-        Commands::ApiKey { action } => match action {
-            ApiKeyAction::Create { name } => {
-                commands::api_keys::handle_api_key_create(&client, name, json).await
-            }
-            ApiKeyAction::Revoke { id } => {
-                commands::api_keys::handle_api_key_revoke(&client, &id, json).await
-            }
-        },
-
-        // ── Billing ─────────────────────────────────────
-        Commands::Billing { action } => match action {
-            None => commands::billing::handle_billing(&client, json).await,
-            Some(BillingAction::Transactions { limit, offset }) => {
-                commands::billing::handle_billing_transactions(&client, limit, offset, json).await
-            }
-        },
+        // ── Moved to the console ────────────────────────
+        Commands::Whoami(_) => Err(moved("whoami")),
+        Commands::Engines(_) => Err(moved("engines")),
+        Commands::Engine(_) => Err(moved("engine")),
+        Commands::ApiKeys(_) => Err(moved("api-keys")),
+        Commands::ApiKey(_) => Err(moved("api-key")),
+        Commands::Billing(_) => Err(moved("billing")),
 
         // ── Diagnostics ─────────────────────────────────
         Commands::Health => commands::diagnostics::handle_health(&client, json).await,
@@ -1108,4 +1000,54 @@ fn handle_bench(action: BenchAction, json: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn commands_of_the_console_say_where_to_go() {
+        for line in [
+            "whoami",
+            "engines",
+            "engine create --name main --url https://ms.example.com",
+            "api-keys",
+            "api-key revoke 42",
+            "billing",
+            "billing transactions --limit 5",
+            "billing --help",
+        ] {
+            let args = std::iter::once("scrapix").chain(line.split(' '));
+            let error = run_inner(Cli::parse_from(args)).await.unwrap_err();
+            assert_eq!(exit_code(&error), error::EXIT_VALIDATION_ERROR, "{line}");
+            assert!(
+                error.to_string().contains("https://lab.meilisearch.com"),
+                "{line}: {error}"
+            );
+        }
+        // They are not offered any more.
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("\n  billing"), "{help}");
+        assert!(help.contains("\n  configs"), "{help}");
+    }
+
+    /// The key only opens the engine: no call to a route that refuses it.
+    #[tokio::test]
+    async fn status_only_asks_the_engine() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/health"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "ok", "version": "1.0.0", "kafka_connected": true,
+                })),
+            )
+            .mount(&server)
+            .await;
+        let client = ApiClient::new(&server.uri(), None);
+        commands::auth::handle_status_auth(&client, true)
+            .await
+            .unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
 }

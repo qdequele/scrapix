@@ -16,7 +16,8 @@
 //!
 //! A record without links (written before links were stored) is never
 //! used for a conditional request: the page is fetched in full once, which
-//! stores them.
+//! stores them. Nor is a record whose links reached the cap: some may be
+//! missing, so such a page is fetched in full at every crawl.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use scrapix_core::{Result, ScrapixError};
+use scrapix_crawler::MAX_STORED_LINKS;
 use scrapix_queue::UrlMessage;
 use scrapix_storage::accepted_pages::{page_key, PAGE_HISTORY_TTL};
 use scrapix_storage::{AcceptedPages, MeilisearchStorage, MeilisearchStorageBuilder, RedisStorage};
@@ -73,9 +75,14 @@ pub struct PageRecord {
 
 impl PageRecord {
     /// Whether a conditional request may be sent for this page: it has a
-    /// validator and its outlinks are known (a 304 must not lose them).
+    /// validator and all its outlinks are known (a 304 must not lose them;
+    /// a list at the cap may have been cut).
     pub fn usable_for_conditional_request(&self) -> bool {
-        (self.etag.is_some() || self.last_modified.is_some()) && self.outlinks.is_some()
+        (self.etag.is_some() || self.last_modified.is_some())
+            && self
+                .outlinks
+                .as_ref()
+                .is_some_and(|links| links.len() < MAX_STORED_LINKS)
     }
 }
 
@@ -305,5 +312,16 @@ mod tests {
             ..Default::default()
         }
         .usable_for_conditional_request());
+    }
+
+    #[test]
+    fn a_record_with_cut_outlinks_is_not_used_for_conditional_requests() {
+        let with_links = |count: usize| PageRecord {
+            etag: Some("\"e\"".into()),
+            outlinks: Some(vec!["https://a.test/x".into(); count]),
+            ..Default::default()
+        };
+        assert!(with_links(MAX_STORED_LINKS - 1).usable_for_conditional_request());
+        assert!(!with_links(MAX_STORED_LINKS).usable_for_conditional_request());
     }
 }

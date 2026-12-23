@@ -14,7 +14,7 @@ use tower_http::compression::{
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
-use crate::auth::{self, AuthMode};
+use crate::auth::{self, AuthMode, StreamRoute};
 use crate::job_streams::{job_events, ws_handler, ws_job_handler};
 use crate::*; // handlers: health, metrics, handle_stats, ..., batch, extract, results, documents
 
@@ -81,8 +81,10 @@ fn compression_layer() -> CompressionLayer<impl Predicate> {
     CompressionLayer::new().compress_when(compressible())
 }
 
-/// Apply `auth` to `routes`. `ws` routes additionally accept `?token=` (in
-/// both modes) when no `Authorization`/`X-API-Key` header is sent.
+/// Apply `auth` to `routes`. WebSocket routes additionally accept `?token=`
+/// (in both modes) when no `Authorization`/`X-API-Key` header is sent.
+/// Hosted, both kinds of `stream` accept a session's project in the query,
+/// from an allowed origin (`StreamRoute`).
 ///
 /// `route_layer` keeps the guard off the 404 fallback, so unknown paths
 /// return 404 instead of a misleading 401.
@@ -90,7 +92,12 @@ fn compression_layer() -> CompressionLayer<impl Predicate> {
 /// Hosted, the guard also enforces the team role: a viewer is refused every
 /// method that is not a read (`auth::middleware::admit`), so a route added
 /// to a guarded router needs nothing more.
-fn guard(routes: Router<Arc<AppState>>, auth: &AuthMode, ws: bool) -> Router<Arc<AppState>> {
+fn guard(
+    routes: Router<Arc<AppState>>,
+    auth: &AuthMode,
+    stream: Option<StreamRoute>,
+) -> Router<Arc<AppState>> {
+    let ws = stream == Some(StreamRoute::WebSocket);
     match auth {
         AuthMode::Disabled => routes,
         AuthMode::AdminKey(key) if ws => routes.route_layer(middleware::from_fn_with_state(
@@ -106,8 +113,13 @@ fn guard(routes: Router<Arc<AppState>>, auth: &AuthMode, ws: bool) -> Router<Arc
                 state.clone(),
                 auth::validate_api_key_or_session,
             ));
+            // Layers added after the guard run before it.
+            let routes = match stream {
+                Some(stream) => routes.route_layer(axum::Extension(stream)),
+                None => routes,
+            };
             if ws {
-                // Added last, so it runs first: `?token=` → `X-API-Key`.
+                // `?token=` → `X-API-Key`.
                 routes.route_layer(middleware::from_fn(auth::ws_query_token_as_api_key))
             } else {
                 routes
@@ -168,7 +180,7 @@ pub(crate) fn build_router(state: Arc<AppState>, auth: &AuthMode) -> Router {
             .route("/errors", get(diagnostics::handle_errors))
             .route("/domains", get(diagnostics::handle_domains)),
         auth,
-        false,
+        None,
     );
 
     // Guarded in every mode; both modes also accept `?token=` (browsers
@@ -178,7 +190,12 @@ pub(crate) fn build_router(state: Arc<AppState>, auth: &AuthMode) -> Router {
             .route("/ws", get(ws_handler))
             .route("/ws/job/{id}", get(ws_job_handler)),
         auth,
-        true,
+        Some(StreamRoute::WebSocket),
+    );
+    let sse = guard(
+        Router::new().route("/job/{id}/events", get(job_events)),
+        auth,
+        Some(StreamRoute::Sse),
     );
 
     // Product routes — revenue-generating API endpoints
@@ -199,7 +216,6 @@ pub(crate) fn build_router(state: Arc<AppState>, auth: &AuthMode) -> Router {
     let management = Router::new()
         .route("/jobs", get(list_jobs))
         .route("/job/{id}/status", get(job_status))
-        .route("/job/{id}/events", get(job_events))
         .route("/job/{id}/events/history", get(get_job_events_history))
         .route("/job/{id}/results", get(results::job_results))
         .route("/job/{id}", delete(cancel_job))
@@ -215,7 +231,7 @@ pub(crate) fn build_router(state: Arc<AppState>, auth: &AuthMode) -> Router {
             .merge(management)
             .nest("/analytics/v0", analytics_pipes::router()),
         auth,
-        false,
+        None,
     );
 
     // Per-account rate limiting on protected routes was removed — pricing is
@@ -226,6 +242,7 @@ pub(crate) fn build_router(state: Arc<AppState>, auth: &AuthMode) -> Router {
         .merge(public)
         .merge(diagnostics)
         .merge(ws)
+        .merge(sse)
         .merge(protected)
         .layer(trace_layer())
         .with_state(state.clone())
@@ -245,7 +262,7 @@ pub(crate) fn build_router(state: Arc<AppState>, auth: &AuthMode) -> Router {
         .route("/parse", post(documents::parse_upload))
         .layer(axum::extract::DefaultBodyLimit::max(upload_limit))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(upload_limit));
-    let parse = guard(parse, auth, false);
+    let parse = guard(parse, auth, None);
     app.merge(parse.layer(trace_layer()).with_state(state))
         // Outermost, so it covers every route merged above.
         .layer(compression_layer())
@@ -819,6 +836,115 @@ mod tests {
                 "{who}"
             );
         }
+    }
+
+    /// Status and `code` of a GET of `uri` with the session cookie of a
+    /// member and `headers`. The body of an open stream is not read.
+    async fn session_get(uri: &str, headers: &[(&str, &str)]) -> (u16, String) {
+        let (_lab, app) = hosted_with_roles().await;
+        let mut req = Request::get(uri).header("Cookie", "scrapix_session=s_member");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = res.status().as_u16();
+        if res.status().is_success() {
+            return (status, String::new());
+        }
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let code = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v["code"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        (status, code)
+    }
+
+    const LAB_ORIGIN: (&str, &str) = ("Origin", "https://lab.meilisearch.com");
+
+    /// The live routes and what each answers once the session is accepted: a
+    /// plain GET is not an upgrade, the event stream opens.
+    fn live_routes() -> [(String, bool); 3] {
+        [
+            ("/ws".into(), false),
+            (format!("/ws/job/{JOB}"), false),
+            (format!("/job/{JOB}/events"), true),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_session_names_its_project_in_the_query_of_a_live_route() {
+        for (route, opens) in live_routes() {
+            let named = format!("{route}?project_id={TEAM}");
+            let (status, code) = session_get(&named, &[LAB_ORIGIN]).await;
+            assert!(![401, 403].contains(&status), "{named}: {status}");
+            assert_ne!(code, "project_required", "{named}");
+            assert_eq!(status == 200, opens, "{named}: {status}");
+            for unnamed in [route.clone(), format!("{route}?project_id=nope")] {
+                assert_eq!(
+                    session_get(&unnamed, &[LAB_ORIGIN]).await,
+                    (400, "project_required".into()),
+                    "{unnamed}"
+                );
+            }
+            // The header wins, even over a valid parameter.
+            assert_eq!(
+                session_get(&named, &[LAB_ORIGIN, ("X-Project-Id", "nope")]).await,
+                (400, "project_required".into()),
+                "{named}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn another_site_cannot_open_a_live_route_with_a_session() {
+        for (route, _) in live_routes() {
+            let named = format!("{route}?project_id={TEAM}");
+            for origin in ["https://evil.test", "null"] {
+                assert_eq!(
+                    session_get(&named, &[("Origin", origin)]).await,
+                    (403, "forbidden".into()),
+                    "{named} from {origin}"
+                );
+            }
+        }
+        // An upgrade always says where it comes from; a same-origin
+        // EventSource does not.
+        assert_eq!(
+            session_get(&format!("/ws?project_id={TEAM}"), &[]).await.0,
+            403
+        );
+        let events = format!("/job/{JOB}/events?project_id={TEAM}");
+        assert_eq!(session_get(&events, &[]).await.0, 200);
+        assert_eq!(
+            session_get(&events, &[("Sec-Fetch-Site", "cross-site")])
+                .await
+                .0,
+            403
+        );
+    }
+
+    /// The other routes read the project from the header only, and a key in
+    /// `?token=` needs no origin: the browser does not add it by itself.
+    #[tokio::test]
+    async fn query_hints_and_the_origin_check_are_for_sessions_on_live_routes() {
+        for uri in [
+            "/jobs".to_string(),
+            "/stats".into(),
+            format!("/job/{JOB}/status"),
+            format!("/job/{JOB}/events/history"),
+        ] {
+            assert_eq!(
+                session_get(&format!("{uri}?project_id={TEAM}"), &[LAB_ORIGIN]).await,
+                (400, "project_required".into()),
+                "{uri}"
+            );
+        }
+        let (_lab, app) = hosted_with_roles().await;
+        let req = Request::get("/ws?token=sk_live_team").header("Origin", "https://evil.test");
+        let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert!(![401, 403].contains(&res.status().as_u16()));
     }
 
     #[test]

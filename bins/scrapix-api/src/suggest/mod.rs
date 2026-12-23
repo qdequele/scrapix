@@ -737,10 +737,16 @@ impl SuggestRunner {
         .await;
         let mapped = match self.map(&site, 0, true).await {
             Ok(links) => links,
+            // The start page answered above, perhaps only to the browser:
+            // go on with it.
             Err(e) => {
-                return self
-                    .fail(&summary, &format!("Mapping the site failed: {e}"))
-                    .await
+                summary
+                    .warnings
+                    .push(format!("Mapping the site failed: {e}"));
+                vec![MappedPage {
+                    url: site.to_string(),
+                    title: None,
+                }]
             }
         };
         // A language root (`/en`) of a site in several languages is the
@@ -1610,6 +1616,40 @@ mod tests {
         assert_eq!(progress.stage, SuggestStage::StartPage);
         assert_eq!(progress.site, None);
         assert_eq!(progress.pages_found, None);
+    }
+
+    /// The start page answered, then the site refuses to be mapped (as one
+    /// that only answers a browser does): the suggestion goes on with it.
+    #[tokio::test]
+    async fn a_site_that_cannot_be_mapped_still_gets_a_suggestion() {
+        let server = MockServer::start().await;
+        let base = server.uri().replace("127.0.0.1", "localhost");
+        let words = "word ".repeat(120);
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(html("Home", "", &format!("<p>{words}</p>")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let bus = scrapix_queue::ChannelBus::new();
+        let state = test_state_with_ai(&bus, None);
+
+        let response = suggest(&state, serde_json::json!({ "url": format!("{base}/") })).await;
+
+        assert!(response.config.is_some());
+        assert!(
+            response
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("Mapping the site failed")),
+            "{:?}",
+            response.warnings
+        );
     }
 
     #[tokio::test]

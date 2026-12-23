@@ -123,6 +123,13 @@ const ACQUIRE_CONCURRENCY: usize = 32;
 /// far fewer (its spacing credit and the domain's free slots bound a call);
 /// a domain with no delay asks again in the same pass.
 const MAX_SLOTS_PER_ASK: usize = 32;
+/// An unchanged `FrontierProgress` is published again after this. The API
+/// re-publishes the Finish or Cancel of a stopped job it gets an event for,
+/// so a job whose control was lost is released in the end. Far above the
+/// API's stall timeout, which a running job's events push back.
+const PROGRESS_REPEAT: Duration = Duration::from_secs(6 * 3600);
+/// `JobWarning` when a job's queue is full.
+const WARN_QUEUE_FULL: &str = "The crawl queue is full: some discovered pages were skipped";
 /// How many jobs the progress publisher reads and publishes at once.
 const PROGRESS_CONCURRENCY: usize = 32;
 /// Pops that found nothing, in a row, before an idle job is polled less
@@ -389,6 +396,18 @@ fn feedback_signal(fb: &FetchFeedback) -> FetchSignal {
     }
 }
 
+/// What the recrawl history of a job's pages is kept under: the tenant and
+/// the index they go to, so a crawl never skips a page because another
+/// project, or a crawl into another index, fetched it.
+fn recrawl_scope(msg: &UrlMessage) -> String {
+    format!(
+        "{}\n{}\n{}",
+        msg.account_id.as_deref().unwrap_or_default(),
+        msg.meilisearch_url.as_deref().unwrap_or_default(),
+        msg.index_uid
+    )
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -434,12 +453,16 @@ struct ServiceMetrics {
     urls_received: AtomicU64,
     urls_new: AtomicU64,
     urls_duplicate: AtomicU64,
+    /// Not admitted for another reason than being a duplicate.
+    urls_refused: AtomicU64,
     urls_dispatched: AtomicU64,
     urls_delayed: AtomicU64,
     urls_recrawl_skipped: AtomicU64,
     admit_errors: AtomicU64,
     feedback_received: AtomicU64,
     active_jobs: AtomicU64,
+    /// See `activity`.
+    samples_with_jobs: AtomicU64,
     active_domains: AtomicU64,
     links_recorded: AtomicU64,
     history_updates: AtomicU64,
@@ -450,12 +473,33 @@ impl ServiceMetrics {
         Self::default()
     }
 
+    /// What the idle watchdog watches: a value that changes for as long as
+    /// the frontier is in use. Dispatches and fetch feedback count as well as
+    /// input (a crawl can go on for long without a new link), and so does a
+    /// job that is merely there: a paused one, or one waiting for a long
+    /// crawl delay, still has its URLs here.
+    fn activity(&self) -> u64 {
+        if self.active_jobs.load(Ordering::Relaxed) > 0 {
+            self.samples_with_jobs.fetch_add(1, Ordering::Relaxed);
+        }
+        [
+            &self.messages_consumed,
+            &self.urls_dispatched,
+            &self.feedback_received,
+            &self.samples_with_jobs,
+        ]
+        .iter()
+        .map(|n| n.load(Ordering::Relaxed))
+        .sum()
+    }
+
     fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             messages_consumed: self.messages_consumed.load(Ordering::Relaxed),
             urls_received: self.urls_received.load(Ordering::Relaxed),
             urls_new: self.urls_new.load(Ordering::Relaxed),
             urls_duplicate: self.urls_duplicate.load(Ordering::Relaxed),
+            urls_refused: self.urls_refused.load(Ordering::Relaxed),
             urls_dispatched: self.urls_dispatched.load(Ordering::Relaxed),
             urls_delayed: self.urls_delayed.load(Ordering::Relaxed),
             urls_recrawl_skipped: self.urls_recrawl_skipped.load(Ordering::Relaxed),
@@ -475,6 +519,7 @@ struct MetricsSnapshot {
     urls_received: u64,
     urls_new: u64,
     urls_duplicate: u64,
+    urls_refused: u64,
     urls_dispatched: u64,
     urls_delayed: u64,
     urls_recrawl_skipped: u64,
@@ -504,6 +549,10 @@ struct JobPoll {
     parked_until_ms: i64,
 }
 
+/// The last `FrontierProgress` published for a job (counters, queue depth)
+/// and when.
+type PublishedProgress = ((JobCounters, u64), tokio::time::Instant);
+
 /// One domain's URLs of a dispatch batch, in pop order.
 type DomainUrls = (String, VecDeque<CrawlUrl>);
 
@@ -532,8 +581,13 @@ struct FrontierService {
     store: Arc<dyn FrontierStore>,
     /// Parsed job templates (from `store.job_template`), used on dispatch.
     templates: BoundedCache<Arc<UrlMessage>>,
-    /// Jobs this process already ran `ensure_job` (+ first `set_state`) for.
+    /// Jobs this process already ran `ensure_job` for.
     initialized: BoundedCache<()>,
+    /// Jobs already warned that their queue is full.
+    queue_full_warned: BoundedCache<()>,
+    /// The recrawl history scope of each job (see `recrawl_scope`). Kept
+    /// when the job is released: its last history messages may come after.
+    recrawl_scopes: BoundedCache<Arc<str>>,
     /// Jobs whose dispatch lease this instance held on the last tick.
     held_leases: Mutex<HashSet<String>>,
     /// Per-job adaptive pop size (see `dispatch_job`).
@@ -830,6 +884,8 @@ impl FrontierService {
             store,
             templates: BoundedCache::new(JOB_CACHE_CAP),
             initialized: BoundedCache::new(JOB_CACHE_CAP),
+            queue_full_warned: BoundedCache::new(JOB_CACHE_CAP),
+            recrawl_scopes: BoundedCache::new(JOB_CACHE_CAP),
             held_leases: Mutex::new(HashSet::new()),
             pop_sizes: Mutex::new(HashMap::new()),
             dispatching: Mutex::new(HashSet::new()),
@@ -862,7 +918,7 @@ impl FrontierService {
         let dispatcher_handle = self.clone().start_dispatcher();
         let progress_handle = self.clone().start_progress_publisher();
         let links_handle = self.start_links_consumer();
-        let history_handle = self.start_history_consumer();
+        let history_handle = self.clone().start_history_consumer();
         let pagerank_handle = self.start_pagerank_computer();
         let feedback_handle = self.clone().start_feedback_consumer();
         let control_handle = self.clone().start_control_consumer();
@@ -948,6 +1004,7 @@ impl FrontierService {
                     received = snapshot.urls_received,
                     new = snapshot.urls_new,
                     duplicate = snapshot.urls_duplicate,
+                    refused = snapshot.urls_refused,
                     dispatched = snapshot.urls_dispatched,
                     delayed = snapshot.urls_delayed,
                     recrawl_skipped = snapshot.urls_recrawl_skipped,
@@ -960,14 +1017,16 @@ impl FrontierService {
                     "Frontier metrics"
                 );
 
-                if let Some(ref graph) = link_graph {
-                    let stats = graph.stats();
-                    info!(
-                        pages = stats.page_count,
-                        links = stats.link_count,
-                        avg_inbound = format!("{:.2}", stats.avg_inbound),
-                        "LinkGraph stats"
-                    );
+                if let Some(graph) = link_graph.clone() {
+                    // Goes through the whole graph.
+                    if let Ok(stats) = tokio::task::spawn_blocking(move || graph.stats()).await {
+                        info!(
+                            pages = stats.page_count,
+                            links = stats.link_count,
+                            avg_inbound = format!("{:.2}", stats.avg_inbound),
+                            "LinkGraph stats"
+                        );
+                    }
                 }
 
                 if let Some(ref history) = url_history {
@@ -1038,36 +1097,45 @@ impl FrontierService {
         }
         self.metrics.urls_received.fetch_add(1, Ordering::Relaxed);
 
-        let Some(url) = self.boost(msg.url.clone()) else {
-            // Recrawl scheduler decided the URL is fresh enough: done.
-            ack.ack();
-            return;
-        };
+        // `None`: the recrawl scheduler decided the URL is fresh enough.
+        let boosted = self.boost(&msg);
+        let url = boosted.as_ref().unwrap_or(&msg.url);
 
         let mut backoff = ADMIT_BACKOFF_MIN;
         let mut attempt: u64 = 0;
         loop {
             attempt += 1;
-            match self.admit(&msg, &url).await {
-                Ok(admission) => {
+            match self.admit(&msg, boosted.as_ref()).await {
+                Ok(None) => {
+                    scrapix_core::metrics::frontier_admissions_total()
+                        .with_label_values(&["recrawl_skipped"])
+                        .inc();
+                    ack.ack();
+                    return;
+                }
+                Ok(Some(admission)) => {
+                    scrapix_core::metrics::frontier_admissions_total()
+                        .with_label_values(&[admission.label()])
+                        .inc();
                     if admission == Admission::Admitted {
                         self.metrics.urls_new.fetch_add(1, Ordering::Relaxed);
-                        scrapix_core::metrics::frontier_admissions_total()
-                            .with_label_values(&["admitted"])
-                            .inc();
                         debug!(url = %url.url, job_id = %msg.job_id, "URL admitted");
                         self.wake_job(&msg.job_id);
                     } else {
-                        self.metrics.urls_duplicate.fetch_add(1, Ordering::Relaxed);
-                        scrapix_core::metrics::frontier_admissions_total()
-                            .with_label_values(&["duplicate"])
-                            .inc();
+                        let refused = match admission {
+                            Admission::Duplicate => &self.metrics.urls_duplicate,
+                            _ => &self.metrics.urls_refused,
+                        };
+                        refused.fetch_add(1, Ordering::Relaxed);
                         debug!(
                             url = %url.url,
                             job_id = %msg.job_id,
                             admission = ?admission,
                             "URL not admitted"
                         );
+                        if admission == Admission::QueueFull {
+                            self.warn_queue_full(&msg.job_id).await;
+                        }
                     }
                     ack.ack();
                     return;
@@ -1107,6 +1175,33 @@ impl FrontierService {
         }
     }
 
+    /// Tell the job's owner, once, that URLs are being discarded because its
+    /// queue is full.
+    async fn warn_queue_full(&self, job_id: &str) {
+        if self.queue_full_warned.get(job_id).is_some() {
+            return;
+        }
+        self.queue_full_warned.insert(job_id, ());
+        warn!(
+            job_id = %job_id,
+            max_pending = self.queue_cap,
+            "Job queue is full (MAX_PENDING_PER_JOB): discarding its new URLs"
+        );
+        let event = CrawlEvent::JobWarning {
+            job_id: job_id.to_string(),
+            message: WARN_QUEUE_FULL.to_string(),
+            timestamp: now_ms(),
+        };
+        if let Err(e) = self
+            .producer
+            .send(topic_names::EVENTS, Some(job_id), &event)
+            .await
+        {
+            warn!(job_id = %job_id, error = %e, "Failed to publish the queue-full warning");
+            self.queue_full_warned.remove(job_id);
+        }
+    }
+
     /// Record a [`UrlMessage::seen_only`] URL (the final URL of a redirect a
     /// crawler followed) in the job's seen set. Best effort: the message is
     /// acked even if the store fails, since losing it only costs a second
@@ -1136,10 +1231,14 @@ impl FrontierService {
     }
 
     /// Apply the recrawl scheduler and link-graph boosts to an incoming URL.
-    /// `None` means the recrawl scheduler says to skip it.
-    fn boost(&self, mut url: CrawlUrl) -> Option<CrawlUrl> {
+    /// `None` means the recrawl scheduler says to skip it. Never the case of
+    /// a start URL, of a retry (already admitted once), nor of a job that
+    /// replaces its index: a page it skips would lose its documents.
+    fn boost(&self, msg: &UrlMessage) -> Option<CrawlUrl> {
+        let mut url = msg.url.clone();
+        let may_skip = url.depth > 0 && url.retry_count == 0 && msg.incremental;
         if let Some(ref scheduler) = self.recrawl_scheduler {
-            match scheduler.should_crawl(&url) {
+            match scheduler.should_crawl_in(&recrawl_scope(msg), &url) {
                 RecrawlDecision::Crawl {
                     priority_boost,
                     reason,
@@ -1153,6 +1252,7 @@ impl FrontierService {
                         "Recrawl decision: crawl"
                     );
                 }
+                RecrawlDecision::Skip { .. } if !may_skip => {}
                 RecrawlDecision::Skip {
                     reason,
                     retry_after,
@@ -1181,49 +1281,64 @@ impl FrontierService {
         Some(url)
     }
 
-    async fn admit(&self, msg: &UrlMessage, url: &CrawlUrl) -> scrapix_core::Result<Admission> {
+    /// Admit `url` for the job of `msg`, creating the job if needed. No
+    /// `url`: the one of `msg` is skipped, and only counted (the job's
+    /// accounting expects every published URL to be received).
+    async fn admit(
+        &self,
+        msg: &UrlMessage,
+        url: Option<&CrawlUrl>,
+    ) -> scrapix_core::Result<Option<Admission>> {
         if self.initialized.get(&msg.job_id).is_none() {
             self.init_job(msg).await?;
             self.initialized.insert(&msg.job_id, ());
         }
-        self.store.admit(&msg.job_id, url, self.queue_cap).await
+        let Some(url) = url else {
+            self.store.count_skipped(&msg.job_id).await?;
+            return Ok(None);
+        };
+        self.store
+            .admit(&msg.job_id, url, self.queue_cap)
+            .await
+            .map(Some)
     }
 
-    /// Make sure the store knows the job: store `msg` as its template (first
-    /// writer wins) and, for a job that was never started, mark it
-    /// `Running`. A job that is paused/cancelled/finished is left alone, so
-    /// late URLs never resurrect it.
+    /// Make sure the store knows the job: create it from `msg` (its
+    /// template), `Running`, or `Paused` if a Pause arrived first. Creation
+    /// and state are one store call and an existing job is left alone, so
+    /// neither a late URL nor a control applied meanwhile is undone.
     async fn init_job(&self, msg: &UrlMessage) -> scrapix_core::Result<()> {
         let job_id = &msg.job_id;
-        let fresh = match self.store.state(job_id).await? {
-            None => true,
-            // `ensure_job` creates jobs `Paused`: a paused job that never
-            // received a URL is one whose creation was interrupted before
-            // `set_state(Running)` (this message was then redelivered).
-            Some(JobRunState::Paused) => self.store.counters(job_id).await?.received == 0,
-            Some(_) => false,
-        };
+        if self.recrawl_scheduler.is_some() {
+            self.recrawl_scopes
+                .insert(job_id, recrawl_scope(msg).into());
+        }
         let template = serde_json::to_string(msg)?;
-        self.store
-            .ensure_job(job_id, &template, msg.max_pages, msg.max_depth)
+        let state = match self.pending_intent(job_id) {
+            Some(JobAction::Pause) => JobRunState::Paused,
+            _ => JobRunState::Running,
+        };
+        let created = self
+            .store
+            .ensure_job(job_id, &template, msg.max_pages, msg.max_depth, state)
             .await?;
-        if fresh {
-            if self.pending_intent(job_id) == Some(JobAction::Pause) {
-                self.store.set_state(job_id, JobRunState::Paused).await?;
-                info!(job_id = %job_id, "New frontier job starts paused (Pause arrived first)");
-                return Ok(());
-            }
-            self.store.set_state(job_id, JobRunState::Running).await?;
-            // The dispatcher may have seen the job between `ensure_job`
-            // (created `Paused`) and here, and put it on standby.
-            self.polls.lock().remove(job_id);
-            info!(
-                job_id = %job_id,
-                index_uid = %msg.index_uid,
-                max_depth = ?msg.max_depth,
-                max_pages = ?msg.max_pages,
-                "New frontier job"
-            );
+        if !created {
+            return Ok(());
+        }
+        info!(
+            job_id = %job_id,
+            index_uid = %msg.index_uid,
+            max_depth = ?msg.max_depth,
+            max_pages = ?msg.max_pages,
+            state = ?state,
+            "New frontier job"
+        );
+        // A Pause that found no job while this one was being created was
+        // only remembered.
+        if state == JobRunState::Running && self.pending_intent(job_id) == Some(JobAction::Pause) {
+            self.store
+                .compare_and_set_state(job_id, JobRunState::Running, JobRunState::Paused)
+                .await?;
         }
         Ok(())
     }
@@ -1839,7 +1954,7 @@ impl FrontierService {
     fn start_progress_publisher(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(PROGRESS_INTERVAL);
-            let mut last: HashMap<String, (JobCounters, u64)> = HashMap::new();
+            let mut last = HashMap::new();
             while !self.shutdown.load(Ordering::Relaxed) {
                 tick.tick().await;
                 self.publish_progress(&mut last).await;
@@ -1849,8 +1964,8 @@ impl FrontierService {
 
     /// Publish `FrontierProgress` for every job whose lease this instance
     /// holds and whose counters (or queue depth) changed since the last
-    /// publish.
-    async fn publish_progress(&self, last: &mut HashMap<String, (JobCounters, u64)>) {
+    /// publish, or that had none for `PROGRESS_REPEAT`.
+    async fn publish_progress(&self, last: &mut HashMap<String, PublishedProgress>) {
         let held: Vec<String> = self.held_leases.lock().iter().cloned().collect();
         last.retain(|job, _| held.contains(job));
         // One read of the counters and the queue depth per job, the jobs
@@ -1893,7 +2008,10 @@ impl FrontierService {
                     continue;
                 }
             };
-            if last.get(&job_id) != Some(&snapshot) {
+            let up_to_date = last
+                .get(&job_id)
+                .is_some_and(|(sent, at)| *sent == snapshot && at.elapsed() < PROGRESS_REPEAT);
+            if !up_to_date {
                 changed.push((job_id, snapshot));
             }
         }
@@ -1926,7 +2044,7 @@ impl FrontierService {
         for (job_id, snapshot, sent) in published {
             match sent {
                 Ok(_) => {
-                    last.insert(job_id, snapshot);
+                    last.insert(job_id, (snapshot, tokio::time::Instant::now()));
                 }
                 Err(e) => {
                     debug!(job_id = %job_id, error = %e, "Failed to publish FrontierProgress")
@@ -2072,8 +2190,14 @@ impl FrontierService {
                     Some(JobRunState::Cancelled | JobRunState::Finished) => {}
                     Some(_) => self.store.set_state(job_id, target).await?,
                     None => {
-                        self.store.ensure_job(job_id, "", None, None).await?;
-                        self.store.set_state(job_id, target).await?;
+                        let created = self
+                            .store
+                            .ensure_job(job_id, "", None, None, target)
+                            .await?;
+                        if !created {
+                            // Its first URL arrived in between.
+                            self.store.set_state(job_id, target).await?;
+                        }
                     }
                 }
                 self.store.release(job_id, self.job_retention).await?;
@@ -2083,24 +2207,31 @@ impl FrontierService {
                 self.polls.lock().remove(job_id);
                 info!(job_id = %job_id, action = ?control.action, "Frontier job stopped and released");
             }
-            JobAction::Pause => match current {
-                Some(JobRunState::Running) => {
-                    self.store.set_state(job_id, JobRunState::Paused).await?;
-                    info!(job_id = %job_id, "Frontier job paused");
-                }
-                None => {
+            JobAction::Pause => {
+                if current.is_none() {
                     info!(job_id = %job_id, "Pause for a job not started yet: it will start paused");
                     self.record_intent(job_id, JobAction::Pause);
                 }
-                Some(_) => {}
-            },
+                // Also for a job not known a moment ago: its first URL may
+                // have created it before the Pause was remembered.
+                if self
+                    .store
+                    .compare_and_set_state(job_id, JobRunState::Running, JobRunState::Paused)
+                    .await?
+                {
+                    info!(job_id = %job_id, "Frontier job paused");
+                }
+            }
             JobAction::Resume => {
                 self.early_controls.lock().remove(job_id);
                 // Dispatch again on the next tick, not after the standby
                 // (also when another instance already flipped the state).
                 self.polls.lock().remove(job_id);
-                if current == Some(JobRunState::Paused) {
-                    self.store.set_state(job_id, JobRunState::Running).await?;
+                if self
+                    .store
+                    .compare_and_set_state(job_id, JobRunState::Paused, JobRunState::Running)
+                    .await?
+                {
                     info!(job_id = %job_id, "Frontier job resumed");
                 }
             }
@@ -2121,15 +2252,21 @@ impl FrontierService {
                     .await
                 {
                     Ok(Some(msg)) => {
-                        link_graph.record_links(&msg.source_url, msg.target_urls.clone());
+                        let links_count = msg.target_urls.len();
+                        debug!(source = %msg.source_url, links_count, "Recording links in graph");
+                        // Waits for the graph while its links are being
+                        // copied for a computation.
+                        let graph = link_graph.clone();
+                        let recorded = tokio::task::spawn_blocking(move || {
+                            graph.record_links(&msg.source_url, msg.target_urls)
+                        })
+                        .await;
+                        if let Err(e) = recorded {
+                            warn!(error = %e, "Failed to record links");
+                        }
                         metrics
                             .links_recorded
-                            .fetch_add(msg.target_urls.len() as u64, Ordering::Relaxed);
-                        debug!(
-                            source = %msg.source_url,
-                            links_count = msg.target_urls.len(),
-                            "Recorded links in graph"
-                        );
+                            .fetch_add(links_count as u64, Ordering::Relaxed);
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -2140,7 +2277,18 @@ impl FrontierService {
         }))
     }
 
-    fn start_history_consumer(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// The recrawl history scope of `job_id`; `None` when neither this
+    /// process nor the store knows the job any more.
+    async fn job_recrawl_scope(&self, job_id: &str) -> Option<Arc<str>> {
+        if let Some(scope) = self.recrawl_scopes.get(job_id) {
+            return Some(scope);
+        }
+        let scope: Arc<str> = recrawl_scope(&*self.template(job_id).await?).into();
+        self.recrawl_scopes.insert(job_id, scope.clone());
+        Some(scope)
+    }
+
+    fn start_history_consumer(self: Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
         let consumer = self.history_consumer.clone()?;
         let url_history = self.url_history.clone()?;
         let metrics = Arc::clone(&self.metrics);
@@ -2153,6 +2301,11 @@ impl FrontierService {
                     .await
                 {
                     Ok(Some(msg)) => {
+                        let Some(scope) = self.job_recrawl_scope(&msg.job_id).await else {
+                            // Without a record the page is just crawled again.
+                            debug!(url = %msg.url, job_id = %msg.job_id, "Crawl history of an unknown job");
+                            continue;
+                        };
                         let mut record = CrawlRecord::new().with_status(msg.status);
 
                         if let Some(etag) = msg.etag {
@@ -2168,7 +2321,7 @@ impl FrontierService {
                             record = record.with_content_length(content_length);
                         }
 
-                        url_history.record_crawl(&msg.url, record);
+                        url_history.record_crawl_in(&scope, &msg.url, record);
                         metrics.history_updates.fetch_add(1, Ordering::Relaxed);
                         debug!(
                             url = %msg.url,
@@ -2196,11 +2349,21 @@ impl FrontierService {
             while !shutdown.load(Ordering::Relaxed) {
                 tick.tick().await;
 
-                let start = std::time::Instant::now();
-                link_graph.compute_scores();
-                let duration = start.elapsed();
-
-                let stats = link_graph.stats();
+                // CPU-bound, and long on a large graph.
+                let graph = link_graph.clone();
+                let computed = tokio::task::spawn_blocking(move || {
+                    let start = std::time::Instant::now();
+                    graph.compute_scores();
+                    (start.elapsed(), graph.stats())
+                })
+                .await;
+                let (duration, stats) = match computed {
+                    Ok(computed) => computed,
+                    Err(e) => {
+                        warn!(error = %e, "PageRank computation failed");
+                        continue;
+                    }
+                };
                 info!(
                     pages = stats.page_count,
                     links = stats.link_count,
@@ -2219,6 +2382,7 @@ impl FrontierService {
             received = metrics.urls_received,
             new = metrics.urls_new,
             duplicate = metrics.urls_duplicate,
+            refused = metrics.urls_refused,
             dispatched = metrics.urls_dispatched,
             delayed = metrics.urls_delayed,
             admit_errors = metrics.admit_errors,
@@ -2266,7 +2430,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     let idle_metrics = service.metrics.clone();
     let idle_handle = spawn_idle_watchdog(
-        move || idle_metrics.messages_consumed.load(Ordering::Relaxed),
+        move || idle_metrics.activity(),
         idle_minutes_from_env(10.0),
         service.shutdown.clone(),
     );
@@ -2395,6 +2559,9 @@ mod tests {
         requeue_failures: AtomicU64,
         admit_calls: AtomicU64,
         requeued_urls: AtomicU64,
+        /// Cancel the job right before `ensure_job` creates it, as a control
+        /// applied at that moment would.
+        cancel_on_create: AtomicBool,
         /// `try_lease` calls (one per job the dispatcher looks at).
         lease_calls: AtomicU64,
         /// `pop_ready` calls.
@@ -2429,9 +2596,16 @@ mod tests {
             template_json: &str,
             max_pages: Option<u64>,
             max_depth: Option<u32>,
-        ) -> scrapix_core::Result<()> {
+            state: JobRunState,
+        ) -> scrapix_core::Result<bool> {
+            if self.cancel_on_create.swap(false, Ordering::SeqCst) {
+                self.inner
+                    .ensure_job(job_id, "", None, None, JobRunState::Cancelled)
+                    .await?;
+                self.inner.release(job_id, Duration::from_secs(60)).await?;
+            }
             self.inner
-                .ensure_job(job_id, template_json, max_pages, max_depth)
+                .ensure_job(job_id, template_json, max_pages, max_depth, state)
                 .await
         }
         async fn job_template(&self, job_id: &str) -> scrapix_core::Result<Option<String>> {
@@ -2448,6 +2622,9 @@ mod tests {
                 return Err(flaky("admit down"));
             }
             self.inner.admit(job_id, url, queue_cap).await
+        }
+        async fn count_skipped(&self, job_id: &str) -> scrapix_core::Result<()> {
+            self.inner.count_skipped(job_id).await
         }
         async fn mark_seen(&self, job_id: &str, url: &str) -> scrapix_core::Result<()> {
             self.inner.mark_seen(job_id, url).await
@@ -2494,6 +2671,14 @@ mod tests {
         async fn set_state(&self, job_id: &str, state: JobRunState) -> scrapix_core::Result<()> {
             self.inner.set_state(job_id, state).await
         }
+        async fn compare_and_set_state(
+            &self,
+            job_id: &str,
+            from: JobRunState,
+            to: JobRunState,
+        ) -> scrapix_core::Result<bool> {
+            self.inner.compare_and_set_state(job_id, from, to).await
+        }
         async fn state(&self, job_id: &str) -> scrapix_core::Result<Option<JobRunState>> {
             self.inner.state(job_id).await
         }
@@ -2527,11 +2712,11 @@ mod tests {
         n: usize,
     ) -> UrlMessage {
         let seed = seed_message(job_id, None);
+        let template = serde_json::to_string(&seed).unwrap();
         store
-            .ensure_job(job_id, &serde_json::to_string(&seed).unwrap(), None, None)
+            .ensure_job(job_id, &template, None, None, JobRunState::Running)
             .await
             .unwrap();
-        store.set_state(job_id, JobRunState::Running).await.unwrap();
         for i in 0..n {
             let url = CrawlUrl::new(format!("https://{domain}/{i}"), 1);
             assert_eq!(
@@ -4127,6 +4312,213 @@ mod tests {
         assert_eq!(store.queued("job-stuck").await.unwrap(), N - 1);
     }
 
+    /// A Cancel applied while the job's first URL is creating it wins.
+    #[tokio::test]
+    async fn a_cancel_during_job_creation_is_not_undone() {
+        let store = Arc::new(FlakyStore::default());
+        store.cancel_on_create.store(true, Ordering::SeqCst);
+        let service = build_service(&ChannelBus::new(), &test_args(), store.clone()).await;
+        let seed = seed_message("job-race", None);
+        assert_eq!(
+            service.admit(&seed, Some(&seed.url)).await.unwrap(),
+            Some(Admission::JobNotRunning)
+        );
+        assert_eq!(
+            store.state("job-race").await.unwrap(),
+            Some(JobRunState::Cancelled)
+        );
+        assert_eq!(store.queued("job-race").await.unwrap(), 0);
+    }
+
+    /// With the recrawl scheduler on, only a fresh link of the same tenant
+    /// and index is skipped, and it still counts as received.
+    #[tokio::test]
+    async fn recrawl_skips_are_counted_and_spare_seeds_retries_and_other_tenants() {
+        let mut args = test_args();
+        args.enable_recrawl = true;
+        let store: Arc<dyn FrontierStore> = Arc::new(MemoryFrontierStore::default());
+        let service = build_service(&ChannelBus::new(), &args, store.clone()).await;
+        let seed = seed_message("job-1", None).with_incremental(true);
+        let link = seed.child(CrawlUrl::new("https://example.com/Page", 1));
+        let history = service.url_history.clone().unwrap();
+        for url in ["https://example.com/", "https://example.com/Page"] {
+            history.record_crawl_in(&recrawl_scope(&seed), url, CrawlRecord::new());
+        }
+
+        assert!(service.boost(&seed).is_some(), "a start URL");
+        assert!(service.boost(&link).is_none());
+        let mut retry = link.clone();
+        retry.url.retry_count = 1;
+        assert!(service.boost(&retry).is_some(), "a retry");
+        assert!(
+            service.boost(&link.clone().account("acct-other")).is_some(),
+            "another tenant"
+        );
+        let mut other_index = link.clone();
+        other_index.index_uid = "idx2".to_string();
+        assert!(service.boost(&other_index).is_some(), "another index");
+        assert!(
+            service
+                .boost(&link.clone().with_incremental(false))
+                .is_some(),
+            "a job that replaces its index"
+        );
+        let mut other_case = link.clone();
+        other_case.url.url = "https://example.com/page".to_string();
+        assert!(service.boost(&other_case).is_some(), "another path");
+
+        assert_eq!(service.admit(&link, None).await.unwrap(), None);
+        let counters = store.counters("job-1").await.unwrap();
+        assert_eq!((counters.received, counters.rejected), (1, 1));
+        assert_eq!(
+            store.state("job-1").await.unwrap(),
+            Some(JobRunState::Running),
+            "the job is created all the same"
+        );
+    }
+
+    /// History messages name only their job: they are filed under its tenant
+    /// and index, also once the job is released.
+    #[tokio::test]
+    async fn history_is_filed_under_the_scope_of_its_job() {
+        let mut args = test_args();
+        args.enable_recrawl = true;
+        let store: Arc<dyn FrontierStore> = Arc::new(MemoryFrontierStore::default());
+        let bus = ChannelBus::new();
+        let mut service = build_service(&bus, &args, store.clone()).await;
+        let consumer = Arc::new(AnyConsumer::channel(bus.consumer()));
+        consumer.subscribe(&[topic_names::CRAWL_HISTORY]).unwrap();
+        service.history_consumer = Some(consumer);
+        let service = Arc::new(service);
+        let seed = seed_message("job-h", None);
+        service.admit(&seed, Some(&seed.url)).await.unwrap();
+        service
+            .apply_control(&JobControl::new("job-h", JobAction::Finish))
+            .await
+            .unwrap();
+
+        let handle = service.clone().start_history_consumer().unwrap();
+        let producer = AnyProducer::channel(bus.producer());
+        for job in ["job-unknown", "job-h"] {
+            let msg = CrawlHistoryMessage::new("https://example.com/a", 200, job);
+            producer
+                .send(topic_names::CRAWL_HISTORY, Some(job), &msg)
+                .await
+                .unwrap();
+        }
+        let history = service.url_history.clone().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while history.is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        handle.abort();
+        assert_eq!(history.len(), 1);
+        assert!(history
+            .get_record_in(&recrawl_scope(&seed), "https://example.com/a")
+            .is_some());
+    }
+
+    /// URLs discarded because the queue is full are counted as such and the
+    /// job gets one warning.
+    #[tokio::test]
+    async fn a_full_queue_warns_the_job_once() {
+        let mut args = test_args();
+        args.max_pending_per_job = 1;
+        let store: Arc<dyn FrontierStore> = Arc::new(MemoryFrontierStore::default());
+        let h = Harness::start_with(args, store.clone()).await;
+        let events = h.consumer(topic_names::EVENTS);
+        let queue_full = || {
+            scrapix_core::metrics::frontier_admissions_total()
+                .with_label_values(&["queue_full"])
+                .get()
+        };
+        let before = queue_full();
+        // Paused, so the first URL stays in the queue.
+        h.service.record_intent("job-full", JobAction::Pause);
+        let seed = seed_message("job-full", None);
+        h.publish(&seed).await;
+        for i in 0..3 {
+            let url = CrawlUrl::new(format!("https://example.com/{i}"), 1);
+            h.publish(&seed.child(url)).await;
+        }
+
+        let mut warnings = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(CrawlEvent::JobWarning {
+                job_id, message, ..
+            }) = events
+                .poll_one::<CrawlEvent>(Duration::from_millis(50))
+                .await
+                .unwrap()
+            {
+                warnings.push((job_id, message));
+            }
+        }
+        assert_eq!(
+            warnings,
+            [("job-full".to_string(), WARN_QUEUE_FULL.to_string())]
+        );
+        assert_eq!(store.counters("job-full").await.unwrap().rejected, 3);
+        assert_eq!(queue_full() - before, 3.0);
+        assert_eq!(h.service.metrics.urls_duplicate.load(Ordering::Relaxed), 0);
+        h.stop();
+    }
+
+    /// The idle watchdog sees dispatches, feedback and jobs that are merely
+    /// waiting, not only input.
+    #[test]
+    fn a_frontier_with_work_is_not_idle() {
+        let m = ServiceMetrics::new();
+        let mut last = m.activity();
+        assert_eq!(m.activity(), last, "nothing to do: idle");
+        for counter in [
+            &m.messages_consumed,
+            &m.urls_dispatched,
+            &m.feedback_received,
+        ] {
+            counter.fetch_add(1, Ordering::Relaxed);
+            assert_ne!(m.activity(), last);
+            last = m.activity();
+        }
+        m.active_jobs.store(1, Ordering::Relaxed);
+        assert_ne!(m.activity(), m.activity(), "a paused job is work");
+        m.active_jobs.store(0, Ordering::Relaxed);
+        assert_eq!(m.activity(), m.activity());
+    }
+
+    /// A job nothing happens to is still reported from time to time, so the
+    /// API sends the control it may have missed again.
+    #[tokio::test(start_paused = true)]
+    async fn progress_of_a_silent_job_is_repeated() {
+        let bus = ChannelBus::new();
+        let store: Arc<dyn FrontierStore> = Arc::new(MemoryFrontierStore::default());
+        seed_store(&*store, "job-silent", 1).await;
+        let service = build_service(&bus, &test_args(), store).await;
+        service.held_leases.lock().insert("job-silent".to_string());
+        let events = AnyConsumer::channel(bus.consumer());
+        events.subscribe(&[topic_names::EVENTS]).unwrap();
+        let mut last = HashMap::new();
+        for (wait, expected) in [
+            (Duration::ZERO, 1),
+            (Duration::from_secs(60), 0),
+            (PROGRESS_REPEAT, 1),
+        ] {
+            tokio::time::advance(wait).await;
+            service.publish_progress(&mut last).await;
+            let mut seen = 0;
+            while let Some(event) = events
+                .poll_one::<CrawlEvent>(Duration::from_millis(50))
+                .await
+                .unwrap()
+            {
+                assert!(matches!(event, CrawlEvent::FrontierProgress { .. }));
+                seen += 1;
+            }
+            assert_eq!(seen, expected, "after {wait:?}");
+        }
+    }
+
     /// Final review fix 1: a hung store call times out and surfaces as a
     /// store error instead of blocking its caller (and shutdown) forever.
     #[tokio::test]
@@ -4141,8 +4533,9 @@ mod tests {
                 t: &str,
                 p: Option<u64>,
                 d: Option<u32>,
-            ) -> scrapix_core::Result<()> {
-                self.0.ensure_job(job_id, t, p, d).await
+                s: JobRunState,
+            ) -> scrapix_core::Result<bool> {
+                self.0.ensure_job(job_id, t, p, d, s).await
             }
             async fn job_template(&self, j: &str) -> scrapix_core::Result<Option<String>> {
                 self.0.job_template(j).await
@@ -4154,6 +4547,9 @@ mod tests {
                 _: usize,
             ) -> scrapix_core::Result<Admission> {
                 std::future::pending().await
+            }
+            async fn count_skipped(&self, j: &str) -> scrapix_core::Result<()> {
+                self.0.count_skipped(j).await
             }
             async fn mark_seen(&self, j: &str, u: &str) -> scrapix_core::Result<()> {
                 self.0.mark_seen(j, u).await
@@ -4177,6 +4573,14 @@ mod tests {
             }
             async fn set_state(&self, j: &str, s: JobRunState) -> scrapix_core::Result<()> {
                 self.0.set_state(j, s).await
+            }
+            async fn compare_and_set_state(
+                &self,
+                j: &str,
+                from: JobRunState,
+                to: JobRunState,
+            ) -> scrapix_core::Result<bool> {
+                self.0.compare_and_set_state(j, from, to).await
             }
             async fn state(&self, j: &str) -> scrapix_core::Result<Option<JobRunState>> {
                 self.0.state(j).await

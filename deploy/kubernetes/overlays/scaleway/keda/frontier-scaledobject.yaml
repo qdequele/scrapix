@@ -1,5 +1,6 @@
 # KEDA ScaledObject — scales frontier based on Kafka consumer lag
-# Scales to zero when no messages are pending, spins up on demand
+# Never to zero: the queued URLs wait in Redis, not in Kafka, so a slow crawl
+# has no lag while the frontier still has URLs to dispatch.
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
@@ -11,11 +12,11 @@ metadata:
     app.kubernetes.io/part-of: scrapix
 spec:
   scaleTargetRef:
+    kind: StatefulSet
     name: scrapix-frontier
   pollingInterval: 10
   cooldownPeriod: 300
-  idleReplicaCount: 0
-  minReplicaCount: 0
+  minReplicaCount: 1
   maxReplicaCount: 3
   advanced:
     horizontalPodAutoscalerConfig:

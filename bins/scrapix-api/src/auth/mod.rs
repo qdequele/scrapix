@@ -9,6 +9,7 @@
 
 pub(crate) mod admin_key;
 pub(crate) mod middleware;
+pub(crate) mod origin;
 
 // Re-export the core identity types from the scrapix-auth crate.
 pub use scrapix_auth::{AuthenticatedAccount, Limits};
@@ -16,6 +17,7 @@ pub use scrapix_auth::{AuthenticatedAccount, Limits};
 pub use admin_key::AdminKey;
 
 pub(crate) use middleware::{validate_api_key_or_session, ws_query_token_as_api_key};
+pub(crate) use origin::{AllowedOrigins, StreamRoute};
 
 /// How protected routes authenticate, fixed at startup (see `settings`).
 #[derive(Clone)]
@@ -36,6 +38,8 @@ pub struct AuthState {
     /// The Lab's `LAB_SERVICE_TOKEN`. A Bearer equal to it plus an
     /// `X-Scrapix-Project-Id` header acts for that project.
     pub service_token: Option<AdminKey>,
+    /// Origins a session cookie may open a live stream from.
+    pub(crate) origins: AllowedOrigins,
 }
 
 impl AuthState {
@@ -47,6 +51,12 @@ impl AuthState {
         Self {
             lab,
             service_token: service_token.filter(|t| !t.is_empty()).map(AdminKey::new),
+            origins: AllowedOrigins::default(),
         }
+    }
+
+    pub(crate) fn with_origins(mut self, origins: AllowedOrigins) -> Self {
+        self.origins = origins;
+        self
     }
 }

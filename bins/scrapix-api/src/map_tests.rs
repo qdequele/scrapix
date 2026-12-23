@@ -206,6 +206,65 @@ async fn an_unlisted_start_page_stays_out_of_the_map() {
     assert_eq!(title_of(&response, &format!("{base}/x")), Some("X"));
 }
 
+/// The error of a hosted map of `body`, and the number of events recorded.
+async fn failed_map(body: serde_json::Value) -> (ApiError, usize) {
+    use crate::results::test_support::{hosted_ctx, test_state_with_lab};
+    let bus = ChannelBus::new();
+    let (state, outbox) = test_state_with_lab(&bus);
+    let request: MapRequest = serde_json::from_value(body).unwrap();
+    let error = run_map(&state, &hosted_ctx(), request).await.err().unwrap();
+    (error, outbox.events().len())
+}
+
+/// A site that cannot be reached is an error, whatever the map reads, and
+/// is not charged.
+#[tokio::test]
+async fn an_unreachable_site_is_an_error_and_not_charged() {
+    for options in [
+        serde_json::json!({}),
+        serde_json::json!({"depth": 1}),
+        serde_json::json!({"depth": 1, "limit": 1}),
+        serde_json::json!({"get_title": false, "get_description": false}),
+        serde_json::json!({"sitemap": false, "get_title": false, "get_description": false}),
+    ] {
+        // Nothing listens on port 1.
+        let mut body = options.clone();
+        body["url"] = "http://localhost:1/".into();
+        let (error, events) = failed_map(body).await;
+        assert_eq!(error.code, "fetch_error", "{options}: {}", error.error);
+        assert_eq!(events, 0, "{options}");
+    }
+}
+
+/// So is one that refuses the start page and has no sitemap.
+#[tokio::test]
+async fn a_refused_start_page_without_a_sitemap_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let (error, events) = failed_map(serde_json::json!({"url": root(&server)})).await;
+    assert_eq!(error.code, "fetch_error");
+    assert!(error.error.contains("403"), "{}", error.error);
+    assert_eq!(events, 0);
+}
+
+/// A start page that is not HTML answered: it is the map.
+#[tokio::test]
+async fn a_start_page_that_is_not_html_is_mapped() {
+    let server = MockServer::start().await;
+    let base = root(&server);
+    Mock::given(method("GET"))
+        .and(path("/a.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("x", "application/octet-stream"))
+        .mount(&server)
+        .await;
+    let response = map(serde_json::json!({"url": format!("{base}/a.bin")})).await;
+    assert_eq!(response.total, 1);
+}
+
 /// Times `/map` on live sites (network; not run by default):
 ///
 /// ```text

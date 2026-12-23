@@ -86,9 +86,9 @@ BATCH_SIZE=500
 
 **Observation:** 85% of discovered URLs were duplicates (Wikipedia has many cross-links).
 
-**Current Behavior:** Bloom filter deduplication is working correctly. High duplicate rate is expected for heavily interlinked sites like Wikipedia.
+**Current Behavior:** URL deduplication is working correctly. High duplicate rate is expected for heavily interlinked sites like Wikipedia.
 
-**Recommendation:** No changes needed. Bloom filter efficiently handles this load.
+**Recommendation:** No changes needed. The frontier store handles this load.
 
 ### Performance Tuning Guide
 

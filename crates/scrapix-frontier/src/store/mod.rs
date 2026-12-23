@@ -15,8 +15,8 @@
 //!
 //! 1. **state** — the job must be [`JobRunState::Running`] or
 //!    [`JobRunState::Paused`] (a paused job keeps queuing the links its
-//!    in-flight pages discover; it only stops dispatching); otherwise
-//!    (`Cancelled` / `Finished`) [`Admission::JobNotRunning`].
+//!    in-flight pages discover; it only stops dispatching) and not
+//!    `release`d; otherwise [`Admission::JobNotRunning`].
 //! 2. **depth** — if the job has a `max_depth` and the URL exceeds it,
 //!    [`Admission::OverDepth`].
 //! 3. **retry bypass** — a URL with `retry_count > 0` is a redispatch of a
@@ -72,13 +72,13 @@
 //!
 //! `pop_ready(n, now_ms)` runs in two phases:
 //!
-//! 1. **Promote** — move every `later` entry whose `not_before_ms <=
-//!    now_ms` into `queue`, each with a *fresh* sequence number (so
-//!    promotion order among ties follows promotion time, not original
-//!    admission time). This is `O(k log n)`, where `k` is the number
-//!    promoted in this call — never a scan of the whole map, and `k` is
-//!    bounded by how many delayed URLs are actually due, not by how many
-//!    are still waiting.
+//! 1. **Promote** — move the `later` entries whose `not_before_ms <=
+//!    now_ms` into `queue`, earliest first and at most [`promote_limit`]`(n)`
+//!    of them, each with a *fresh* sequence number (so promotion order among
+//!    ties follows promotion time, not original admission time). The limit
+//!    keeps one call short when a whole queue falls due at the same instant
+//!    (the end of a domain's pause): the next calls promote the rest. It is
+//!    never below `n`, so due URLs always fill the pop.
 //! 2. **Pop** — take up to `n` entries off the front of `queue`. This never
 //!    needs to skip anything, because `queue` holds only ready URLs:
 //!    `O(n log n)`.
@@ -114,6 +114,8 @@
 //!   retention window, has a bug; these two methods are where mutating a
 //!   job that doesn't exist would silently do nothing useful, so they
 //!   surface it instead.
+//! - `count_skipped` returns `Err` too, for the same reason.
+//! - `compare_and_set_state` returns `Ok(false)`.
 //! - `pop_ready` returns `Ok(vec![])`.
 //! - `requeue` is a silent no-op: `Ok(())`.
 //! - `queued` returns `Ok(0)`.
@@ -185,20 +187,43 @@ pub enum Admission {
     JobNotRunning,
 }
 
+impl Admission {
+    /// The outcome's name in metrics.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Admission::Admitted => "admitted",
+            Admission::Duplicate => "duplicate",
+            Admission::OverDepth => "over_depth",
+            Admission::OverMaxPages => "over_max_pages",
+            Admission::QueueFull => "queue_full",
+            Admission::JobNotRunning => "job_not_running",
+        }
+    }
+}
+
+/// Most delayed URLs one `pop_ready(n)` promotes (see the module docs).
+pub fn promote_limit(n: usize) -> usize {
+    n.saturating_mul(4).max(1000)
+}
+
 /// Storage abstraction for the URL frontier.
 ///
 /// See the module docs for the exact `admit` decision order and queue
 /// ordering guarantees that every implementation must uphold.
 #[async_trait]
 pub trait FrontierStore: Send + Sync {
-    /// Store the job template (first writer wins; later calls are no-ops).
+    /// Create the job in `state`, with its template and limits, in one step.
+    /// First writer wins: returns whether this call created the job, and
+    /// changes nothing (its state included) when it already exists, a
+    /// released job still in its retention window among them.
     async fn ensure_job(
         &self,
         job_id: &str,
         template_json: &str,
         max_pages: Option<u64>,
         max_depth: Option<u32>,
-    ) -> Result<()>;
+        state: JobRunState,
+    ) -> Result<bool>;
 
     /// `Ok(None)` for an unknown job, and also once the job has been
     /// `release`d (even though `counters`/`state` remain queryable).
@@ -211,6 +236,10 @@ pub trait FrontierStore: Send + Sync {
     /// enqueue. Increments `received` always. `Err` for an unknown job —
     /// see the module docs' missing-job section.
     async fn admit(&self, job_id: &str, url: &CrawlUrl, queue_cap: usize) -> Result<Admission>;
+
+    /// Count a URL the caller chose not to crawl as `received` and
+    /// `rejected`, without looking at it. `Err` for an unknown job.
+    async fn count_skipped(&self, job_id: &str) -> Result<()>;
 
     /// Record `url` in the job's seen set without queueing or counting it,
     /// so a later `admit` of it is a [`Admission::Duplicate`]. Used for the
@@ -241,6 +270,15 @@ pub trait FrontierStore: Send + Sync {
 
     /// `Err` for an unknown job — see the module docs' missing-job section.
     async fn set_state(&self, job_id: &str, state: JobRunState) -> Result<()>;
+
+    /// Atomically move the job from state `from` to `to`. `Ok(false)`, and
+    /// nothing changed, when the job is unknown or in another state.
+    async fn compare_and_set_state(
+        &self,
+        job_id: &str,
+        from: JobRunState,
+        to: JobRunState,
+    ) -> Result<bool>;
 
     /// `Ok(None)` for an unknown job.
     async fn state(&self, job_id: &str) -> Result<Option<JobRunState>>;

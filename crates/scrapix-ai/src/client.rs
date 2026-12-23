@@ -32,6 +32,9 @@ pub enum AiClientError {
     #[error("Token limit exceeded: {used} tokens used, {limit} allowed")]
     TokenLimitExceeded { used: usize, limit: usize },
 
+    #[error("The AI provider did not answer within {0} ms")]
+    Timeout(u64),
+
     #[error("Max retries ({0}) exceeded")]
     MaxRetriesExceeded(u32),
 
@@ -107,7 +110,8 @@ pub struct AiClientConfig {
     #[serde(default = "default_retry_delay_ms")]
     pub retry_delay_ms: u64,
 
-    /// Request timeout (ms)
+    /// How long one attempt may take (ms). A call, retries included, may take
+    /// twice that, not counting its wait for one of the concurrent requests.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
 
@@ -129,8 +133,10 @@ fn default_max_retries() -> u32 {
 fn default_retry_delay_ms() -> u64 {
     1000
 }
+/// More than the 10 minutes a Lumen gateway gives a request, so that its own
+/// answer comes first. A dense page read by a vision model takes minutes.
 fn default_timeout_ms() -> u64 {
-    60000
+    660_000
 }
 
 impl Default for AiClientConfig {
@@ -487,10 +493,10 @@ impl AiClient {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<ProviderChatResponse, AiClientError>>,
     {
-        let _permit = self.semaphore.acquire().await.map_err(|_| {
-            AiClientError::Config("Semaphore closed, client is shutting down".to_string())
-        })?;
-        let call_start = Instant::now();
+        let mut call_start = None;
+        let attempt_timeout = Duration::from_millis(self.config.timeout_ms);
+        // What the call may still take. Waiting for a permit is not counted.
+        let mut left = attempt_timeout * 2;
 
         let mut attempt = 0;
         let mut last_error: Option<AiClientError> = None;
@@ -500,7 +506,20 @@ impl AiClient {
         while attempt < max_attempts {
             attempt += 1;
 
-            match call().await {
+            let permit = self.semaphore.acquire().await.map_err(|_| {
+                AiClientError::Config("Semaphore closed, client is shutting down".to_string())
+            })?;
+            let attempt_start = Instant::now();
+            let call_start = *call_start.get_or_insert(attempt_start);
+            let timeout = attempt_timeout.min(left);
+            let result = tokio::time::timeout(timeout, call())
+                .await
+                .unwrap_or_else(|_| Err(AiClientError::Timeout(timeout.as_millis() as u64)));
+            // Others may call while this one waits to try again.
+            drop(permit);
+            left = left.saturating_sub(attempt_start.elapsed());
+
+            match result {
                 Ok(response) => {
                     let duration_ms = call_start.elapsed().as_millis() as u64;
                     info!(
@@ -546,6 +565,10 @@ impl AiClient {
                     }
 
                     let delay = self.config.retry_delay_ms * 2u64.pow(attempt - 1);
+                    left = left.saturating_sub(Duration::from_millis(delay));
+                    if left.is_zero() {
+                        break;
+                    }
                     debug!(delay_ms = delay, "Retrying after delay");
                     sleep(Duration::from_millis(delay)).await;
                 }
@@ -587,6 +610,7 @@ impl AiClient {
         matches!(
             error,
             AiClientError::RateLimited { .. }
+                | AiClientError::Timeout(_)
                 | AiClientError::OpenAI(async_openai::error::OpenAIError::ApiError(_))
         )
     }
@@ -633,7 +657,7 @@ mod tests {
         assert_eq!(config.max_concurrent_requests, 10);
         assert_eq!(config.max_retries, 3);
         assert_eq!(config.retry_delay_ms, 1000);
-        assert_eq!(config.timeout_ms, 60000);
+        assert_eq!(config.timeout_ms, 660_000);
     }
 
     #[test]
@@ -893,6 +917,132 @@ mod gateway_tests {
         assert_eq!(err.gateway_code(), None);
         assert_eq!(err.gateway_message(), None);
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    fn answer() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }]
+        }))
+    }
+
+    /// A client with short limits, for a provider that stalls.
+    fn hurried_client(server: &MockServer, config: AiClientConfig) -> AiClient {
+        AiClient::new(AiClientConfig {
+            api_key: "test-key".to_string(),
+            provider: "openai".to_string(),
+            base_url: Some(format!("{}/v1", server.uri())),
+            ..config
+        })
+        .unwrap()
+    }
+
+    /// Every attempt is cut, and so is the call as a whole, however many
+    /// retries it has.
+    #[tokio::test]
+    async fn a_provider_that_never_answers_does_not_hold_a_call() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(answer().set_delay(Duration::from_secs(20)))
+            .mount(&server)
+            .await;
+        let client = hurried_client(
+            &server,
+            AiClientConfig {
+                timeout_ms: 300,
+                max_retries: 50,
+                retry_delay_ms: 1,
+                ..Default::default()
+            },
+        );
+
+        let started = Instant::now();
+        let err = client
+            .chat(user_message(), "gpt-4o-mini", None, None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AiClientError::Timeout(_)), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let attempts = server.received_requests().await.unwrap().len();
+        assert!((2..=3).contains(&attempts), "{attempts} attempts");
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_timed_out_is_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(answer().set_delay(Duration::from_secs(20)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(answer())
+            .mount(&server)
+            .await;
+        let client = hurried_client(
+            &server,
+            AiClientConfig {
+                timeout_ms: 1000,
+                retry_delay_ms: 1,
+                ..Default::default()
+            },
+        );
+
+        let response = client
+            .chat(user_message(), "gpt-4o-mini", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.content, "ok");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// A call waiting to try again leaves its place to the others.
+    #[tokio::test]
+    async fn a_call_in_backoff_does_not_block_the_others() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(lumen_error("LM-9999")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(answer())
+            .mount(&server)
+            .await;
+        let client = hurried_client(
+            &server,
+            AiClientConfig {
+                max_concurrent_requests: 1,
+                retry_delay_ms: 3000,
+                ..Default::default()
+            },
+        );
+
+        let failing = client.chat(user_message(), "gpt-4o-mini", None, None);
+        let other = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            let started = Instant::now();
+            client
+                .chat(user_message(), "gpt-4o-mini", None, None)
+                .await
+                .unwrap();
+            started.elapsed()
+        };
+        let (failing, waited) = tokio::join!(failing, other);
+
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        assert_eq!(failing.unwrap().content, "ok");
     }
 
     #[tokio::test]

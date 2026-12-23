@@ -44,11 +44,9 @@ flate2 = { workspace = true }
 # DNS resolution
 hickory-resolver = { workspace = true }
 
-# Browser automation (tiered - all optional)
-# Tier 1: CDP for Chrome/Chromium (most mature)
+# Browser automation (optional)
+# CDP for Chrome/Chromium
 chromiumoxide = { workspace = true, optional = true }
-# Tier 2: WebDriver protocol (cross-browser)
-fantoccini = { workspace = true, optional = true }
 # Future: Browserbase API client
 
 # Utilities
@@ -74,7 +72,5 @@ default = []
 browser-cdp = ["chromiumoxide"]
 # Lightpanda over CDP (reuses chromiumoxide and the CDP renderer's checks)
 browser-lightpanda = ["browser-cdp"]
-# WebDriver protocol (fantoccini) - Firefox, Safari, etc.
-browser-webdriver = ["fantoccini"]
 # All browser rendering options
-browser-full = ["browser-cdp", "browser-lightpanda", "browser-webdriver"]
+browser-full = ["browser-cdp", "browser-lightpanda"]

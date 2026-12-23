@@ -12,6 +12,7 @@ const GEMINI_API_URL: &str = "https://generativelanguage.googleapis.com/v1beta/m
 /// Google Gemini provider
 pub struct GeminiProvider {
     client: Client,
+    base_url: String,
     api_key: String,
 }
 
@@ -19,6 +20,7 @@ impl GeminiProvider {
     pub fn new(api_key: &str) -> Self {
         Self {
             client: Client::new(),
+            base_url: GEMINI_API_URL.to_string(),
             api_key: api_key.to_string(),
         }
     }
@@ -228,14 +230,13 @@ impl GeminiProvider {
         model: &str,
         request_body: &T,
     ) -> Result<ChatResponse, AiClientError> {
-        let url = format!(
-            "{}/{}:generateContent?key={}",
-            GEMINI_API_URL, model, self.api_key
-        );
+        let url = format!("{}/{}:generateContent", self.base_url, model);
 
         let response = self
             .client
             .post(&url)
+            // Never in the URL: reqwest errors print it.
+            .header("x-goog-api-key", &self.api_key)
             .header("content-type", "application/json")
             .json(request_body)
             .send()
@@ -285,5 +286,56 @@ impl GeminiProvider {
             finish_reason: candidate.finish_reason.clone(),
             cost_micro_usd: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn chat(base_url: String) -> Result<ChatResponse, AiClientError> {
+        let provider = GeminiProvider {
+            base_url,
+            ..GeminiProvider::new("SECRET-KEY")
+        };
+        let messages = vec![Message {
+            role: MessageRole::User,
+            content: "hi".to_string(),
+        }];
+        provider.chat(messages, "gemini-3", None, None).await
+    }
+
+    #[tokio::test]
+    async fn the_key_is_sent_as_a_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/models/gemini-3:generateContent"))
+            .and(header("x-goog-api-key", "SECRET-KEY"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "candidates": [{"content": {"parts": [{"text": "hello"}]}}]
+            })))
+            .mount(&server)
+            .await;
+
+        let response = chat(format!("{}/models", server.uri())).await.unwrap();
+
+        assert_eq!(response.content, "hello");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].url.query(), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_does_not_show_the_key() {
+        // Nothing listens on port 1.
+        let error = chat("http://127.0.0.1:1/models".to_string())
+            .await
+            .err()
+            .expect("nothing answers");
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(text.contains("Gemini request failed"), "{text}");
+            assert!(!text.contains("SECRET-KEY"), "{text}");
+        }
     }
 }

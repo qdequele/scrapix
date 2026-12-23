@@ -89,14 +89,50 @@ const MAX_CACHED_ORIGINS: usize = 100_000;
 /// How often an insert also drops the expired entries.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long the answer for a robots.txt that could not be read is kept
+/// before it is asked for again.
+const FAILURE_TTL: Duration = Duration::from_secs(60);
+
+/// How long the last robots.txt read may stand in for one that can no longer
+/// be read (24 hours, as in RFC 9309 §2.4).
+const LAST_COPY_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Wait before the second and last try of a robots.txt that failed.
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
 /// Cached robots.txt entry
 struct CachedRobots {
     /// Raw robots.txt content, shared with every check (never copied).
     content: Arc<str>,
-    /// When this entry was cached
-    cached_at: Instant,
+    /// When the content was read from the site
+    read_at: Instant,
+    /// When it must be asked for again
+    expires_at: Instant,
+    /// Whether the last request for it failed
+    failed: bool,
     /// Crawl delay from robots.txt (in milliseconds)
     crawl_delay_ms: Option<u64>,
+}
+
+impl CachedRobots {
+    fn is_fresh(&self) -> bool {
+        Instant::now() < self.expires_at
+    }
+
+    /// Whether it still answers while the site is asked again: the last
+    /// request failed, so the next one may take its whole time to fail too,
+    /// and pages must not wait for it every minute.
+    fn answers_meanwhile(&self) -> bool {
+        self.failed
+            && self.expires_at.elapsed() < FAILURE_TTL
+            && (self.content.is_empty() || self.is_usable_copy())
+    }
+
+    /// Whether it has rules that can stand in for a robots.txt that cannot
+    /// be read.
+    fn is_usable_copy(&self) -> bool {
+        !self.content.is_empty() && self.read_at.elapsed() < LAST_COPY_MAX_AGE
+    }
 }
 
 /// The cached origins and when expired ones were last dropped.
@@ -114,13 +150,16 @@ impl CacheState {
     }
 
     /// Insert `entry`, keeping at most `max` origins: expired entries are
-    /// dropped when the cache is full (and every [`SWEEP_INTERVAL`]), then
-    /// arbitrary ones (about 1% at a time, so a full cache does not scan on
-    /// every insert).
-    fn insert_bounded(&mut self, key: String, entry: CachedRobots, ttl: Duration, max: usize) {
+    /// dropped when the cache is full, then arbitrary ones (about 1% at a
+    /// time, so a full cache does not scan on every insert). Every
+    /// [`SWEEP_INTERVAL`], the expired ones that are no use as a last copy
+    /// are dropped too.
+    fn insert_bounded(&mut self, key: String, entry: CachedRobots, max: usize) {
         let full = self.entries.len() >= max && !self.entries.contains_key(&key);
         if full || self.last_sweep.elapsed() >= SWEEP_INTERVAL {
-            self.entries.retain(|_, e| e.cached_at.elapsed() < ttl);
+            self.entries.retain(|_, e| {
+                e.is_fresh() || (!full && (e.is_usable_copy() || e.answers_meanwhile()))
+            });
             self.last_sweep = Instant::now();
         }
         if self.entries.len() >= max && !self.entries.contains_key(&key) {
@@ -162,7 +201,14 @@ impl RobotsShared {
     fn fresh(&self, key: &str) -> Option<Arc<str>> {
         let cache = self.cache.read();
         let entry = cache.entries.get(key)?;
-        (entry.cached_at.elapsed() < self.config.cache_ttl).then(|| entry.content.clone())
+        entry.is_fresh().then(|| entry.content.clone())
+    }
+
+    /// The expired content of `key` that answers until the site has.
+    fn meanwhile(&self, key: &str) -> Option<Arc<str>> {
+        let cache = self.cache.read();
+        let entry = cache.entries.get(key)?;
+        entry.answers_meanwhile().then(|| entry.content.clone())
     }
 }
 
@@ -274,7 +320,7 @@ impl RobotsCache {
         let key = robots_cache_key(&parsed).ok()?;
         let cache = self.shared.cache.read();
         let entry = cache.entries.get(&key)?;
-        (entry.cached_at.elapsed() < self.shared.config.cache_ttl).then_some(entry.crawl_delay_ms)
+        (entry.is_fresh() || entry.answers_meanwhile()).then_some(entry.crawl_delay_ms)
     }
 
     /// Get crawl delay for a domain
@@ -286,7 +332,7 @@ impl RobotsCache {
         {
             let cache = self.shared.cache.read();
             if let Some(entry) = cache.entries.get(domain) {
-                if entry.cached_at.elapsed() < config.cache_ttl {
+                if entry.is_fresh() {
                     return Ok(entry.crawl_delay_ms.or(config.default_crawl_delay_ms));
                 }
             }
@@ -309,7 +355,8 @@ impl RobotsCache {
     /// Callers that miss the cache for the same origin at the same time
     /// share one fetch: the first starts it, the others await its result.
     /// The fetch is not tied to the caller that started it: it runs as long
-    /// as one caller awaits it, and is dropped when the last one is.
+    /// as one caller awaits it, and is dropped when the last one is. After a
+    /// failure it runs in the background: nobody waits for it.
     async fn get_robots(&self, domain: &str, url: &Url) -> Result<Arc<str>> {
         let shared = &self.shared;
         if let Some(content) = shared.fresh(domain) {
@@ -323,6 +370,7 @@ impl RobotsCache {
         crate::safe_client::reject_ip_host(url)?;
         let robots_url = robots_txt_url(url);
 
+        let meanwhile = shared.meanwhile(domain);
         let fetch: RobotsFetch = {
             let mut in_flight = shared.in_flight.lock();
             // A fetch stores its result before leaving `in_flight`, so with
@@ -340,12 +388,18 @@ impl RobotsCache {
                     if let Some(weak) = fetch.downgrade() {
                         in_flight.insert(domain.to_string(), (id, weak));
                     }
+                    if meanwhile.is_some() {
+                        tokio::spawn(fetch.clone());
+                    }
                     fetch
                 }
             }
         };
 
-        Ok(fetch.await)
+        match meanwhile {
+            Some(content) => Ok(content),
+            None => Ok(fetch.await),
+        }
     }
 
     /// Parse crawl delay from robots.txt content
@@ -364,12 +418,8 @@ impl RobotsCache {
     pub fn cache_stats(&self) -> (usize, usize) {
         let cache = self.shared.cache.read();
         let total = cache.entries.len();
-        let expired = cache
-            .entries
-            .values()
-            .filter(|e| e.cached_at.elapsed() >= self.shared.config.cache_ttl)
-            .count();
-        (total, total - expired)
+        let fresh = cache.entries.values().filter(|e| e.is_fresh()).count();
+        (total, fresh)
     }
 }
 
@@ -397,26 +447,70 @@ async fn fetch_and_cache(
         key: key.clone(),
         id,
     };
-    let content: Arc<str> = fetch_robots_body(&shared.client, &shared.config, &robots_url)
-        .await
-        .into();
+    let body = fetch_robots_body(&shared.client, &shared.config, &robots_url).await;
+    let now = Instant::now();
+    let mut cache = shared.cache.write();
+    let failed = body.is_none();
+    let (content, read_at, ttl): (Arc<str>, _, _) = match body {
+        Some(body) => (body.into(), now, shared.config.cache_ttl),
+        // Not read: the last copy still applies, else no rules. Asked for
+        // again soon.
+        None => {
+            let ttl = FAILURE_TTL.min(shared.config.cache_ttl);
+            match cache.entries.get(&key).filter(|e| e.is_usable_copy()) {
+                Some(last) => (last.content.clone(), last.read_at, ttl),
+                None => (Arc::from(""), now, ttl),
+            }
+        }
+    };
     let crawl_delay_ms = parse_crawl_delay(&shared.config.user_agent, &content);
-    shared.cache.write().insert_bounded(
+    cache.insert_bounded(
         key,
         CachedRobots {
             content: content.clone(),
-            cached_at: Instant::now(),
+            read_at,
+            expires_at: now + ttl,
+            failed,
             crawl_delay_ms,
         },
-        shared.config.cache_ttl,
         MAX_CACHED_ORIGINS,
     );
     content
 }
 
-/// Fetch a robots.txt. Never fails: a 404, another non-2xx status, a
-/// network error or an unreadable body all mean "no rules" (permissive).
-async fn fetch_robots_body(client: &Client, config: &RobotsConfig, robots_url: &str) -> String {
+/// Fetch a robots.txt, trying again once when it fails for a reason that may
+/// pass. `None`: it could not be read. A 404 or another 4xx is an answer: the
+/// site has no rules.
+async fn fetch_robots_body(
+    client: &Client,
+    config: &RobotsConfig,
+    robots_url: &str,
+) -> Option<String> {
+    match fetch_robots_once(client, config, robots_url).await {
+        RobotsAnswer::Body(body) => return Some(body),
+        // It took the whole time a fetch gets: do not wait as long again.
+        RobotsAnswer::TimedOut => return None,
+        RobotsAnswer::Failed => {}
+    }
+    tokio::time::sleep(RETRY_DELAY).await;
+    match fetch_robots_once(client, config, robots_url).await {
+        RobotsAnswer::Body(body) => Some(body),
+        RobotsAnswer::TimedOut | RobotsAnswer::Failed => None,
+    }
+}
+
+/// What one request for a robots.txt gave.
+enum RobotsAnswer {
+    Body(String),
+    TimedOut,
+    Failed,
+}
+
+async fn fetch_robots_once(
+    client: &Client,
+    config: &RobotsConfig,
+    robots_url: &str,
+) -> RobotsAnswer {
     debug!(robots_url, "Fetching robots.txt");
 
     // Set per request, so a client shared with the page fetcher (other
@@ -427,38 +521,46 @@ async fn fetch_robots_body(client: &Client, config: &RobotsConfig, robots_url: &
         .header(reqwest::header::USER_AGENT, &config.user_agent)
         .header(reqwest::header::ACCEPT, "*/*");
 
-    match request.send().await {
-        Ok(response) => {
-            if response.status().is_success() {
-                read_capped_text(response).await
-            } else if response.status().as_u16() == 404 {
-                // No robots.txt means everything is allowed
-                debug!(robots_url, "No robots.txt found (404)");
-                String::new()
-            } else {
-                warn!(
-                    robots_url,
-                    status = response.status().as_u16(),
-                    "Failed to fetch robots.txt"
-                );
-                // On error, be permissive
-                String::new()
-            }
+    let failed = |e: reqwest::Error| {
+        warn!(robots_url, error = %e, "Error fetching robots.txt");
+        if e.is_timeout() {
+            RobotsAnswer::TimedOut
+        } else {
+            RobotsAnswer::Failed
         }
-        Err(e) => {
-            warn!(robots_url, error = %e, "Error fetching robots.txt");
-            // On network error, be permissive
-            String::new()
-        }
+    };
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(e) => return failed(e),
+    };
+    let status = response.status();
+    if status.is_success() {
+        return match read_capped_text(response).await {
+            Ok(body) => RobotsAnswer::Body(body),
+            Err(e) => failed(e),
+        };
     }
+    if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+        debug!(
+            robots_url,
+            status = status.as_u16(),
+            "No robots.txt: everything is allowed"
+        );
+        return RobotsAnswer::Body(String::new());
+    }
+    warn!(
+        robots_url,
+        status = status.as_u16(),
+        "Failed to fetch robots.txt"
+    );
+    RobotsAnswer::Failed
 }
 
 /// Read a robots.txt body as text, streamed, keeping at most
 /// [`MAX_ROBOTS_BODY_BYTES`]: a longer (or endless) body is cut at the last
-/// complete line before the limit and the rest is not read. A read error
-/// gives an empty body, as before. Decoding is `Response::text`'s (the
+/// complete line before the limit and the rest is not read. Decoding is `Response::text`'s (the
 /// `Content-Type` charset, UTF-8 by default).
-pub(crate) async fn read_capped_text(mut response: reqwest::Response) -> String {
+pub(crate) async fn read_capped_text(mut response: reqwest::Response) -> reqwest::Result<String> {
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -466,19 +568,16 @@ pub(crate) async fn read_capped_text(mut response: reqwest::Response) -> String 
     let mut bytes: Vec<u8> = Vec::new();
     let mut truncated = false;
     loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                let room = MAX_ROBOTS_BODY_BYTES - bytes.len();
-                if chunk.len() > room {
-                    bytes.extend_from_slice(&chunk[..room]);
-                    truncated = true;
-                    break;
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => return String::new(),
+        let Some(chunk) = response.chunk().await? else {
+            break;
+        };
+        let room = MAX_ROBOTS_BODY_BYTES - bytes.len();
+        if chunk.len() > room {
+            bytes.extend_from_slice(&chunk[..room]);
+            truncated = true;
+            break;
         }
+        bytes.extend_from_slice(&chunk);
     }
     if truncated {
         // Half a line could be a different rule (`Disallow: /` cut from
@@ -499,10 +598,7 @@ pub(crate) async fn read_capped_text(mut response: reqwest::Response) -> String 
             .headers_mut()
             .insert(reqwest::header::CONTENT_TYPE, content_type);
     }
-    reqwest::Response::from(decoded)
-        .text()
-        .await
-        .unwrap_or_default()
+    reqwest::Response::from(decoded).text().await
 }
 
 /// The leading letters, `-` and `_` of a user agent or of a `User-agent:`
@@ -999,40 +1095,185 @@ mod fetch_tests {
         let ttl = Duration::from_secs(60);
         let entry = |age: Duration| CachedRobots {
             content: Arc::from(""),
-            cached_at: Instant::now() - age,
+            read_at: Instant::now() - age,
+            expires_at: Instant::now() - age + ttl,
+            failed: false,
             crawl_delay_ms: None,
         };
         let mut state = CacheState::new();
         for i in 0..10 {
-            state.insert_bounded(format!("old{i}"), entry(ttl * 2), ttl, 20);
+            state.insert_bounded(format!("old{i}"), entry(ttl * 2), 20);
         }
         for i in 0..10 {
-            state.insert_bounded(format!("new{i}"), entry(Duration::ZERO), ttl, 20);
+            state.insert_bounded(format!("new{i}"), entry(Duration::ZERO), 20);
         }
         assert_eq!(state.entries.len(), 20);
 
         // Full: the expired entries go first.
-        state.insert_bounded("x".into(), entry(Duration::ZERO), ttl, 20);
+        state.insert_bounded("x".into(), entry(Duration::ZERO), 20);
         assert_eq!(state.entries.len(), 11);
         assert!(state.entries.keys().all(|k| !k.starts_with("old")));
 
         // Full of live entries: some are evicted, the new one is kept.
         for i in 0..100 {
-            state.insert_bounded(format!("more{i}"), entry(Duration::ZERO), ttl, 20);
+            state.insert_bounded(format!("more{i}"), entry(Duration::ZERO), 20);
             assert!(state.entries.len() <= 20);
             assert!(state.entries.contains_key(&format!("more{i}")));
         }
         // Replacing a cached origin evicts nothing.
         let before = state.entries.len();
-        state.insert_bounded("more99".into(), entry(Duration::ZERO), ttl, 20);
+        state.insert_bounded("more99".into(), entry(Duration::ZERO), 20);
         assert_eq!(state.entries.len(), before);
 
         // Expired entries are dropped on a later insert even when not full.
         let mut state = CacheState::new();
-        state.insert_bounded("old".into(), entry(ttl * 2), ttl, 20);
+        state.insert_bounded("old".into(), entry(ttl * 2), 20);
         state.last_sweep = Instant::now() - SWEEP_INTERVAL;
-        state.insert_bounded("new".into(), entry(Duration::ZERO), ttl, 20);
+        state.insert_bounded("new".into(), entry(Duration::ZERO), 20);
         assert_eq!(state.entries.len(), 1);
+
+        // Except one with rules, for the day it may stand in for the site's.
+        let copy = |age: Duration| CachedRobots {
+            content: Arc::from("User-agent: *\nDisallow: /"),
+            ..entry(age)
+        };
+        state.insert_bounded("copy".into(), copy(ttl * 2), 20);
+        state.insert_bounded("old copy".into(), copy(LAST_COPY_MAX_AGE), 20);
+        state.last_sweep = Instant::now() - SWEEP_INTERVAL;
+        state.insert_bounded("newer".into(), entry(Duration::ZERO), 20);
+        assert!(state.entries.contains_key("copy"));
+        assert!(!state.entries.contains_key("old copy"));
+    }
+
+    /// The entry of `server`'s origin.
+    fn with_entry<T>(
+        cache: &RobotsCache,
+        server: &MockServer,
+        f: impl FnOnce(&mut CachedRobots) -> T,
+    ) -> T {
+        let key = robots_cache_key(&Url::parse(&page(server, "/")).unwrap()).unwrap();
+        f(cache.shared.cache.write().entries.get_mut(&key).unwrap())
+    }
+
+    fn time_left(entry: &mut CachedRobots) -> Duration {
+        entry.expires_at.saturating_duration_since(Instant::now())
+    }
+
+    async fn answering(status: u16, body: &str, times: u64) -> MockServer {
+        let server = MockServer::start().await;
+        answer(&server, status, body, times).await;
+        server
+    }
+
+    async fn answer(server: &MockServer, status: u16, body: &str, times: u64) {
+        Mock::given(path("/robots.txt"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .up_to_n_times(times)
+            .mount(server)
+            .await;
+    }
+
+    const PRIVATE: &str = "User-agent: *\nDisallow: /private\nCrawl-delay: 2\n";
+
+    /// One failure is tried again before the site is taken to have no rules.
+    #[tokio::test]
+    async fn a_robots_txt_that_fails_once_is_tried_again() {
+        for status in [429, 500, 503] {
+            let server = answering(status, "", 1).await;
+            answer(&server, 200, PRIVATE, 1).await;
+            let cache = RobotsCache::new(config()).unwrap();
+            let url = page(&server, "/private/x");
+            assert!(!cache.is_allowed(&url).await.unwrap(), "{status}");
+            assert!(with_entry(&cache, &server, time_left) > FAILURE_TTL);
+        }
+        // A 4xx is an answer, kept like one.
+        let server = answering(403, "", 9).await;
+        let cache = RobotsCache::new(config()).unwrap();
+        assert!(cache.is_allowed(&page(&server, "/x")).await.unwrap());
+        assert_eq!(robots_requests(&server).await, 1);
+        assert!(with_entry(&cache, &server, time_left) > FAILURE_TTL);
+    }
+
+    /// A robots.txt that cannot be read is asked for again after a minute,
+    /// not an hour, and then its rules apply.
+    #[tokio::test]
+    async fn a_failed_robots_txt_is_kept_a_minute() {
+        let server = answering(503, "", 2).await;
+        answer(&server, 200, PRIVATE, 1).await;
+        let cache = RobotsCache::new(config()).unwrap();
+        let url = page(&server, "/private/x");
+        assert!(cache.is_allowed(&url).await.unwrap());
+        assert!(with_entry(&cache, &server, time_left) <= FAILURE_TTL);
+        assert!(cache.is_allowed(&url).await.unwrap());
+        assert_eq!(robots_requests(&server).await, 2);
+
+        // Pages do not wait for the new answer.
+        with_entry(&cache, &server, |e| e.expires_at = Instant::now());
+        assert!(cache.is_allowed(&url).await.unwrap());
+        while with_entry(&cache, &server, |e| e.failed) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!cache.is_allowed(&url).await.unwrap());
+        assert_eq!(robots_requests(&server).await, 3);
+    }
+
+    /// Pages wait once for a robots.txt that never answers, not every minute.
+    #[tokio::test]
+    async fn pages_do_not_wait_again_for_a_robots_txt_that_hangs() {
+        let server = MockServer::start().await;
+        Mock::given(path("/robots.txt"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let cache = RobotsCache::new(RobotsConfig {
+            fetch_timeout: Duration::from_millis(500),
+            ..config()
+        })
+        .unwrap();
+        let url = page(&server, "/x");
+        assert!(cache.is_allowed(&url).await.unwrap());
+        with_entry(&cache, &server, |e| e.expires_at = Instant::now());
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert!(cache.is_allowed(&url).await.unwrap());
+        }
+        assert!(start.elapsed() < Duration::from_millis(400));
+        while with_entry(&cache, &server, time_left).is_zero() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(robots_requests(&server).await, 2);
+        // Long after the failure, the site is asked first.
+        with_entry(&cache, &server, |e| {
+            e.expires_at = Instant::now() - FAILURE_TTL
+        });
+        let start = Instant::now();
+        assert!(cache.is_allowed(&url).await.unwrap());
+        assert!(start.elapsed() >= Duration::from_millis(400));
+    }
+
+    /// The last rules read apply while robots.txt cannot be read, for a day.
+    #[tokio::test]
+    async fn the_last_copy_applies_while_robots_txt_fails() {
+        let server = answering(200, PRIVATE, 1).await;
+        answer(&server, 500, "", 9).await;
+        let cache = RobotsCache::new(config()).unwrap();
+        let url = page(&server, "/private/x");
+        assert!(!cache.is_allowed(&url).await.unwrap());
+        for _ in 0..2 {
+            with_entry(&cache, &server, |e| e.expires_at = Instant::now());
+            assert!(!cache.is_allowed(&url).await.unwrap());
+            assert_eq!(cache.cached_crawl_delay(&url), Some(Some(2000)));
+            while with_entry(&cache, &server, time_left).is_zero() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(with_entry(&cache, &server, time_left) <= FAILURE_TTL);
+        }
+
+        with_entry(&cache, &server, |e| {
+            e.read_at = Instant::now() - LAST_COPY_MAX_AGE;
+            e.expires_at = Instant::now();
+        });
+        assert!(cache.is_allowed(&url).await.unwrap());
     }
 }
 
@@ -1201,7 +1442,7 @@ pub struct PersistentRobotsCache {
 /// In-memory cache entry (hot cache)
 struct CachedRobotsMemory {
     content: String,
-    cached_at: Instant,
+    expires_at: Instant,
     crawl_delay_ms: Option<u64>,
     sitemaps: Vec<String>,
 }
@@ -1249,7 +1490,7 @@ impl PersistentRobotsCache {
         {
             let cache = self.memory_cache.read();
             if let Some(entry) = cache.get(domain) {
-                if entry.cached_at.elapsed() < self.config.cache_ttl {
+                if Instant::now() < entry.expires_at {
                     return Ok(entry.crawl_delay_ms.or(self.config.default_crawl_delay_ms));
                 }
             }
@@ -1259,7 +1500,7 @@ impl PersistentRobotsCache {
         if let Some(entry) = self.persistence.get(domain)? {
             if !entry.is_expired(self.config.cache_ttl) {
                 // Promote to L1 cache
-                self.update_memory_cache(domain, &entry);
+                self.update_memory_cache(domain, &entry, self.config.cache_ttl);
                 return Ok(self
                     .parse_crawl_delay(&entry.content)
                     .or(self.config.default_crawl_delay_ms));
@@ -1285,7 +1526,7 @@ impl PersistentRobotsCache {
         {
             let cache = self.memory_cache.read();
             if let Some(entry) = cache.get(domain) {
-                if entry.cached_at.elapsed() < self.config.cache_ttl {
+                if Instant::now() < entry.expires_at {
                     return Ok(entry.sitemaps.clone());
                 }
             }
@@ -1294,7 +1535,7 @@ impl PersistentRobotsCache {
         // Check L2 persistent cache
         if let Some(entry) = self.persistence.get(domain)? {
             if !entry.is_expired(self.config.cache_ttl) {
-                self.update_memory_cache(domain, &entry);
+                self.update_memory_cache(domain, &entry, self.config.cache_ttl);
                 return Ok(entry.sitemaps.clone());
             }
         }
@@ -1316,22 +1557,36 @@ impl PersistentRobotsCache {
         {
             let cache = self.memory_cache.read();
             if let Some(entry) = cache.get(domain) {
-                if entry.cached_at.elapsed() < self.config.cache_ttl {
+                if Instant::now() < entry.expires_at {
                     return Ok(entry.content.clone());
                 }
             }
         }
 
         // Check L2 persistent cache
-        if let Some(entry) = self.persistence.get(domain)? {
+        let stored = self.persistence.get(domain)?;
+        if let Some(entry) = &stored {
             if !entry.is_expired(self.config.cache_ttl) {
-                self.update_memory_cache(domain, &entry);
+                self.update_memory_cache(domain, entry, self.config.cache_ttl);
                 return Ok(entry.content.clone());
             }
         }
 
         // Fetch fresh
-        let content = self.fetch_robots(url).await?;
+        let Some(content) = self.fetch_robots(url).await? else {
+            // Not read: the last copy still applies, else no rules. Kept in
+            // memory only, and asked for again soon.
+            let last = stored
+                .filter(|e| e.age() < LAST_COPY_MAX_AGE)
+                .unwrap_or_else(|| PersistentRobotsEntry {
+                    content: String::new(),
+                    cached_at_unix: 0,
+                    crawl_delay_ms: None,
+                    sitemaps: Vec::new(),
+                });
+            self.update_memory_cache(domain, &last, FAILURE_TTL.min(self.config.cache_ttl));
+            return Ok(last.content);
+        };
         let crawl_delay_ms = self.parse_crawl_delay(&content);
         let sitemaps = self.parse_sitemaps(&content);
 
@@ -1360,7 +1615,7 @@ impl PersistentRobotsCache {
                 domain.to_string(),
                 CachedRobotsMemory {
                     content: content.clone(),
-                    cached_at: Instant::now(),
+                    expires_at: Instant::now() + self.config.cache_ttl,
                     crawl_delay_ms,
                     sitemaps,
                 },
@@ -1370,8 +1625,8 @@ impl PersistentRobotsCache {
         Ok(content)
     }
 
-    /// Fetch robots.txt from URL
-    async fn fetch_robots(&self, url: &Url) -> Result<String> {
+    /// Fetch robots.txt from URL. `None`: it could not be read.
+    async fn fetch_robots(&self, url: &Url) -> Result<Option<String>> {
         // See the identical comment in `RobotsCache::get_robots`: raw-IP
         // hosts bypass `SafeResolver` entirely and must be refused here too.
         crate::safe_client::reject_ip_host(url)?;
@@ -1398,14 +1653,14 @@ impl PersistentRobotsCache {
             .collect()
     }
 
-    /// Update L1 memory cache from persistent entry
-    fn update_memory_cache(&self, domain: &str, entry: &PersistentRobotsEntry) {
+    /// Update L1 memory cache from persistent entry, for `ttl`
+    fn update_memory_cache(&self, domain: &str, entry: &PersistentRobotsEntry, ttl: Duration) {
         let mut cache = self.memory_cache.write();
         cache.insert(
             domain.to_string(),
             CachedRobotsMemory {
                 content: entry.content.clone(),
-                cached_at: Instant::now(),
+                expires_at: Instant::now() + ttl,
                 // Not the stored one: it may come from an older version.
                 crawl_delay_ms: self.parse_crawl_delay(&entry.content),
                 sitemaps: entry.sitemaps.clone(),
@@ -1428,7 +1683,7 @@ impl PersistentRobotsCache {
         let memory_total = memory_cache.len();
         let memory_valid = memory_cache
             .values()
-            .filter(|e| e.cached_at.elapsed() < self.config.cache_ttl)
+            .filter(|e| Instant::now() < e.expires_at)
             .count();
 
         let persistent_total = self.persistence.count()?;
@@ -1458,7 +1713,7 @@ impl PersistentRobotsCache {
         for domain in &domains {
             if let Some(entry) = self.persistence.get(domain)? {
                 if !entry.is_expired(self.config.cache_ttl) {
-                    self.update_memory_cache(domain, &entry);
+                    self.update_memory_cache(domain, &entry, self.config.cache_ttl);
                     loaded += 1;
                 }
             }
@@ -1568,6 +1823,38 @@ Sitemap: https://example.com/sitemap-news.xml
         assert_eq!(sitemaps.len(), 2);
         assert!(sitemaps.contains(&"https://example.com/sitemap.xml".to_string()));
         assert!(sitemaps.contains(&"https://example.com/sitemap-news.xml".to_string()));
+    }
+
+    /// A failure neither replaces the stored copy nor is stored.
+    #[tokio::test]
+    async fn a_failed_fetch_keeps_the_stored_copy() {
+        let persistence = Arc::new(MemoryRobotsPersistence::new());
+        let config = RobotsConfig {
+            allow_private_ips: true,
+            ..Default::default()
+        };
+        let cache = PersistentRobotsCache::new(config, persistence.clone()).unwrap();
+        // Nothing listens there.
+        let url = "http://localhost:1/private";
+        assert!(cache.is_allowed(url).await.unwrap());
+        assert_eq!(persistence.count().unwrap(), 0);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let entry = PersistentRobotsEntry {
+            content: "User-agent: *\nDisallow: /private".to_string(),
+            cached_at_unix: now - 7200,
+            crawl_delay_ms: None,
+            sitemaps: vec![],
+        };
+        let key = robots_cache_key(&Url::parse(url).unwrap()).unwrap();
+        persistence.put(&key, &entry).unwrap();
+        cache.memory_cache.write().clear();
+        assert!(!cache.is_allowed(url).await.unwrap());
+        let stored = persistence.get(&key).unwrap().unwrap();
+        assert_eq!(stored.cached_at_unix, now - 7200);
     }
 
     #[test]

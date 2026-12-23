@@ -55,7 +55,7 @@ there.
 | `scrapix_crawler_fetches_total` | Counter | `outcome` (`crawled`/`not_modified`/`retry`/`failed`) | crawler worker | Total URL fetches handled |
 | `scrapix_crawler_fetch_duration_seconds` | Histogram | — | crawler worker | Wall time of one fetch attempt |
 | `scrapix_crawler_bytes_total` | Counter | — | crawler worker | Bytes downloaded by successful fetches |
-| `scrapix_frontier_admissions_total` | Counter | `result` (`admitted`/`duplicate`/`error`) | frontier | Total URL admission attempts |
+| `scrapix_frontier_admissions_total` | Counter | `result` (`admitted`/`duplicate`/`over_depth`/`over_max_pages`/`queue_full`/`job_not_running`/`recrawl_skipped`/`error`) | frontier | Total URL admission attempts |
 | `scrapix_frontier_queued` | Gauge | `job` | frontier | Queued URL count, top 50 jobs by queue size only |
 | `scrapix_frontier_dispatched_total` | Counter | — | frontier | URLs dispatched to the crawl topic |
 | `scrapix_content_documents_total` | Counter | `outcome` (`success`/`failure`/`skipped`/`duplicate`) | content worker | Pages handled |

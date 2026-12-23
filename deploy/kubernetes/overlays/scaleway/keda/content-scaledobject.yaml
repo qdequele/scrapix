@@ -11,6 +11,7 @@ metadata:
     app.kubernetes.io/part-of: scrapix
 spec:
   scaleTargetRef:
+    kind: StatefulSet
     name: scrapix-worker-content
   pollingInterval: 10
   cooldownPeriod: 300

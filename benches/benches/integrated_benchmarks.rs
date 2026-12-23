@@ -5,7 +5,6 @@
 //! These benchmarks simulate real-world crawling scenarios:
 //! - Full pipeline: URL dedup -> Parse -> Extract
 //! - Throughput estimation for different workloads
-//! - Memory efficiency analysis
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,8 +16,8 @@ use rand::distr::Alphanumeric;
 use rand::RngExt;
 use std::hint::black_box;
 
-use scrapix_core::{CrawlUrl, RawPage};
-use scrapix_frontier::{PriorityQueue, UrlDedup};
+use scrapix_benchmarks::Frontier;
+use scrapix_core::RawPage;
 use scrapix_parser::HtmlParserBuilder;
 
 // =============================================================================
@@ -101,22 +100,14 @@ fn bench_url_processing_pipeline(c: &mut Criterion) {
             BenchmarkId::new("dedup_queue", url_count),
             &urls,
             |b, urls| {
-                let dedup = UrlDedup::for_capacity(*url_count * 2, 0.01);
-                let queue = PriorityQueue::with_defaults();
-
                 b.iter(|| {
+                    let frontier = Frontier::new();
                     for (i, url) in urls.iter().enumerate() {
-                        if !dedup.check_and_mark(url) {
-                            queue.push(CrawlUrl::new(url.clone(), (i % 10) as u32));
-                        }
+                        frontier.offer(url, (i % 10) as u32);
                     }
 
                     // Drain queue
-                    while let Some(_url) = queue.pop() {
-                        black_box(_url);
-                    }
-
-                    dedup.clear();
+                    while !black_box(frontier.next(100)).is_empty() {}
                 });
             },
         );
@@ -212,25 +203,18 @@ fn bench_concurrent_url_processing(c: &mut Criterion) {
             &thread_urls,
             |b, thread_urls| {
                 b.iter(|| {
-                    let dedup = Arc::new(UrlDedup::for_capacity(total_urls * 2, 0.01));
-                    let queue = Arc::new(PriorityQueue::with_defaults());
+                    let frontier = Arc::new(Frontier::new());
 
                     let handles: Vec<_> = thread_urls
                         .iter()
                         .enumerate()
                         .map(|(tid, urls)| {
-                            let dedup = Arc::clone(&dedup);
-                            let queue = Arc::clone(&queue);
+                            let frontier = Arc::clone(&frontier);
                             let urls = urls.clone();
 
                             thread::spawn(move || {
                                 for (i, url) in urls.iter().enumerate() {
-                                    if !dedup.check_and_mark(url) {
-                                        queue.push(CrawlUrl::new(
-                                            url.clone(),
-                                            ((tid * 1000 + i) % 10) as u32,
-                                        ));
-                                    }
+                                    frontier.offer(url, ((tid * 1000 + i) % 10) as u32);
                                 }
                             })
                         })
@@ -239,9 +223,6 @@ fn bench_concurrent_url_processing(c: &mut Criterion) {
                     for handle in handles {
                         handle.join().unwrap();
                     }
-
-                    dedup.clear();
-                    queue.clear();
                 });
             },
         );
@@ -282,8 +263,6 @@ fn bench_throughput_estimation(c: &mut Criterion) {
 
     // Full pipeline: dedup + parse with all features
     group.bench_function("full_pipeline_1000_pages", |b| {
-        let dedup = UrlDedup::for_capacity(10_000, 0.01);
-        let queue = PriorityQueue::with_defaults();
         let parser = HtmlParserBuilder::new()
             .extract_content(true)
             .convert_to_markdown(true)
@@ -292,19 +271,15 @@ fn bench_throughput_estimation(c: &mut Criterion) {
 
         b.iter(|| {
             // Phase 1: URL deduplication
+            let frontier = Frontier::new();
             for (i, url) in urls.iter().enumerate() {
-                if !dedup.check_and_mark(url) {
-                    queue.push(CrawlUrl::new(url.clone(), (i % 5) as u32));
-                }
+                frontier.offer(url, (i % 5) as u32);
             }
 
             // Phase 2: Parse pages
             for page in &pages {
                 black_box(parser.parse(page).unwrap());
             }
-
-            dedup.clear();
-            queue.clear();
         });
     });
 
@@ -325,45 +300,13 @@ fn bench_throughput_estimation(c: &mut Criterion) {
 
     // Dedup only (to measure dedup overhead)
     group.bench_function("dedup_only_1000_urls", |b| {
-        let dedup = UrlDedup::for_capacity(10_000, 0.01);
-        let queue = PriorityQueue::with_defaults();
-
         b.iter(|| {
+            let frontier = Frontier::new();
             for (i, url) in urls.iter().enumerate() {
-                if !dedup.check_and_mark(url) {
-                    queue.push(CrawlUrl::new(url.clone(), (i % 5) as u32));
-                }
+                frontier.offer(url, (i % 5) as u32);
             }
-            dedup.clear();
-            queue.clear();
         });
     });
-
-    group.finish();
-}
-
-// =============================================================================
-// MEMORY USAGE ESTIMATION
-// =============================================================================
-
-fn bench_memory_scaling(c: &mut Criterion) {
-    let mut group = c.benchmark_group("memory_scaling");
-    group.sample_size(10);
-
-    // Test bloom filter memory efficiency at different scales
-    for capacity in [100_000, 1_000_000, 10_000_000, 100_000_000].iter() {
-        group.bench_with_input(
-            BenchmarkId::new("bloom_filter_create", capacity),
-            capacity,
-            |b, &capacity| {
-                b.iter(|| {
-                    let dedup = UrlDedup::for_capacity(capacity, 0.01);
-                    let stats = dedup.stats();
-                    black_box((dedup, stats));
-                });
-            },
-        );
-    }
 
     group.finish();
 }
@@ -380,10 +323,6 @@ criterion_group!(
 
 criterion_group!(concurrent_benches, bench_concurrent_url_processing,);
 
-criterion_group!(
-    estimation_benches,
-    bench_throughput_estimation,
-    bench_memory_scaling,
-);
+criterion_group!(estimation_benches, bench_throughput_estimation);
 
 criterion_main!(pipeline_benches, concurrent_benches, estimation_benches);

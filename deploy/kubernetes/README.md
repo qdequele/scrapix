@@ -14,8 +14,11 @@ to `SCRAPIX_MODE=standalone`, give the API `SCRAPIX_ADMIN_KEY`, and drop the
 The API runs as one replica with the `Recreate` strategy: it keeps the running
 jobs and their accounting in memory, so a second instance takes part of their
 events and those jobs never complete. Redpanda is a one-broker cluster. Neither
-may be scaled out; `./check.sh` renders the overlays and checks it (CI runs
-it). Upgrading a cluster: see `docs/deployment/kubernetes.mdx`.
+may be scaled out.
+
+Dragonfly holds the frontier's queue on a volume, and the frontier and the
+workers are StatefulSets: their pod name is their `INSTANCE_ID` / `WORKER_ID`.
+`./check.sh` renders the overlays and checks all of this (CI runs it). Upgrading a cluster: see `docs/deployment/kubernetes.mdx`.
 
 ## Secrets the API needs
 

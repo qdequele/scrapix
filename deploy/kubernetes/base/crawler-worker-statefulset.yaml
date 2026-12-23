@@ -1,5 +1,5 @@
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: scrapix-worker-crawler
   namespace: scrapix
@@ -8,6 +8,11 @@ metadata:
     app.kubernetes.io/component: worker
     app.kubernetes.io/part-of: scrapix
 spec:
+  # A StatefulSet for its pod names, the same after a restart or a rollout:
+  # WORKER_ID names the consumer group that receives cancels and pauses.
+  # No Service of that name: nothing connects to these pods.
+  serviceName: scrapix-worker-crawler
+  podManagementPolicy: Parallel
   replicas: 1
   selector:
     matchLabels:
@@ -41,6 +46,10 @@ spec:
             - secretRef:
                 name: scrapix-secrets
           env:
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: KAFKA_GROUP_ID
               value: "scrapix-crawlers"
           resources:

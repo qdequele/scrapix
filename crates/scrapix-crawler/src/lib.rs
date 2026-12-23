@@ -17,7 +17,6 @@
 //!
 //! - `browser-cdp`: Chrome/Chromium via CDP (chromiumoxide)
 //! - `browser-lightpanda`: Lightpanda over CDP, for fast plain crawl renders
-//! - `browser-webdriver`: WebDriver protocol (fantoccini)
 //! - `browser-full`: All browser options
 //!
 //! ### Rendering Strategy
@@ -86,9 +85,6 @@ pub mod renderer_cdp;
 #[cfg(feature = "browser-lightpanda")]
 pub mod renderer_lightpanda;
 
-#[cfg(feature = "browser-webdriver")]
-pub mod renderer_webdriver;
-
 // Re-exports for convenience
 pub use bot_protection::BotProtection;
 pub use dns::{CachingDnsResolver, DnsCacheStats, DnsConfig};
@@ -121,13 +117,6 @@ pub use cdp_actions::{ACTIONS_BUDGET, ACTION_TIMEOUT, MAX_JAVASCRIPT_RETURNS_BYT
 pub use renderer_cdp::{
     CdpConfig, CdpError, CdpRenderer, CdpRendererBuilder, PageOptions, RenderResult,
     ScreenshotOptions, WaitUntil, BROWSER_PROXY_UNSUPPORTED, MAX_SCREENSHOT_HEIGHT,
-};
-
-// WebDriver renderer re-exports
-#[cfg(feature = "browser-webdriver")]
-pub use renderer_webdriver::{
-    BrowserType, PageLoadStrategy, WebDriverConfig, WebDriverCookie, WebDriverError,
-    WebDriverRenderResult, WebDriverRenderer, WebDriverRendererBuilder,
 };
 
 // Lightpanda renderer re-exports

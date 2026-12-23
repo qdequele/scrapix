@@ -5,6 +5,7 @@
 services:
   meilisearch:
     image: getmeili/meilisearch:v1.59.0
+    restart: unless-stopped
     environment:
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
       MEILI_ENV: production
@@ -18,6 +19,7 @@ services:
 
   dragonfly:
     image: docker.dragonflydb.io/dragonflydb/dragonfly:latest
+    restart: unless-stopped
     profiles: ["durable"]
     command: ["--dbfilename", "dump", "--snapshot_cron", "* * * * *"]
     volumes:
@@ -32,6 +34,8 @@ services:
     build:
       context: .
       target: scrapix-all
+    # The process exits when one of its services stops.
+    restart: unless-stopped
     ports:
       - "8080:8080"
     environment:

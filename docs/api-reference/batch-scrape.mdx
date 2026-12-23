@@ -30,7 +30,7 @@ Unlike crawls, batch scrapes do not follow links, do not use the Kafka pipeline 
 | `urls` | string[] | **required** | URLs to scrape, 1 to 1000 |
 | `concurrency` | integer | `10` | URLs scraped at once (max `25`) |
 | `webhooks` | object[] | `[]` | Webhook subscriptions, at most 50, same format as a crawl's [`webhooks`](/configuration/crawl-configs). Events: `crawl_started`, `page_crawled`, `page_error`, `crawl_completed`, `crawl_failed` (a cancel is delivered as `crawl_failed` with `error: "cancelled"`) |
-| *any `/scrape` option* | | | `formats`, `only_main_content`, `include_links`, `render_js`, `timeout_ms`, `headers`, `exclude_selectors`, `include_selectors`, `extract`, `ai`, ... — applied to every URL |
+| *any `/scrape` option* | | | `formats`, `only_main_content`, `include_links`, `render_js`, `timeout_ms`, `headers`, `exclude_selectors`, `include_selectors`, `extract`, `ai`, ... — applied to every URL. One that needs a browser (`render_js`, `mobile`, `actions`, the `screenshot` format) refuses the whole batch when the server has none (`503 render_js_unavailable`) or the plan does not include it |
 
 The options are validated up front (`400` for an invalid option). An invalid URL in `urls` does not reject the batch: it becomes a failed result item.
 

@@ -284,6 +284,35 @@ async fn deletes_only_this_scopes_stale_documents() {
     assert_eq!(batch, vec![serde_json::json!(["old-blog-post"])]);
 }
 
+/// An index whose filterable attributes are objects is cleaned up too, and
+/// keeps them.
+#[tokio::test]
+async fn cleans_an_index_with_granular_filterable_attributes() {
+    let site = CrawlScope::from_start_urls(&["https://a.test"]);
+    let genre = serde_json::json!({"attributePatterns": ["genre"]});
+    let ms = meilisearch(serde_json::json!(["a", genre]), serde_json::json!([])).await;
+
+    cleanup(&ms, &site, &StalePages::default()).await;
+
+    let puts = bodies(
+        &ms,
+        "PUT",
+        &format!("/indexes/{INDEX}/settings/filterable-attributes"),
+    )
+    .await;
+    assert_eq!(
+        puts,
+        vec![serde_json::json!([
+            "a",
+            "_crawl_job_id",
+            "_crawl_scope",
+            genre
+        ])]
+    );
+    let deletes = bodies(&ms, "POST", &format!("/indexes/{INDEX}/documents/delete")).await;
+    assert_eq!(deletes.len(), 1);
+}
+
 #[tokio::test]
 async fn already_filterable_and_nothing_unscoped_in_scope() {
     let docs = CrawlScope::from_start_urls(&["https://www.meilisearch.com/docs"]);

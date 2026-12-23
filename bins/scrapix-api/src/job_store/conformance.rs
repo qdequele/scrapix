@@ -65,6 +65,82 @@ pub(super) async fn stale_counters_never_regress_terminal(s: Arc<dyn JobStore>) 
     assert_eq!(got.pages_crawled, 9);
 }
 
+/// Warnings are stored by the insert, the counter flush and the terminal write.
+pub(super) async fn warnings_are_stored(s: Arc<dyn JobStore>) {
+    let mut j = job("wa-1");
+    j.warnings = vec!["one".into()];
+    s.insert_job(&j).await.unwrap();
+    assert_eq!(s.get_job("wa-1", None).await.unwrap().warnings, j.warnings);
+    j.start();
+    j.warnings.push("it's \"two\"".into());
+    s.flush_job_counters(std::slice::from_ref(&j))
+        .await
+        .unwrap();
+    assert_eq!(s.get_job("wa-1", None).await.unwrap().warnings, j.warnings);
+    j.status = JobStatus::Completed;
+    j.warnings.push("three".into());
+    s.update_job_full(&j).await.unwrap();
+    assert_eq!(s.get_job("wa-1", None).await.unwrap().warnings, j.warnings);
+}
+
+/// Text of another server may hold a NUL: it is dropped, and the other jobs
+/// of the same flush are written.
+pub(super) async fn a_nul_in_a_message_is_dropped(s: Arc<dyn JobStore>) {
+    let mut bad = job("nul-1");
+    let mut other = job("nul-2");
+    s.insert_job(&bad).await.unwrap();
+    s.insert_job(&other).await.unwrap();
+    bad.start();
+    bad.warnings = vec!["a\0b".into()];
+    other.start();
+    other.status = JobStatus::Paused;
+    s.flush_job_counters(&[bad.clone(), other]).await.unwrap();
+    let got = s.get_job("nul-2", None).await.unwrap();
+    assert!(matches!(got.status, JobStatus::Paused));
+    bad.status = JobStatus::Failed;
+    bad.error_message = Some("c\0d".into());
+    s.update_job_full(&bad).await.unwrap();
+    let got = s.get_job("nul-1", None).await.unwrap();
+    assert!(matches!(got.status, JobStatus::Failed));
+    assert_eq!(got.warnings, ["ab"]);
+    assert_eq!(got.error_message.as_deref(), Some("cd"));
+}
+
+pub(super) async fn recently_finished_crawls_only(s: Arc<dyn JobStore>) {
+    let now = chrono::Utc::now();
+    let ended = |id: &str, status: JobStatus, hours: i64| {
+        let mut j = job(id);
+        j.status = status;
+        j.completed_at = Some(now - chrono::Duration::hours(hours));
+        j
+    };
+    let mut batch = ended("rf-batch", JobStatus::Completed, 1);
+    batch.config = Some(json!({"job_type": "batch_scrape"}));
+    let mut unconfigured = ended("rf-failed", JobStatus::Failed, 3);
+    unconfigured.config = None;
+    let mut running = job("rf-running");
+    running.start();
+    for j in [
+        ended("rf-old", JobStatus::Completed, 30),
+        unconfigured,
+        ended("rf-cancelled", JobStatus::Cancelled, 2),
+        batch,
+        running,
+    ] {
+        s.insert_job(&j).await.unwrap();
+    }
+    let since = now - chrono::Duration::hours(24);
+    let got = s.recently_finished_crawls(since, 10).await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            ("rf-cancelled".to_string(), JobStatus::Cancelled),
+            ("rf-failed".to_string(), JobStatus::Failed),
+        ]
+    );
+    assert_eq!(s.recently_finished_crawls(since, 1).await.unwrap().len(), 1);
+}
+
 /// A terminal snapshot in a counter flush never writes the terminal status
 /// (only `update_job_full` does, after the job's Lab events are recorded).
 pub(super) async fn terminal_snapshot_counters_leave_the_row_active(s: Arc<dyn JobStore>) {
@@ -267,6 +343,9 @@ macro_rules! conformance_tests {
             case!(stale_counters_never_regress_terminal);
             case!(terminal_snapshot_counters_leave_the_row_active);
             case!(accounting_and_active_recovery);
+            case!(warnings_are_stored);
+            case!(a_nul_in_a_message_is_dropped);
+            case!(recently_finished_crawls_only);
             case!(list_newest_first_and_project_filter);
             case!(job_results_pages_and_summary);
             case!(list_filters_by_status);

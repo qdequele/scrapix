@@ -14,8 +14,6 @@ data:
   DOMAIN_DELAY_MS: "250"
   MIN_DOMAIN_DELAY_MS: "25"
   CONCURRENT_PER_DOMAIN: "8"
-  BLOOM_CAPACITY: "100000000"
-  BLOOM_FP_RATE: "0.001"
 
   # Crawler configuration - high concurrency
   CONCURRENCY: "50"
