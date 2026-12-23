@@ -10,9 +10,9 @@ use scrapix_parser::{DocumentKind, ParsedDocument};
 use serde::Serialize;
 use tracing::{debug, info, warn};
 
-use crate::backend::{OcrBackend, TesseractOcr, VisionLlmOcr};
+use crate::backend::{OcrBackend, PageText, TesseractOcr, VisionLlmOcr};
 use crate::budget::{MemoryOcrBudget, OcrBudget, RedisOcrBudget, ANONYMOUS_ACCOUNT};
-use crate::cache::{cache_key, MemoryOcrCache, OcrCache, RedisOcrCache};
+use crate::cache::{cache_key, cut_key, MemoryOcrCache, OcrCache, RedisOcrCache};
 use crate::error::OcrError;
 use crate::raster::{PageRasterizer, PdfiumRasterizer};
 
@@ -115,8 +115,12 @@ pub struct OcrReport {
     pub pages_skipped: u32,
     /// Pages that needed OCR but exceeded the page cap or daily budget.
     pub pages_capped: u32,
-    /// Pages whose recognition failed.
+    /// Pages whose recognition failed, or gave no text before it was cut.
     pub pages_failed: u32,
+    /// Of `pages_processed`, pages recognized now, in part or without any
+    /// text on them (not billed).
+    #[serde(skip)]
+    pub pages_unbilled: u32,
     /// 1-indexed pages that were OCR'd.
     pub pages: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -124,9 +128,12 @@ pub struct OcrReport {
 }
 
 impl OcrReport {
-    /// Pages to charge for: freshly recognized ones (cache hits are free).
+    /// Pages to charge for: freshly recognized ones (cache hits are free, and
+    /// so are blank pages and those not read to their end).
     pub fn billable_pages(&self) -> u32 {
-        self.pages_processed.saturating_sub(self.pages_cached)
+        self.pages_processed
+            .saturating_sub(self.pages_cached)
+            .saturating_sub(self.pages_unbilled)
     }
 
     /// OCR was not run on `parsed` (`warning` says why): every page stays
@@ -148,6 +155,9 @@ impl OcrReport {
         }
     }
 }
+
+/// How long a page the backend could not read to its end is not asked again.
+const CUT_PAGE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
 fn total_pages(parsed: &ParsedDocument) -> u32 {
     parsed.pages_processed.or(parsed.page_count).unwrap_or(1)
@@ -380,8 +390,22 @@ impl OcrEngine {
         let backend_name = backend.name().to_string();
         let mut recognized: Vec<(u32, String)> = Vec::new();
         let mut misses: Vec<(u32, Vec<u8>, String, String)> = Vec::new();
+        let mut cut: Vec<u32> = Vec::new();
+        let mut unread = 0u32;
         for (page, (image, media_type)) in planned.iter().copied().zip(images) {
             let key = cache_key(&backend_name, &image);
+            // First, as a version that does not know cut pages may have
+            // written one as whole.
+            if let Some(text) = self.cache.get(&cut_key(&key)).await {
+                if text.trim().is_empty() {
+                    unread += 1;
+                } else {
+                    report.pages_cached += 1;
+                    cut.push(page);
+                    recognized.push((page, text));
+                }
+                continue;
+            }
             match self.cache.get(&key).await {
                 Some(text) => {
                     report.pages_cached += 1;
@@ -414,12 +438,12 @@ impl OcrEngine {
             c.feature = "ocr".to_string();
             c
         });
-        let results: Vec<(u32, String, Result<String, OcrError>)> = stream::iter(misses)
+        let results: Vec<(u32, String, Result<PageText, OcrError>)> = stream::iter(misses)
             .map(|(page, image, media_type, key)| {
                 let backend = backend.clone();
                 let context = context.clone();
                 async move {
-                    let fut = async { backend.recognize(&image, &media_type).await };
+                    let fut = async { backend.recognize_page(&image, &media_type).await };
                     let result = match context {
                         Some(ctx) => AI_USAGE_CONTEXT.scope(ctx, fut).await,
                         None => fut.await,
@@ -435,9 +459,26 @@ impl OcrEngine {
         let mut last_error = None;
         for (page, key, result) in results {
             match result {
-                Ok(text) => {
-                    self.cache.put(&key, &text).await;
-                    recognized.push((page, text));
+                Ok(read) => {
+                    let blank = read.text.trim().is_empty();
+                    if !read.cut {
+                        self.cache.put(&key, &read.text).await;
+                    } else if !read.interrupted {
+                        let key = cut_key(&key);
+                        self.cache.put_for(&key, &read.text, CUT_PAGE_TTL).await;
+                    }
+                    // Its calls were answered: it keeps its budget.
+                    if read.cut && blank {
+                        unread += 1;
+                        continue;
+                    }
+                    if read.cut {
+                        cut.push(page);
+                    }
+                    if read.cut || blank {
+                        report.pages_unbilled += 1;
+                    }
+                    recognized.push((page, read.text));
                 }
                 Err(e) => {
                     debug!(page, error = %e, "OCR failed on page");
@@ -446,14 +487,27 @@ impl OcrEngine {
                 }
             }
         }
+        report.pages_failed = failed + unread;
+        let mut warnings: Vec<String> = report.warning.take().into_iter().collect();
         if failed > 0 {
             self.budget.release(account, failed).await;
-            report.pages_failed = failed;
-            report.warning = Some(format!(
+            warnings.push(format!(
                 "OCR failed on {failed} page(s): {}",
                 last_error.unwrap_or_default()
             ));
         }
+        if unread > 0 {
+            warnings.push(format!(
+                "OCR failed on {unread} page(s): the model answered without any text"
+            ));
+        }
+        if !cut.is_empty() {
+            warnings.push(format!(
+                "OCR incomplete on {} page(s): too dense for the model's output limit",
+                cut.len()
+            ));
+        }
+        report.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
 
         recognized.sort_by_key(|(page, _)| *page);
         report.pages_processed = recognized.len() as u32;
@@ -461,7 +515,7 @@ impl OcrEngine {
         report.pages_skipped = total_pages.saturating_sub(report.pages_processed);
         if !recognized.is_empty() {
             report.backend = Some(backend_name);
-            self.merge(bytes, parsed, &recognized).await;
+            self.merge(bytes, parsed, &recognized, &cut).await;
         }
         info!(
             mode = request.mode.as_str(),
@@ -498,9 +552,16 @@ impl OcrEngine {
     }
 
     /// Put recognized pages back in page order next to the natively
-    /// extracted ones.
-    async fn merge(&self, bytes: &[u8], parsed: &mut ParsedDocument, recognized: &[(u32, String)]) {
-        let ocr_pages: Vec<u32> = recognized.iter().map(|(p, _)| *p).collect();
+    /// extracted ones. A page in `cut` still needs OCR if it did.
+    async fn merge(
+        &self,
+        bytes: &[u8],
+        parsed: &mut ParsedDocument,
+        recognized: &[(u32, String)],
+        cut: &[u32],
+    ) {
+        let pages = recognized.iter().map(|(p, _)| *p);
+        let ocr_pages: Vec<u32> = pages.filter(|p| !cut.contains(p)).collect();
         if parsed.kind == DocumentKind::Pdf {
             let pdf = bytes.to_vec();
             let max = parsed.pages_processed;
@@ -916,5 +977,196 @@ mod tests {
         assert_eq!(report.pages_processed, 0);
         assert_eq!(report.billable_pages(), 0);
         assert_eq!(report.warning.as_deref(), Some("OCR skipped: no AI"));
+    }
+
+    /// An OpenAI-compatible provider that stops with `length` while asked
+    /// for less than `needed` tokens.
+    async fn provider_needing(needed: u64, full: &'static str) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let fits = body["max_completion_tokens"].as_u64().unwrap() >= needed;
+                let (content, reason) = if fits {
+                    (full, "stop")
+                } else {
+                    ("half", "length")
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "c", "object": "chat.completion", "created": 1, "model": "mock",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": reason
+                    }]
+                }))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_cut_transcription_is_asked_again_with_more_room() {
+        let provider = provider_needing(8_000, "the whole page").await;
+        let e = engine_with(Arc::new(VisionLlmOcr::new(client(&provider, "k"), "m")));
+        let mut doc = scanned_doc();
+        let report = e.apply(b"x", &mut doc, &request(OcrMode::Auto)).await;
+        assert!(doc.markdown.contains("the whole page"), "{}", doc.markdown);
+        assert!(!doc.markdown.contains("half"), "{}", doc.markdown);
+        assert!(!doc.needs_ocr());
+        assert_eq!(report.warning, None);
+        assert_eq!(report.billable_pages(), 2);
+        assert_eq!(provider.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_empty_second_answer_does_not_replace_the_text_already_read() {
+        for empty in ["", " \n", "```markdown\n```"] {
+            let provider = provider_needing(8_000, empty).await;
+            let e = engine_with_budget(&provider, 2);
+            for _ in 0..2 {
+                let mut doc = scanned_doc();
+                let report = e.apply(b"x", &mut doc, &request(OcrMode::Auto)).await;
+                assert!(doc.markdown.contains("half"), "{}", doc.markdown);
+                assert_eq!(doc.pages_needing_ocr, vec![2, 3]);
+                assert_eq!(report.billable_pages(), 0);
+                assert!(report.warning.unwrap().contains("OCR incomplete"));
+                assert_eq!(provider.received_requests().await.unwrap().len(), 4);
+            }
+            let key = cache_key("vision:openai/m", b"page-2");
+            assert_eq!(e.cache.get(&key).await, None);
+        }
+    }
+
+    fn engine_with_budget(provider: &wiremock::MockServer, budget: u64) -> OcrEngine {
+        OcrEngine::new(
+            Arc::new(FakeRaster),
+            Arc::new(VisionLlmOcr::new(client(provider, "k"), "m")),
+            Arc::new(MemoryOcrCache::new(100)),
+            Arc::new(MemoryOcrBudget::new(budget)),
+            OcrSettings::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_page_still_cut_is_kept_flagged_and_not_asked_again() {
+        let provider = provider_needing(u64::MAX, "").await;
+        let e = engine_with_budget(&provider, 2);
+        for run in 0..3 {
+            let mut doc = scanned_doc();
+            let report = e.apply(b"x", &mut doc, &request(OcrMode::Auto)).await;
+            assert!(doc.markdown.contains("half"), "{}", doc.markdown);
+            assert_eq!(doc.pages_needing_ocr, vec![2, 3]);
+            assert_eq!(report.pages, vec![2, 3]);
+            assert_eq!(report.pages_cached, if run == 0 { 0 } else { 2 });
+            assert_eq!((report.pages_capped, report.billable_pages()), (0, 0));
+            assert!(report
+                .warning
+                .unwrap()
+                .contains("OCR incomplete on 2 page(s)"));
+            assert_eq!(provider.received_requests().await.unwrap().len(), 4);
+        }
+        // The version that only knows whole pages finds none here.
+        let key = cache_key("vision:openai/m", b"page-2");
+        assert_eq!(e.cache.get(&key).await, None);
+        // What that version writes there does not make the page whole.
+        e.cache.put(&key, "half").await;
+        let mut doc = scanned_doc();
+        e.apply(b"x", &mut doc, &request(OcrMode::Auto)).await;
+        assert_eq!(doc.pages_needing_ocr, vec![2, 3]);
+    }
+
+    /// A provider whose every answer is `choices`, whatever is asked.
+    async fn provider_answering(choices: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "c", "object": "chat.completion", "created": 1, "model": "mock",
+                    "choices": choices
+                })),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_text_is_paid_once_and_keeps_its_budget() {
+        let cut = serde_json::json!([{
+            "index": 0,
+            "message": {"role": "assistant", "content": ""},
+            "finish_reason": "length"
+        }]);
+        for choices in [cut, serde_json::json!([])] {
+            let provider = provider_answering(choices).await;
+            let e = engine_with_budget(&provider, 3);
+            for _ in 0..3 {
+                let mut doc = scanned_doc();
+                doc.markdown = "native".into();
+                let report = e.apply(b"x", &mut doc, &request(OcrMode::Auto)).await;
+                assert_eq!((report.pages_processed, report.pages_failed), (0, 2));
+                assert_eq!((report.pages_capped, report.billable_pages()), (0, 0));
+                assert!(report.warning.unwrap().contains("without any text"));
+                assert_eq!(doc.pages_needing_ocr, vec![2, 3]);
+                assert_eq!(doc.markdown, "native");
+                assert_eq!(provider.received_requests().await.unwrap().len(), 4);
+            }
+            assert_eq!(e.budget.reserve("acct", 5).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_cut_by_an_error_is_asked_again_within_the_budget() {
+        let provider = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                if body["max_completion_tokens"].as_u64().unwrap() > 4096 {
+                    return wiremock::ResponseTemplate::new(400).set_body_json(
+                        serde_json::json!({"error": {"message": "too many", "type": "invalid"}}),
+                    );
+                }
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "c", "object": "chat.completion", "created": 1, "model": "mock",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "half"},
+                        "finish_reason": "length"
+                    }]
+                }))
+            })
+            .mount(&provider)
+            .await;
+        let e = engine_with_budget(&provider, 3);
+        let first = e
+            .apply(b"x", &mut scanned_doc(), &request(OcrMode::Auto))
+            .await;
+        assert_eq!((first.pages_processed, first.pages_capped), (2, 0));
+        let second = e
+            .apply(b"x", &mut scanned_doc(), &request(OcrMode::Auto))
+            .await;
+        assert_eq!((second.pages_processed, second.pages_capped), (1, 1));
+        let warning = second.warning.unwrap();
+        assert!(
+            warning.contains("budget") && warning.contains("incomplete"),
+            "{warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blank_page_is_read_once_and_not_billed() {
+        let provider = vision_provider("").await;
+        let e = engine_with_budget(&provider, 2);
+        for run in 0..3 {
+            let mut doc = scanned_doc();
+            let report = e.apply(b"x", &mut doc, &request(OcrMode::Auto)).await;
+            assert_eq!(report.pages_cached, if run == 0 { 0 } else { 2 });
+            assert_eq!((report.pages_capped, report.billable_pages()), (0, 0));
+            assert_eq!(report.warning, None);
+            assert!(!doc.needs_ocr());
+            assert_eq!(provider.received_requests().await.unwrap().len(), 2);
+        }
     }
 }

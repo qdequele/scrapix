@@ -207,17 +207,9 @@ async fn actions_run_before_extraction() {
     assert!(resp.markdown.unwrap().contains("Added by click"));
     let actions = resp.actions.expect("actions result");
     assert_eq!(
-        actions.javascript_returns,
-        vec![
-            serde_json::json!(1),
-            serde_json::json!({"title": "Actions"})
-        ]
+        serde_json::to_string(&actions).unwrap(),
+        r#"{"javascript_returns":[1,{"title":"Actions"}]}"#
     );
-    let json = serde_json::to_value(ScrapeActionsResult {
-        javascript_returns: vec![serde_json::json!(1)],
-    })
-    .unwrap();
-    assert_eq!(json, serde_json::json!({"javascript_returns": [1]}));
 }
 
 /// A failing action is a structured `action_error` (422) naming the action,
@@ -482,10 +474,11 @@ async fn browser_path_mobile_cookies_and_stealth() {
         html.contains("Android") && !html.contains("Headless"),
         "{html}"
     );
-    let fp = &resp.actions.unwrap().javascript_returns[0];
+    let returned = resp.actions.unwrap().javascript_returns;
+    let fp: serde_json::Value = serde_json::from_str(returned[0].get()).unwrap();
     assert_eq!(
         fp,
-        &serde_json::json!({"webdriver": "undefined", "narrow": true, "width": 412})
+        serde_json::json!({"webdriver": "undefined", "narrow": true, "width": 412})
     );
 
     let resp = perform_scrape(
@@ -611,4 +604,44 @@ async fn browser_map_is_guarded_and_isolated() {
         assert!(request.headers.get("cookie").is_none(), "{request:?}");
     }
     // Dropping the server verifies `.expect(0)`.
+}
+
+/// The browser's own limit (20 s here) ends a render before a longer
+/// `timeout_ms`: the error does not claim that one was reached.
+#[tokio::test]
+async fn a_render_timeout_names_the_limit_it_hit() {
+    let Some(state) = browser_state().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    Mock::given(path("/never.js"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .mount(&server)
+        .await;
+    let page = "<html><body>x<script src='/never.js'></script></body></html>";
+    let url = serve(&server, "/slow", page).await;
+    for (timeout_ms, own) in [(500, true), (50_000, false)] {
+        let request = request(serde_json::json!({
+            "url": url.as_str(), "render_js": true, "timeout_ms": timeout_ms
+        }));
+        let error = perform_scrape(&state, &None, &request)
+            .await
+            .expect_err("never loads");
+        assert_eq!(error.code, "timeout");
+        assert_eq!(
+            error.error.contains(&format!("{timeout_ms} ms")),
+            own,
+            "{}",
+            error.error
+        );
+    }
+}
+
+#[tokio::test]
+async fn health_reports_a_running_browser() {
+    let Some(state) = browser_state().await else {
+        return;
+    };
+    let Json(health) = health_services(State(state)).await;
+    assert!(health.browser_available);
 }

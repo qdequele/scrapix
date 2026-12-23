@@ -5446,6 +5446,7 @@ dependencies = [
  "scrapix-crawler",
  "scrapix-extractor",
  "scrapix-lab",
+ "scrapix-lifecycle",
  "scrapix-ocr",
  "scrapix-parser",
  "scrapix-queue",
@@ -5458,7 +5459,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
- "tokio-stream",
+ "tokio-tungstenite",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -5496,6 +5497,7 @@ name = "scrapix-cli"
 version = "0.7.1"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "clap",
  "clap_complete",
@@ -5513,12 +5515,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tabled",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
  "url",
  "urlencoding",
+ "wiremock",
 ]
 
 [[package]]
@@ -5550,6 +5554,7 @@ dependencies = [
  "chromiumoxide",
  "chrono",
  "dashmap",
+ "encoding_rs",
  "fantoccini",
  "flate2",
  "futures",

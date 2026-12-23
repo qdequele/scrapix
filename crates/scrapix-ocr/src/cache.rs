@@ -3,7 +3,7 @@
 //! twice.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -17,17 +17,30 @@ pub fn cache_key(backend: &str, image: &[u8]) -> String {
     format!("{}:{}", backend, hex::encode(digest))
 }
 
+/// Where the text of a page read only in part is kept. The key of a page only
+/// ever holds the whole of it: any version reads its value as such.
+pub fn cut_key(key: &str) -> String {
+    format!("{key}:cut")
+}
+
 /// Stores recognized page text.
 #[async_trait]
 pub trait OcrCache: Send + Sync {
     async fn get(&self, key: &str) -> Option<String>;
     async fn put(&self, key: &str, text: &str);
+    /// [`Self::put`], kept for `ttl` at most.
+    async fn put_for(&self, key: &str, text: &str, ttl: Duration);
 }
 
 /// In-process LRU-ish cache (bounded by entry count; oldest insert evicted).
 pub struct MemoryOcrCache {
     capacity: usize,
-    inner: Mutex<(HashMap<String, String>, VecDeque<String>)>,
+    inner: Mutex<(HashMap<String, MemoryEntry>, VecDeque<String>)>,
+}
+
+struct MemoryEntry {
+    text: String,
+    expires: Option<Instant>,
 }
 
 impl MemoryOcrCache {
@@ -37,18 +50,15 @@ impl MemoryOcrCache {
             inner: Mutex::new((HashMap::new(), VecDeque::new())),
         }
     }
-}
 
-#[async_trait]
-impl OcrCache for MemoryOcrCache {
-    async fn get(&self, key: &str) -> Option<String> {
-        self.inner.lock().0.get(key).cloned()
-    }
-
-    async fn put(&self, key: &str, text: &str) {
+    fn insert(&self, key: &str, text: &str, expires: Option<Instant>) {
+        let entry = MemoryEntry {
+            text: text.to_string(),
+            expires,
+        };
         let mut guard = self.inner.lock();
         let (map, order) = &mut *guard;
-        if map.insert(key.to_string(), text.to_string()).is_none() {
+        if map.insert(key.to_string(), entry).is_none() {
             order.push_back(key.to_string());
             while order.len() > self.capacity {
                 if let Some(old) = order.pop_front() {
@@ -56,6 +66,24 @@ impl OcrCache for MemoryOcrCache {
                 }
             }
         }
+    }
+}
+
+#[async_trait]
+impl OcrCache for MemoryOcrCache {
+    async fn get(&self, key: &str) -> Option<String> {
+        let guard = self.inner.lock();
+        let entry = guard.0.get(key)?;
+        let expired = entry.expires.is_some_and(|at| at <= Instant::now());
+        (!expired).then(|| entry.text.clone())
+    }
+
+    async fn put(&self, key: &str, text: &str) {
+        self.insert(key, text, None);
+    }
+
+    async fn put_for(&self, key: &str, text: &str, ttl: Duration) {
+        self.insert(key, text, Instant::now().checked_add(ttl));
     }
 }
 
@@ -105,12 +133,16 @@ impl OcrCache for RedisOcrCache {
     }
 
     async fn put(&self, key: &str, text: &str) {
+        self.put_for(key, text, self.ttl).await;
+    }
+
+    async fn put_for(&self, key: &str, text: &str, ttl: Duration) {
         let mut conn = self.conn.clone();
         if let Err(e) = redis::cmd("SET")
             .arg(self.key(key))
             .arg(text)
             .arg("EX")
-            .arg(self.ttl.as_secs().max(1))
+            .arg(ttl.min(self.ttl).as_secs().max(1))
             .query_async::<()>(&mut conn)
             .await
         {
@@ -132,6 +164,17 @@ mod tests {
         cache.put("c", "3").await;
         assert_eq!(cache.get("a").await, None, "oldest evicted");
         assert_eq!(cache.get("c").await.as_deref(), Some("3"));
+    }
+
+    #[tokio::test]
+    async fn an_entry_kept_for_a_time_expires() {
+        let cache = MemoryOcrCache::new(2);
+        cache.put_for("a", "1", Duration::from_secs(60)).await;
+        assert_eq!(cache.get("a").await.as_deref(), Some("1"));
+        cache.put_for("a", "1", Duration::ZERO).await;
+        assert_eq!(cache.get("a").await, None);
+        cache.put("a", "2").await;
+        assert_eq!(cache.get("a").await.as_deref(), Some("2"));
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use tabled::Tabled;
 
@@ -67,6 +69,9 @@ pub struct JobStatusResponse {
     pub error_message: Option<String>,
     pub crawl_rate: f64,
     pub eta_seconds: Option<u64>,
+    /// Job-level warnings raised while the job ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Tabled)]
@@ -88,11 +93,7 @@ pub struct JobRow {
 impl From<JobStatusResponse> for JobRow {
     fn from(job: JobStatusResponse) -> Self {
         Self {
-            job_id: if job.job_id.len() > 8 {
-                format!("{}...", &job.job_id[..8])
-            } else {
-                job.job_id
-            },
+            job_id: crate::output::truncate(&job.job_id, 8),
             status: job.status,
             index_uid: job.index_uid,
             pages_crawled: job.pages_crawled,
@@ -109,16 +110,18 @@ impl From<JobStatusResponse> for JobRow {
 #[derive(Debug, Serialize)]
 pub struct ScrapeRequest {
     pub url: String,
+    pub formats: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>,
+    pub only_main_content: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub selector: Option<String>,
+    pub render_js: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub js_render: Option<bool>,
+    pub timeout_ms: Option<u64>,
+    /// Field name -> CSS selector
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extract: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ai_options: Option<ScrapeAiOptions>,
+    pub ai: Option<ScrapeAiOptions>,
 }
 
 #[derive(Debug, Serialize)]
@@ -126,16 +129,16 @@ pub struct ScrapeAiOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub extraction_prompt: Option<String>,
+    pub extract: Option<ScrapeAiExtract>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
+pub struct ScrapeAiExtract {
+    pub prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ScrapeResponse {
-    pub url: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
     #[serde(default)]
@@ -149,11 +152,19 @@ pub struct ScrapeResponse {
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
     #[serde(default)]
-    pub ai_summary: Option<String>,
+    pub extract: Option<serde_json::Value>,
     #[serde(default)]
-    pub ai_extraction: Option<serde_json::Value>,
+    pub ai: Option<ScrapeAiResult>,
     #[serde(default)]
-    pub status_code: Option<u16>,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScrapeAiResult {
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub extract: Option<serde_json::Value>,
 }
 
 // ============================================================================
@@ -170,25 +181,24 @@ pub struct MapRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_sitemap: Option<bool>,
+    pub sitemap: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_metadata: Option<bool>,
+    pub get_title: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub get_description: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 pub struct MapResponse {
-    pub url: String,
     pub links: Vec<MapLink>,
     pub total: usize,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 pub struct MapLink {
     pub url: String,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
 }
 
 // ============================================================================

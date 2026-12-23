@@ -65,6 +65,7 @@ with X-Account-Id); a session without X-Project-Id is 400 project_required.";
         // Job management
         crate::list_jobs,
         crate::job_status,
+        crate::get_job_events_history,
         crate::results::job_results,
         crate::cancel_job,
         crate::pause_job,
@@ -138,6 +139,8 @@ with X-Account-Id); a session without X-Project-Id is 400 project_required.";
         crate::BulkCrawlResponse,
         crate::BulkCrawlError,
         crate::JobStatusResponse,
+        crate::JobEventsHistoryResponse,
+        crate::PageEventRow,
         crate::results::JobResultsResponse,
         crate::results::JobResultItem,
         crate::results::JobResultError,

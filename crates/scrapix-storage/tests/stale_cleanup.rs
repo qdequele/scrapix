@@ -410,3 +410,83 @@ async fn failed_document_tasks_are_unknown_when_the_tasks_cannot_be_read() {
             .is_none()
     );
 }
+
+/// Another crawl keeps writing to the index: the cleanup waits for the tasks
+/// queued when it starts, not for those sent since.
+#[tokio::test]
+async fn the_cleanup_does_not_wait_for_the_tasks_of_later_writers() {
+    let ms = MockServer::start().await;
+    let asked = AtomicUsize::new(0);
+    Mock::given(method("GET"))
+        .and(path("/tasks"))
+        .respond_with(move |req: &Request| {
+            // Task 10 ends after two reads; a newer one is always queued.
+            let reads = asked.fetch_add(1, Ordering::SeqCst) as u32;
+            let mut pending = vec![11 + reads];
+            if reads < 2 {
+                pending.push(10);
+            }
+            if reads == 0 {
+                pending.retain(|uid| *uid == 10);
+            }
+            let from = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "from")
+                .and_then(|(_, v)| v.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            let results: Vec<_> = pending
+                .into_iter()
+                .filter(|uid| *uid <= from)
+                .map(|uid| {
+                    serde_json::json!({
+                        "uid": uid, "indexUid": INDEX, "status": "enqueued",
+                        "type": "documentAdditionOrUpdate",
+                        "details": {"receivedDocuments": 1, "indexedDocuments": null},
+                        "canceledBy": null, "error": null, "duration": null,
+                        "enqueuedAt": "2026-01-01T00:00:00Z",
+                        "startedAt": null, "finishedAt": null})
+                })
+                .collect();
+            let total = results.len();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": results, "total": total, "limit": 20, "from": null, "next": null}))
+        })
+        .with_priority(1)
+        .mount(&ms)
+        .await;
+    mount(
+        &ms,
+        serde_json::json!(["_crawl_job_id", "_crawl_scope"]),
+        serde_json::json!([]),
+    )
+    .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        MeilisearchStorage::prepare_stale_cleanup(&ms.uri(), None, INDEX),
+    )
+    .await
+    .expect("the job's own tasks are done")
+    .unwrap();
+}
+
+/// Tasks that never end leave the documents of earlier runs alone.
+#[tokio::test(start_paused = true)]
+async fn the_cleanup_gives_up_on_an_index_that_does_not_settle() {
+    let ms = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tasks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "uid": 2, "indexUid": INDEX, "status": "enqueued",
+                "type": "documentAdditionOrUpdate",
+                "details": {"receivedDocuments": 1, "indexedDocuments": null},
+                "canceledBy": null, "error": null, "duration": null,
+                "enqueuedAt": "2026-01-01T00:00:00Z",
+                "startedAt": null, "finishedAt": null}],
+            "total": 1, "limit": 1, "from": 2, "next": null})))
+        .mount(&ms)
+        .await;
+    let settled = MeilisearchStorage::prepare_stale_cleanup(&ms.uri(), None, INDEX).await;
+    assert!(!settled.unwrap());
+}

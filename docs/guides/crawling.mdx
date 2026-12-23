@@ -51,8 +51,8 @@ curl -N http://localhost:8080/job/{job_id}/events
 ### CLI
 
 ```bash
-scrapix status {job_id} --watch
-scrapix events {job_id}
+scrapix job {job_id} --watch
+scrapix job {job_id} --events
 ```
 
 ## URL Patterns
@@ -147,7 +147,14 @@ Respect target sites by controlling crawl speed:
   A slower site gets a longer delay, and 429s, `Retry-After` and error
   streaks back off. A job's `rate_limit` and robots.txt `Crawl-delay` can
   only raise the delay, never lower it.
+
+  Jobs crawling the same site share this pace. What a job receives through
+  its own `proxy` (429s, `Retry-After`, errors) slows that job only.
 </Note>
+
+`robots.txt` rules are those of the group naming `Scrapix` (the first word of
+the crawler's `USER_AGENT`), or of `User-agent: *` when no group does. They
+apply to query strings too.
 
 ## JavaScript Rendering
 
@@ -169,6 +176,9 @@ For SPAs and JavaScript-heavy pages, use the browser crawler:
   Browser rendering requires a Chromium binary and is significantly slower than HTTP crawling. Use it only when needed. On the Pro and Enterprise billing tiers.
 </Note>
 
+The job's `headers` go to the page's own host and to the job's `allowed_domains`, for
+the page and what it loads from them. Third-party hosts never receive them.
+
 ## Meilisearch Settings
 
 Configure how documents are indexed:
@@ -189,15 +199,16 @@ Configure how documents are indexed:
 }
 ```
 
-## Atomic Index Replacement
+## Replacing an Index
 
-Re-index a site with zero downtime using `replace_index`:
+Re-index a site and remove the pages that no longer exist with
+`"index_strategy": "replace"`:
 
 ```json
 {
   "start_urls": ["https://docs.example.com"],
   "index_uid": "production-docs",
-  "replace_index": true,
+  "index_strategy": "replace",
   "meilisearch": {
     "url": "http://localhost:7700",
     "api_key": "masterKey"
@@ -210,6 +221,13 @@ How it works:
 2. On completion, checks that the new documents are there, then deletes the documents of an earlier run whose pages no longer exist
 3. Keeps the documents of pages it could not fetch or find for sure this time, and says so in the job's `warnings`
 4. On failure or cancellation, deletes nothing
+
+The index stays searchable the whole time, but it is not swapped: new and old
+documents are served together while the crawl runs, the job's Meilisearch
+`settings` apply to the live index as soon as it starts writing, and a failed
+or cancelled crawl leaves what it already wrote. If you need all or nothing,
+crawl into another `index_uid`, then swap the two indexes yourself with
+Meilisearch's `POST /swap-indexes`.
 
 This is ideal for scheduled re-crawls where you want to replace stale content.
 
@@ -345,7 +363,7 @@ Get notified about crawl events:
 }
 ```
 
-Deliveries carry `X-Scrapix-Event` and `X-Scrapix-Delivery` (stable across
+A job can have at most 50 webhooks. Deliveries carry `X-Scrapix-Event` and `X-Scrapix-Delivery` (stable across
 retries — dedupe on it) headers, retry up to 3 times total (1s then 5s
 backoff) on a network error or 5xx, and treat any 4xx as terminal. See
 [Crawl Configs](/configuration/crawl-configs#webhooks) for the full auth and
@@ -382,6 +400,6 @@ Saved configs with cron scheduling are a hosted-platform feature — see
 1. **Start small** — Test with `max_depth: 2` and `max_pages: 50` before scaling up
 2. **Use URL patterns** — Exclude non-content pages (login, admin, RSS feeds)
 3. **Respect rate limits** — Set `requests_per_second` to avoid overloading target sites
-4. **Use `replace_index`** — For production re-crawls, removes the pages that no longer exist
+4. **Use `"index_strategy": "replace"`** — For production re-crawls, removes the pages that no longer exist
 5. **Enable block splitting** — For documentation sites, creates better search results by matching on section-level content
 6. **Monitor with SSE** — Stream events to catch errors early instead of waiting for completion

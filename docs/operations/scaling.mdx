@@ -59,7 +59,7 @@ export BATCH_TIMEOUT_SECS=2
 
 ## Distributed Mode Scaling
 
-In distributed mode, each service scales independently.
+In distributed mode, each service scales independently, except the API.
 
 ### Which Service to Scale?
 
@@ -68,17 +68,21 @@ In distributed mode, each service scales independently.
 | Crawling too slow | Low `scrapix_crawler_fetches_total` rate | Add crawler workers |
 | Indexing backlog | Growing `scrapix.pages.raw` consumer lag | Add content workers |
 | URL dispatch slow | Growing `scrapix.urls.frontier` lag | Add frontier instances |
-| API overloaded | High latency on `/crawl` endpoint | Add API replicas |
+| API overloaded | High latency on `/crawl` endpoint | Give the API more CPU and memory (it runs as one instance) |
+
+<Warning>
+The API is a single instance: it keeps the running jobs and their accounting in memory. A second instance takes part of their events, and those jobs never complete. Run one, and stop the old one before starting the new one when you upgrade. The other services scale out.
+</Warning>
 
 ### Horizontal Pod Autoscaling (Kubernetes)
 
-The production overlay includes HPA for all worker types:
+The production overlay includes HPA for the frontier and the workers:
 
 ```yaml
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: scrapix-crawler-hpa
+  name: scrapix-worker-crawler-hpa
 spec:
   scaleTargetRef:
     apiVersion: apps/v1

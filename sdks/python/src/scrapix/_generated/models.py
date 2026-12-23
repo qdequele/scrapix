@@ -2876,7 +2876,7 @@ class CrawlConfig(BaseModel):
     """
     Indexing strategy: how documents are written to the target index.
     - `update`: add/update documents in the existing index (default)
-    - `replace`: index into a temporary index, then atomically swap on completion
+    - `replace`: same, then delete the documents of an earlier run whose pages are gone, on completion
 
     Also accepts the legacy field name `replace_index` (bool) for backward compatibility.
     """

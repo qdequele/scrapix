@@ -1,7 +1,8 @@
 //! Pages whose documents Meilisearch accepted, shared by the two sides of an
 //! incremental crawl: the content worker records a page here once Meilisearch
-//! accepted all of its documents, and the crawler answers a page from its
-//! history only when that record is there.
+//! accepted all of its documents (for a page split into sections, once its old
+//! sections are gone too, see [`FollowUp`](crate::FollowUp)), and the crawler
+//! answers a page from its history only when that record is there.
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -2,6 +2,7 @@
 //! engine's own database, in both modes (never the Lab's database).
 
 use scrapix_core::JobState;
+use serde_json::value::RawValue;
 use tracing::{debug, warn};
 
 use super::{status_to_str, str_to_status, JobStore, StoreError};
@@ -351,47 +352,36 @@ impl JobStore for PgJobStore {
     // ========================================================================
 
     /// Load active (pending/running/paused) jobs for startup recovery.
-    async fn load_active_jobs(&self) -> Vec<JobState> {
+    async fn load_active_jobs(&self) -> Result<Vec<JobState>, StoreError> {
         let rows = sqlx::query(
             "SELECT * FROM jobs WHERE status IN ('pending', 'running', 'paused') ORDER BY created_at",
         )
         .fetch_all(&self.pool)
-        .await;
-
-        match rows {
-            Ok(rows) => rows.iter().map(row_to_job_state).collect(),
-            Err(e) => {
-                warn!(error = %e, "Failed to load active jobs from Postgres");
-                Vec::new()
-            }
-        }
+        .await
+        .map_err(store_err)?;
+        Ok(rows.iter().map(row_to_job_state).collect())
     }
 
     /// Load the persisted work-accounting snapshots of running/paused jobs for
-    /// startup recovery. Returns an empty list (logged) if the query fails, e.g.
-    /// when the `accounting` column does not exist yet.
-    async fn load_active_job_accounting(&self) -> Vec<(String, serde_json::Value)> {
+    /// startup recovery.
+    async fn load_active_job_accounting(
+        &self,
+    ) -> Result<Vec<(String, serde_json::Value)>, StoreError> {
         use sqlx::Row;
         let rows = sqlx::query(
             "SELECT job_id, accounting FROM jobs WHERE status IN ('running', 'paused')",
         )
         .fetch_all(&self.pool)
-        .await;
-
-        match rows {
-            Ok(rows) => rows
-                .iter()
-                .filter_map(|row| {
-                    let id: String = row.try_get("job_id").ok()?;
-                    let acc: serde_json::Value = row.try_get("accounting").ok()?;
-                    Some((id, acc))
-                })
-                .collect(),
-            Err(e) => {
-                warn!(error = %e, "Failed to load job accounting from Postgres");
-                Vec::new()
-            }
-        }
+        .await
+        .map_err(store_err)?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let id: String = row.try_get("job_id").ok()?;
+                let acc: serde_json::Value = row.try_get("accounting").ok()?;
+                Some((id, acc))
+            })
+            .collect())
     }
 
     /// Look up a single job by ID (fallback when not in the in-memory map),
@@ -495,7 +485,7 @@ impl JobStore for PgJobStore {
         seq: u64,
         url: &str,
         success: bool,
-        payload: &serde_json::Value,
+        payload: &RawValue,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO job_results (job_id, seq, kind, url, success, payload) \
@@ -505,7 +495,7 @@ impl JobStore for PgJobStore {
         .bind(seq as i32)
         .bind(url)
         .bind(success)
-        .bind(payload)
+        .bind(sqlx::types::Json(payload))
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -548,7 +538,7 @@ impl JobStore for PgJobStore {
         job_id: &str,
         after: u64,
         limit: usize,
-    ) -> Result<(Vec<(u64, serde_json::Value)>, u64), StoreError> {
+    ) -> Result<(Vec<(u64, Box<RawValue>)>, u64), StoreError> {
         use sqlx::Row as _;
         let rows = sqlx::query(
             "SELECT seq, payload FROM job_results \
@@ -572,7 +562,7 @@ impl JobStore for PgJobStore {
             .map(|row| {
                 (
                     row.get::<i32, _>("seq") as u64,
-                    row.get::<serde_json::Value, _>("payload"),
+                    row.get::<sqlx::types::Json<Box<RawValue>>, _>("payload").0,
                 )
             })
             .collect();
@@ -632,7 +622,7 @@ pub(crate) async fn test_store() -> Option<std::sync::Arc<dyn JobStore>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{test_empty_pg_pool, test_pg_store, PgJobStore};
+    use super::{test_empty_pg_pool, test_pg_store, JobStore as _, PgJobStore};
 
     #[test]
     fn schema_missing_sqlstates() {
@@ -640,6 +630,30 @@ mod tests {
         assert!(super::is_schema_missing_sqlstate(Some("42P01")));
         assert!(!super::is_schema_missing_sqlstate(Some("08006")));
         assert!(!super::is_schema_missing_sqlstate(None));
+    }
+
+    #[tokio::test]
+    async fn a_failed_recovery_read_is_an_error_not_an_empty_list() {
+        let Some(pg) = test_pg_store().await else {
+            eprintln!("skipped: postgres backend unavailable");
+            return;
+        };
+        assert!(pg.load_active_jobs().await.unwrap().is_empty());
+        pg.pool.close().await;
+        assert!(pg.load_active_jobs().await.is_err());
+        assert!(pg.load_active_job_accounting().await.is_err());
+    }
+
+    /// Why a crawl config with a NUL is refused with a 400.
+    #[tokio::test]
+    async fn a_nul_in_the_config_cannot_be_stored() {
+        let Some(pg) = test_pg_store().await else {
+            eprintln!("skipped: postgres backend unavailable");
+            return;
+        };
+        let mut job = scrapix_core::JobState::new("nul", "idx");
+        job.config = Some(serde_json::json!({"source": "x\u{0}"}));
+        assert!(pg.insert_job(&job).await.is_err());
     }
 
     #[tokio::test]

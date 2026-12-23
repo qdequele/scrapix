@@ -129,7 +129,7 @@ curl "http://localhost:8080/analytics/v0/pipes/error_distribution.json?hours=24"
 The analytics pipes (`hourly_stats`, `daily_stats`, `top_domains`,
 `domain_stats`, `kpis`, `job_stats`, `account_usage`, `api_key_usage`) read
 the `request_events` table, one row per API call and one row per finished
-crawl. Their request, success and failure numbers count **pages**:
+crawl that fetched pages (completed, failed or cancelled). Their request, success and failure numbers count **pages**:
 
 - A row counts `pages_fetched` pages (1 for a scrape; every page fetch of a
   crawl, crawled or failed).

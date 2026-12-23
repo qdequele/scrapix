@@ -37,13 +37,13 @@ The Kubernetes deployment runs Scrapix in **distributed mode** with all infrastr
 ```
 scrapix namespace
 ├── Deployments
-│   ├── scrapix-api (1-10 replicas)
+│   ├── scrapix-api (1 replica)
 │   ├── scrapix-frontier (1-5 replicas)
 │   ├── scrapix-worker-crawler (1-20 replicas)
 │   ├── scrapix-worker-content (1-10 replicas)
 │   └── dragonfly (1 replica)
 ├── StatefulSets
-│   ├── redpanda (1-3 replicas)
+│   ├── redpanda (1 replica)
 │   ├── meilisearch (1 replica)
 │   ├── postgres (1 replica)
 │   └── clickhouse (1 replica)
@@ -78,23 +78,52 @@ Scaled resources with HPA and PDBs:
 
 | Service | Replicas | CPU Req/Limit | Memory Req/Limit |
 |---------|----------|--------------|-----------------|
-| API | 2-10 | 250m / 1000m | 256Mi / 1Gi |
+| API | 1 | 250m / 1000m | 256Mi / 1Gi |
 | Frontier | 1-5 | 250m / 1000m | 512Mi / 2Gi |
 | Crawler | 2-20 | 250m / 1000m | 256Mi / 1Gi |
 | Content | 2-10 | 250m / 1000m | 256Mi / 1Gi |
-| Redpanda | 3 | 1000m / 4000m | 2Gi / 8Gi |
+| Redpanda | 1 | 1000m / 4000m | 2Gi / 8Gi |
 | Meilisearch | 1 | 500m / 2000m | 1Gi / 4Gi |
 
 **Horizontal Pod Autoscalers:**
 
 | Service | Min | Max | CPU Target | Memory Target |
 |---------|-----|-----|-----------|--------------|
-| API | 2 | 10 | 70% | 80% |
 | Crawler | 2 | 20 | 70% | — |
 | Content | 2 | 10 | 70% | — |
 | Frontier | 1 | 5 | — | 80% |
 
-**Pod Disruption Budgets:** `minAvailable: 1` for API, crawler, content, redpanda, meilisearch.
+**Pod Disruption Budgets:** `minAvailable: 1` for crawler, content, meilisearch
+(and postgres on Scaleway). Meilisearch and Postgres are single pods: draining
+their node waits until you delete their budget.
+
+**Single instances.** The API keeps the running jobs in memory, so it runs as
+one replica with the `Recreate` strategy: it is unavailable during a
+rollout, for up to 90 seconds while it stops, and recovers the running jobs from its database. Do not
+scale it out. The manifests' Redpanda is a single broker too: more replicas of
+this StatefulSet would not form one cluster. For a replicated broker, use the
+Redpanda Helm chart or a managed Kafka, and point `KAFKA_BROKERS` at it.
+
+**Upgrading.** Before applying the manifests of a new version, with any
+overlay, delete the job that creates the topics: Kubernetes refuses to change a
+job, and `kubectl apply` fails on it. It is created again, and adds the missing
+topics.
+
+```bash
+kubectl -n scrapix delete job/init-kafka-topics --ignore-not-found
+```
+
+<Warning>
+Upgrading a cluster that ran several API or Redpanda replicas: let the running
+jobs finish or cancel them first, then delete what `kubectl apply` does not
+remove, or the API is scaled out again and node drains stay blocked.
+
+```bash
+kubectl -n scrapix delete hpa/scrapix-api-hpa pdb/scrapix-api-pdb pdb/redpanda-pdb --ignore-not-found
+```
+
+Only the first Redpanda pod is kept.
+</Warning>
 
 ```bash
 kubectl apply -k deploy/kubernetes/overlays/prod

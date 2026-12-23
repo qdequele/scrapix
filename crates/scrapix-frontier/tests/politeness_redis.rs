@@ -82,6 +82,8 @@ fn report<'a>(
         robots_checked: false,
         retry_until_ms: None,
         fetch_ms: None,
+        proxied: false,
+        rendered: false,
     }
 }
 
@@ -472,12 +474,24 @@ impl Parity {
 
     /// Ask both stores for `want` slots on `domain` at `at_ms`.
     async fn pass(&mut self, domain: &str, limits: JobLimits, at_ms: u64, want: usize) -> Grants {
+        self.pass_as("j", domain, limits, at_ms, want).await
+    }
+
+    /// [`Self::pass`] for a given job.
+    async fn pass_as(
+        &mut self,
+        job_id: &str,
+        domain: &str,
+        limits: JobLimits,
+        at_ms: u64,
+        want: usize,
+    ) -> Grants {
         let tokens: Vec<String> = (0..want)
             .map(|i| format!("t{}", self.next_token + i))
             .collect();
         let req = SlotsRequest {
             domain,
-            job_id: "j",
+            job_id,
             tokens: &tokens,
             limits,
         };
@@ -1055,5 +1069,67 @@ async fn explicit_delays_are_strict_like_the_memory_store() {
         }
     );
     assert_eq!(p.pass("low.test", job(50), 10_050, 50).await.granted, 1);
+    cleanup(&url, &prefix).await;
+}
+
+/// Two jobs on one domain, one of them through its own proxies: what those
+/// receive backs that job off alone, identically in both stores.
+#[tokio::test]
+async fn proxied_refusals_match_the_memory_store() {
+    let Some(url) = redis_url() else { return };
+    let prefix = format!("test-pol-{}", uuid::Uuid::new_v4());
+    let c = PolitenessConfig {
+        default_delay_ms: 100,
+        min_delay_ms: 25,
+        concurrent_per_domain: 4,
+        ..Default::default()
+    };
+    let mut p = Parity::new(&url, &prefix, c).await;
+    let l = JobLimits::default();
+    let mut slots: Vec<(&str, String, u64)> = Vec::new();
+    let mut granted = [0usize; 2];
+    let signals = [
+        FetchSignal::RateLimited,
+        FetchSignal::Success,
+        FetchSignal::Error,
+        FetchSignal::Error,
+        FetchSignal::Error,
+        FetchSignal::NoRequest,
+        FetchSignal::Success,
+    ];
+    let mut reported = 0;
+    for at in (0..30_000).step_by(20) {
+        for (i, job) in ["proxied", "direct"].into_iter().enumerate() {
+            let first = p.next_token;
+            let g = p.pass_as(job, "x.test", l, at, 2).await;
+            granted[i] += g.granted;
+            slots.extend((0..g.granted).map(|n| (job, format!("t{}", first + n), at)));
+        }
+        // Every fetch takes 60 ms.
+        let (done, held): (Vec<_>, Vec<_>) = slots
+            .into_iter()
+            .partition(|(_, _, since)| since + 60 <= at);
+        slots = held;
+        for (job, token, _) in done {
+            let proxied = job == "proxied";
+            let signal = if proxied {
+                reported += 1;
+                signals[reported % signals.len()]
+            } else {
+                FetchSignal::Success
+            };
+            let retry_until_ms = (proxied && reported == 9).then(|| p.start_ms + at as i64 + 5_000);
+            let r = FetchReport {
+                fetch_ms: Some(if proxied { 9_000 } else { 200 }),
+                proxied,
+                rendered: !proxied && at % 40 == 0,
+                retry_until_ms,
+                ..report("x.test", job, &token, signal)
+            };
+            p.report(r, at).await;
+        }
+    }
+    assert!(granted[0] > 20, "{granted:?}");
+    assert!(granted[1] > 4 * granted[0], "{granted:?}");
     cleanup(&url, &prefix).await;
 }

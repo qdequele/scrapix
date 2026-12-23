@@ -3,6 +3,7 @@ use colored::Colorize;
 
 use crate::client::ApiClient;
 use crate::config::{AuthCredential, CliConfig};
+use crate::error::CodedError;
 use crate::output::{print_error, print_info, print_json, print_success};
 use crate::types::{BillingResponse, HealthResponse, WhoamiResponse};
 
@@ -22,7 +23,7 @@ pub async fn handle_login(api_url: &str) -> Result<()> {
 
     let api_key = api_key.trim().to_string();
     if api_key.is_empty() {
-        anyhow::bail!("API key cannot be empty");
+        return Err(CodedError::auth("API key cannot be empty").into());
     }
 
     let client = verify_api_key(api_url, &api_key).await?;

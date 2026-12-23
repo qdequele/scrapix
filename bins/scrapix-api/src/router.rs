@@ -15,6 +15,7 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 
 use crate::auth::{self, AuthMode};
+use crate::job_streams::{job_events, ws_handler, ws_job_handler};
 use crate::*; // handlers: health, metrics, handle_stats, ..., batch, extract, results, documents
 
 /// Path plus query with any `token` value replaced, for logs.

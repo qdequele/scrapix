@@ -84,9 +84,9 @@ for `crawl`, `(pages_http + pages_browser) × <enabled non-AI features>`
 A crawl reports what was actually delivered (`operation: "crawl"`) **while it
 runs**, once a minute, and the rest when it ends. Each page is in exactly one
 report, so the reports of a job add up to its pages. A crawl shorter than a
-minute reports once, when it ends. A crawl that fails for `no_pages`,
-`destination_*` or `internal` is not charged for the pages it had not reported
-yet. Requests such as `/scrape`,
+minute reports once, when it ends. A crawl that fails is charged for the pages
+it crawled, like a cancelled one, `destination_*` included; only one that fails
+for `internal` is not charged for the pages it had not reported yet. Requests such as `/scrape`,
 `/map` and `/search` are reported as they complete.
 
 ### `job.completed`
@@ -99,7 +99,7 @@ yet. Requests such as `/scrape`,
 | `documents_indexed` | integer | Documents sent to Meilisearch. |
 | `duration_secs` | integer | Wall-clock duration. |
 | `pages_failed` | integer | Pages that could not be fetched or processed. |
-| `documents_failed` | integer, optional | Documents Meilisearch refused (its failed document tasks for the index since the job started). Only for `Replace` crawls, whose cleanup waits for the index's tasks to settle before reading them; omitted otherwise, when the tasks cannot be read, or when another run of the same crawl overlapped the job. |
+| `documents_failed` | integer, optional | Documents Meilisearch refused (its failed document tasks for the index since the job started). Only for `Replace` crawls, whose cleanup waits for the index's tasks to settle before reading them; omitted otherwise, when the tasks cannot be read or are not done after 10 minutes, or when another run of the same crawl overlapped the job. |
 
 ### `job.failed`
 

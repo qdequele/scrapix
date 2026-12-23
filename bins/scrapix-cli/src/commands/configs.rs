@@ -3,7 +3,8 @@ use colored::Colorize;
 use tabled::Table;
 
 use crate::client::ApiClient;
-use crate::output::{print_info, print_json, print_success};
+use crate::error::CodedError;
+use crate::output::{print_info, print_json, print_success, truncate};
 use crate::types::{ConfigRow, CrawlConfigRecord, CreateCrawlResponse};
 
 pub async fn handle_configs_list(
@@ -27,11 +28,7 @@ pub async fn handle_configs_list(
         let rows: Vec<ConfigRow> = configs
             .iter()
             .map(|c| ConfigRow {
-                id: if c.id.len() > 8 {
-                    format!("{}...", &c.id[..8])
-                } else {
-                    c.id.clone()
-                },
+                id: truncate(&c.id, 8),
                 name: c.name.clone(),
                 cron: c.cron_expression.clone().unwrap_or_else(|| "-".to_string()),
                 enabled: if c.cron_enabled.unwrap_or(false) {
@@ -94,7 +91,7 @@ pub async fn handle_config_create(client: &ApiClient, file: &str, json: bool) ->
     let content =
         std::fs::read_to_string(file).with_context(|| format!("Failed to read file: {}", file))?;
     let body: serde_json::Value =
-        serde_json::from_str(&content).with_context(|| "Failed to parse JSON")?;
+        serde_json::from_str(&content).context(CodedError::validation("Failed to parse JSON"))?;
 
     let config: CrawlConfigRecord = client.post("/configs", &body).await?;
 
@@ -116,7 +113,7 @@ pub async fn handle_config_update(
     let content =
         std::fs::read_to_string(file).with_context(|| format!("Failed to read file: {}", file))?;
     let body: serde_json::Value =
-        serde_json::from_str(&content).with_context(|| "Failed to parse JSON")?;
+        serde_json::from_str(&content).context(CodedError::validation("Failed to parse JSON"))?;
 
     let config: CrawlConfigRecord = client.patch(&format!("/configs/{}", id), &body).await?;
 

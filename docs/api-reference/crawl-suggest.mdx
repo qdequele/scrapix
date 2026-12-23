@@ -51,7 +51,7 @@ Each feature is scoped to its sections with `include_pages` (or `exclude_pages`)
 | `ai` | boolean | `true` | Confirm the classification with the AI provider |
 | `model` | string | — | Model of the AI pass. Hosted: a model id from the team's AI gateway, as `provider/model`. Standalone: a model of the server's provider |
 | `check_js` | boolean | `true` | Render up to two suspected app-shell pages with a browser to confirm the site needs one |
-| `webhooks` | object[] | `[]` | Webhook subscriptions, same format as a crawl's |
+| `webhooks` | object[] | `[]` | Webhook subscriptions, at most 50, same format as a crawl's |
 
 ### Response
 

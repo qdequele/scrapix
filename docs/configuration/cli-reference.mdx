@@ -70,6 +70,20 @@ scrapix content \
   --meilisearch-key masterKey
 ```
 
+## Global Options
+
+The commands below call the API, or run on your machine. They all take:
+
+| Flag | Env | Default | Description |
+|------|-----|---------|-------------|
+| `--api-url` | `SCRAPIX_API_URL` | `http://localhost:8080` | API server URL |
+| `--api-key` | `SCRAPIX_API_KEY` | — | API key |
+| `--json` | — | `false` | Print JSON on stdout instead of text |
+
+They exit with `0` on success, `2` when the API refuses the API key or the
+command line is wrong, `3` when the request or the configuration is invalid,
+and `1` on any other failure, a failed crawl included.
+
 ## Crawl Management
 
 ### `scrapix crawl`
@@ -78,49 +92,74 @@ Submit a new crawl job.
 
 ```bash
 # From a config file
-scrapix crawl -p config.json
+scrapix crawl config.json
 
 # Inline JSON
-scrapix crawl -c '{"start_urls":["https://example.com"],"index_uid":"test","meilisearch":{"url":"http://localhost:7700","api_key":"masterKey"}}'
+scrapix crawl --inline '{"start_urls":["https://example.com"],"index_uid":"test","meilisearch":{"url":"http://localhost:7700","api_key":"masterKey"}}'
 
 # Synchronous crawl (wait for completion)
-scrapix crawl -p config.json --sync
+scrapix crawl config.json --sync
 
 # Follow events after job starts
-scrapix crawl -p config.json --follow
+scrapix crawl config.json --follow
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-p, --path` | — | Path to config JSON file |
-| `-c, --config` | — | Inline JSON config string |
+| `--inline` | — | Inline JSON config, instead of a file |
 | `--sync` | `false` | Wait for crawl to complete before returning |
-| `--follow` | `false` | Stream SSE events after job starts |
+| `-f, --follow` | `false` | Stream the job's events until it ends |
+
+`--sync` and `--follow` exit with a non-zero code when the job fails or is
+cancelled. They also do when the connection is lost first: the crawl may then
+still be running, so check `scrapix jobs` before starting it again. `--sync`
+waits up to an hour. With `--json`, `--follow` prints the created job, then one
+event per line.
+
+### `scrapix scrape`
+
+Scrape one page and print it.
+
+```bash
+scrapix scrape https://example.com --format html --js
+scrapix scrape https://example.com --extract price=.price --extract 'author=meta[name=author]'
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-f, --format` | `markdown` | `md`, `html`, `text`, `raw`, `links` or `metadata` |
+| `--js` | `false` | Render the page in a browser first |
+| `--timeout` | `30000` | Timeout in milliseconds |
+| `--extract` | — | Field to extract, as `name=selector` or a CSS selector (repeatable) |
+| `--ai-summary` | `false` | Add an AI summary |
+| `--ai-extract` | — | Extract data with an AI prompt |
+
+### `scrapix map`
+
+List the URLs of a site.
+
+```bash
+scrapix map https://example.com --limit 100 --no-metadata
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--limit` | `5000` | Maximum number of links |
+| `--depth` | `0` | Link levels to follow beyond the sitemap |
+| `--search` | — | Only URLs matching this term |
+| `--no-sitemap` | `false` | Do not read the sitemaps |
+| `--no-metadata` | `false` | Do not fetch each page's title and description (faster) |
 
 ### `scrapix local`
 
 Run a standalone crawl without infrastructure. Fetches, parses, and outputs results directly.
 
 ```bash
-scrapix local -p config.json --output results.json
+scrapix local config.json --output results.json
 ```
 
-### `scrapix status`
-
-Check the status of a crawl job.
-
-```bash
-scrapix status <job_id>
-
-# Watch mode — poll status continuously
-scrapix status <job_id> --watch --interval 2
-```
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--watch, -w` | `false` | Continuously poll and display status |
-| `--interval` | `5` | Polling interval in seconds (with `--watch`) |
-| `-o, --output` | `text` | Output format (`text` or `json`) |
+A page that answers with an error status counts as failed. The command exits
+with a non-zero code when no page could be crawled.
 
 ### `scrapix jobs`
 
@@ -129,37 +168,43 @@ List recent crawl jobs.
 ```bash
 scrapix jobs
 scrapix jobs --limit 10 --offset 20
-scrapix jobs -o json
+scrapix jobs --status running
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--limit` | `50` | Maximum number of jobs to return |
+| `-l, --limit` | `10` | Maximum number of jobs to return |
 | `--offset` | `0` | Number of jobs to skip |
-| `-o, --output` | `text` | Output format (`text` or `json`) |
+| `--status` | — | Only jobs with this status |
 
-### `scrapix cancel`
+### `scrapix job`
 
-Cancel a running crawl job.
-
-```bash
-scrapix cancel <job_id>
-```
-
-### `scrapix events`
-
-Stream real-time job events via SSE.
+Show a job's status, follow it or cancel it.
 
 ```bash
-scrapix events <job_id>
+scrapix job <job_id>
+
+# Refresh the status every 2 seconds until the job ends
+scrapix job <job_id> --watch
+
+# Stream the job's events until it ends
+scrapix job <job_id> --events
+
+# Cancel the job
+scrapix job <job_id> cancel
 ```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-w, --watch` | `false` | Refresh the status until the job ends (text output only) |
+| `-e, --events` | `false` | Stream the job's events, with the exit codes of `crawl --follow` |
 
 ### `scrapix validate`
 
 Validate a crawl configuration file without submitting it.
 
 ```bash
-scrapix validate -p config.json
+scrapix validate config.json
 ```
 
 ### `scrapix health`
@@ -178,7 +223,7 @@ Show system-wide statistics including job counts, domain counters, and error rat
 
 ```bash
 scrapix stats
-scrapix stats -o json
+scrapix stats --json
 ```
 
 ### `scrapix errors`
@@ -188,7 +233,7 @@ Show recent crawl errors with status codes and domain breakdown.
 ```bash
 scrapix errors --last 20
 scrapix errors --job <job_id>
-scrapix errors -o json
+scrapix errors --json
 ```
 
 ### `scrapix domains`
@@ -198,7 +243,7 @@ Show per-domain request statistics including success rate and average latency.
 ```bash
 scrapix domains --top 20
 scrapix domains --filter wikipedia
-scrapix domains -o json
+scrapix domains --json
 ```
 
 <Note>
@@ -219,7 +264,7 @@ Key performance indicators for the given time window.
 
 ```bash
 scrapix analytics kpis --hours 24
-scrapix analytics kpis -o json
+scrapix analytics kpis --json
 ```
 
 ### `scrapix analytics top-domains`
@@ -230,12 +275,12 @@ Top domains by request count.
 scrapix analytics top-domains --hours 24 --limit 10
 ```
 
-### `scrapix analytics domain-stats`
+### `scrapix analytics domain`
 
 Statistics for a specific domain.
 
 ```bash
-scrapix analytics domain-stats --domain example.com --hours 24
+scrapix analytics domain example.com --hours 24
 ```
 
 ### `scrapix analytics hourly`
@@ -246,20 +291,20 @@ Hourly crawl statistics.
 scrapix analytics hourly --hours 24
 ```
 
-### `scrapix analytics error-dist`
+### `scrapix analytics errors`
 
 Error breakdown by HTTP status code.
 
 ```bash
-scrapix analytics error-dist --hours 24
+scrapix analytics errors --hours 24
 ```
 
-### `scrapix analytics job-stats`
+### `scrapix analytics job`
 
 Statistics for a specific job.
 
 ```bash
-scrapix analytics job-stats --job-id abc123
+scrapix analytics job abc123
 ```
 
 ## Infrastructure
@@ -339,6 +384,8 @@ Scale a component.
 ```bash
 scrapix k8s scale crawler -r 5
 ```
+
+The API runs as a single replica and cannot be scaled out.
 
 ### `scrapix k8s restart`
 

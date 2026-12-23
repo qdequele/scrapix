@@ -76,7 +76,7 @@ All client messages are JSON with a `type` field:
 
 #### Status (Job Snapshot)
 
-Sent in response to `get_status`:
+Sent in response to `get_status`, when `/ws/job/{id}` opens, and for each followed job when the client read too slowly and missed events:
 
 ```json
 {
@@ -100,6 +100,8 @@ Sent in response to `get_status`:
 {"type": "subscribed", "job_id": "550e8400-..."}
 ```
 
+A job that is already over then sends its last event (`job_completed` or `job_failed`) at once.
+
 #### Unsubscription Confirmed
 
 ```json
@@ -115,6 +117,8 @@ Sent in response to `get_status`:
   "code": "not_found"
 }
 ```
+
+The code is `bad_request` for a message the server does not understand.
 
 #### Pong
 
@@ -134,7 +138,7 @@ Single-job WebSocket endpoint. Automatically subscribes to the specified job on 
 const ws = new WebSocket(`ws://localhost:8080/ws/job/550e8400-...?token=${encodeURIComponent(adminKey)}`);
 ```
 
-You'll immediately start receiving events for this job without needing to send a subscribe message. You can still send `get_status` and `ping` messages.
+You'll immediately start receiving events for this job without needing to send a subscribe message. You can still send `get_status` and `ping` messages; `subscribe` and `unsubscribe` answer an `error` (`bad_request`). The server closes the connection after the job's last event.
 
 ---
 
@@ -177,7 +181,7 @@ Events received through WebSocket match the same types as [SSE events](/api-refe
 | `urls_discovered` | New URLs found | `count` |
 | `job_started` | Crawl job began | `index_uid`, `start_urls` |
 | `job_completed` | Job finished | `pages_crawled`, `documents_indexed`, `duration_secs` |
-| `job_failed` | Job failed | `error` |
+| `job_failed` | Job failed, or was cancelled (`error` is `cancelled`) | `error` |
 | `page_skipped` | Page skipped | `url`, `reason` |
 | `rate_limited` | Domain rate limited | `domain`, `retry_after_secs` |
 
@@ -244,6 +248,7 @@ setInterval(() => {
 
 ## Connection Behavior
 
-- The broadcast channel buffer holds 1,000 events. Slow clients may miss events if they fall behind.
-- When a job completes, the server sends the final `job_completed` or `job_failed` event. The client should close the connection or unsubscribe.
-- The connection itself is authenticated (see above). In hosted mode, `/ws/job/{id}` also enforces job ownership the same way the REST API does — a session or key that isn't the job's account is refused. `/ws` does **not** check ownership of the jobs a client subscribes to, so prefer `/ws/job/{id}` for anything account-scoped.
+- The server buffers 10,000 events, shared by every job. A client that falls further behind misses events, but never the end of a job: the server then sends the `status` of each job it follows, and the last event of those that are over.
+- Every job ends with one `job_completed` or `job_failed` event (a cancelled job: `job_failed` with the error `cancelled`), after which `/ws` sends nothing more about it and stays open for the others, and `/ws/job/{id}` is closed with code `1000`.
+- When the engine shuts down it closes both with code `1001`. Reconnect and subscribe again.
+- The connection itself is authenticated (see above). In hosted mode, `/ws/job/{id}` also enforces job ownership the same way the REST API does — a session or key that isn't the job's account is refused. `/ws` checks it for each job a client subscribes to.

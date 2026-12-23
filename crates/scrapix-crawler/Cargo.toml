@@ -29,6 +29,9 @@ scraper = { workspace = true }
 # `http::Response`, to decode a size-capped robots.txt body as reqwest does
 hyper = { workspace = true }
 
+# Pages that are not in UTF-8
+encoding_rs = { workspace = true }
+
 # Robots.txt
 robotstxt = { workspace = true }
 

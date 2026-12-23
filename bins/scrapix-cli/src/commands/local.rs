@@ -7,12 +7,14 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tracing::debug;
 
 use scrapix_core::CrawlConfig;
 use scrapix_extractor::Extractor;
 use scrapix_parser::{extract_content, html_to_markdown};
 
+use crate::error::CodedError;
 use crate::output::{print_info, print_json, print_success};
 use crate::types::{LocalCrawlDocument, LocalCrawlResult};
 
@@ -33,16 +35,20 @@ pub async fn handle_local(
     let config: CrawlConfig = if let Some(path) = config_path {
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config file: {}", path))?;
-        serde_json::from_str(&content)
-            .with_context(|| format!("Failed to parse config file: {}", path))?
+        serde_json::from_str(&content).with_context(|| {
+            CodedError::validation(format!("Failed to parse config file: {}", path))
+        })?
     } else if let Some(json_str) = config_json {
-        serde_json::from_str(&json_str).context("Failed to parse inline config")?
+        serde_json::from_str(&json_str)
+            .context(CodedError::validation("Failed to parse inline config"))?
     } else {
         anyhow::bail!("Either config file path or --inline JSON required");
     };
 
     if config.start_urls.is_empty() {
-        anyhow::bail!("Configuration must include at least one start_url");
+        return Err(
+            CodedError::validation("Configuration must include at least one start_url").into(),
+        );
     }
 
     if !json {
@@ -103,33 +109,35 @@ pub async fn handle_local(
         None
     };
 
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let concurrency = concurrency.max(1);
+    let mut fetches = JoinSet::new();
 
     loop {
-        let current_pages = pages_crawled.load(Ordering::Relaxed);
-        if current_pages >= max_pages {
-            break;
-        }
-
-        let next = {
-            let mut q = queue.lock().await;
-            q.pop_front()
+        // Fetches in flight may each become a page: past `max_pages`, wait.
+        let expected = pages_crawled.load(Ordering::Relaxed) + fetches.len() as u64;
+        let next = if fetches.len() < concurrency && expected < max_pages {
+            queue.lock().await.pop_front()
+        } else {
+            None
         };
 
         let Some((url, depth)) = next else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let q = queue.lock().await;
-            if q.is_empty() {
-                break;
+            // A fetch in flight can still queue links.
+            match fetches.join_next().await {
+                Some(Ok(())) => continue,
+                Some(Err(e)) => {
+                    debug!(error = %e, "Page processing failed");
+                    pages_failed.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                None => break,
             }
-            continue;
         };
 
         if depth > max_depth {
             continue;
         }
 
-        let permit = semaphore.clone().acquire_owned().await?;
         let http_client = http_client.clone();
         let feature_extractor = feature_extractor.clone();
         let visited = visited.clone();
@@ -140,11 +148,18 @@ pub async fn handle_local(
         let base_domains = base_domains.clone();
         let progress = progress.clone();
 
-        tokio::spawn(async move {
-            let _permit = permit;
+        fetches.spawn(async move {
             debug!(url = %url, depth, "Fetching");
 
             match http_client.get(&url).send().await {
+                Ok(response) if !response.status().is_success() => {
+                    debug!(url = %url, status = %response.status(), "Not a page");
+                    pages_failed.fetch_add(1, Ordering::Relaxed);
+
+                    if let Some(ref pb) = progress {
+                        pb.set_message(format!("{} errors", pages_failed.load(Ordering::Relaxed)));
+                    }
+                }
                 Ok(response) => {
                     let status_code = response.status().as_u16();
                     match response.text().await {
@@ -205,8 +220,6 @@ pub async fn handle_local(
         });
     }
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
     if let Some(pb) = progress {
         pb.finish_with_message("done");
     }
@@ -260,6 +273,9 @@ pub async fn handle_local(
         eprintln!();
     }
 
+    if result.pages_crawled == 0 {
+        anyhow::bail!("No page could be crawled");
+    }
     Ok(())
 }
 
@@ -282,7 +298,8 @@ fn extract_urls_from_html(
     let mut urls = Vec::new();
     for element in document.select(&selector) {
         if let Some(href) = element.value().attr("href") {
-            if let Ok(resolved) = base.join(href) {
+            if let Ok(mut resolved) = base.join(href) {
+                resolved.set_fragment(None);
                 if let Some(host) = resolved.host_str() {
                     if base_domains.contains(host) {
                         urls.push(resolved.to_string());
@@ -307,5 +324,89 @@ async fn queue_urls(
         if v.insert(url_str.clone()) {
             q.push_back((url_str, depth + 1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn page(server: &MockServer, at: &str, status: u16, html: &str, delay_ms: u64) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_raw(html.to_string(), "text/html")
+                    .set_delay(Duration::from_millis(delay_ms)),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Runs `scrapix local` on `server`: its outcome and the written result.
+    async fn local(server: &MockServer, max_pages: u64) -> (Result<()>, serde_json::Value) {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let config = serde_json::json!({
+            "start_urls": [server.uri()],
+            "index_uid": "t",
+            "max_depth": 2,
+            "max_pages": max_pages,
+        });
+        let outcome = handle_local(
+            None,
+            Some(config.to_string()),
+            Some(out.path().to_string_lossy().into_owned()),
+            4,
+            false,
+            true,
+        )
+        .await;
+        let written = std::fs::read_to_string(out.path()).unwrap();
+        (outcome, serde_json::from_str(&written).unwrap())
+    }
+
+    #[tokio::test]
+    async fn waits_for_slow_pages_and_follows_their_links() {
+        let server = MockServer::start().await;
+        let start = r##"<a href="/a">a</a><a href="/b">b</a><a href="/a#part">a</a>"##;
+        page(&server, "/", 200, start, 700).await;
+        page(&server, "/a", 200, "<p>a</p>", 300).await;
+        page(&server, "/b", 200, "<p>b</p>", 700).await;
+
+        let (outcome, result) = local(&server, 100).await;
+        outcome.unwrap();
+        assert_eq!(result["pages_crawled"], 3);
+        assert_eq!(result["pages_failed"], 0);
+        assert_eq!(result["documents"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_error_page_is_a_failure_and_max_pages_is_a_limit() {
+        let server = MockServer::start().await;
+        let links: String = std::iter::once("<a href=\"/gone\">x</a>".to_string())
+            .chain((0..10).map(|n| format!("<a href=\"/p{n}\">p</a>")))
+            .collect();
+        page(&server, "/", 200, &links, 0).await;
+        page(&server, "/gone", 404, "<a href=\"/hidden\">no</a>", 0).await;
+        for n in 0..10 {
+            page(&server, &format!("/p{n}"), 200, "<p>p</p>", 50).await;
+        }
+
+        let (outcome, result) = local(&server, 4).await;
+        outcome.unwrap();
+        assert_eq!(result["pages_crawled"], 4);
+        assert_eq!(result["pages_failed"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_crawl_without_any_page_is_an_error() {
+        let server = MockServer::start().await;
+        page(&server, "/", 500, "down", 0).await;
+
+        let (outcome, result) = local(&server, 4).await;
+        assert!(outcome.is_err());
+        assert_eq!(result["pages_failed"], 1);
     }
 }

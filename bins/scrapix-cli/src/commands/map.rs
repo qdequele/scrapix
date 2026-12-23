@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::Colorize;
 
 use crate::client::ApiClient;
@@ -21,8 +21,9 @@ pub async fn handle_map(
         limit,
         depth,
         search,
-        no_sitemap: if no_sitemap { Some(true) } else { None },
-        no_metadata: if no_metadata { Some(true) } else { None },
+        sitemap: no_sitemap.then_some(false),
+        get_title: no_metadata.then_some(false),
+        get_description: no_metadata.then_some(false),
     };
 
     let spinner = if !json {
@@ -31,7 +32,7 @@ pub async fn handle_map(
         None
     };
 
-    let response: MapResponse = client.post("/map", &request).await?;
+    let response: serde_json::Value = client.post("/map", &request).await?;
 
     if let Some(sp) = spinner {
         sp.finish_and_clear();
@@ -40,6 +41,9 @@ pub async fn handle_map(
     if json {
         print_json(&response);
     } else {
+        let response: MapResponse =
+            serde_json::from_value(response).context("Failed to parse response")?;
+
         // Output URLs to stdout (one per line, piping-friendly)
         for link in &response.links {
             if no_metadata {

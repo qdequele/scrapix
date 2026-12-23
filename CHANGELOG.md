@@ -71,6 +71,71 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   first block only.
 - The Kubernetes content worker mounts a 3 GiB disk-backed volume for waiting
   pages, and KEDA also scales on `scrapix.pages.waiting`.
+- **Hosted: a `Replace` crawl whose cleanup of earlier documents fails is
+  charged** for the pages it crawled, like a cancelled or stalled crawl.
+- **Hosted: resuming a paused job is checked like creating one**: `402` when
+  the project cannot spend, `429` at the plan's concurrent-job limit, `503`
+  when the balance cannot be checked. A refused job stays paused.
+- **`POST /crawl/sync` answers `422 job_failed`** when the crawl fails or is
+  cancelled (it was `200` or `500` depending on timing), and `503` when the
+  engine shuts down first. `details.job_id` names the job.
+- `POST /crawl` answers `503 service_unavailable` when the job store cannot
+  save the job, instead of running it untracked, and `400 validation_error`
+  when the config contains a NUL character.
+- `GET /job/{id}/events/history` returns at most 5,000 events per page (page
+  with `offset`), and an unknown `filter` type is a `400`.
+- `GET /job/{id}/events` and `/ws/job/{id}` end after the job's last event.
+- One project (one job in standalone) uses at most a quarter of
+  `WEBHOOK_MAX_CONCURRENT_DELIVERIES`, and one slot in eight is kept for
+  projects with no delivery in flight, so a slow webhook endpoint no longer
+  delays the webhooks of other projects.
+- **A job can have at most 50 webhooks**, disabled ones included, and a
+  webhook URL at most 8,192 bytes; more is a `400 validation_error`. This
+  holds for crawls, batch scrapes, extracts and suggests.
+- `SHUTDOWN_TIMEOUT_SECS` also applies to the API, and its default is 75 s for
+  every service (was 90 s), below systemd's default stop timeout. The
+  Kubernetes manifests set `terminationGracePeriodSeconds: 90`.
+- The API retries, then refuses to start, when it cannot read the running jobs
+  from its job store, instead of starting without them.
+- **With browser rendering, custom `headers` go only to the page's own host**
+  (with or without `www.`) and, for a crawl, to the job's `allowed_domains`. A
+  crawl whose pages call another host with these headers, such as an `api.`
+  subdomain, must list that host there.
+- A page whose rendered HTML is larger than 10 MB (`MAX_BODY_SIZE_MB` on the
+  crawler) fails as too large, as it does without a browser. Full-page
+  screenshots are cropped to 4,096 px wide and 48 million pixels, in addition
+  to the 16,384 px height limit.
+- `/scrape` answers `504 timeout`, no longer `502 fetch_error`, when a
+  rendered page takes too long to load. A page gets at most 30 seconds to load
+  in the browser, even with a longer `timeout_ms`.
+- Chrome's launch flags were passed in a form Chrome ignores. The few that
+  matter now apply, the others are gone, and rendered pages have no WebGL.
+- **`robots.txt` groups that name Scrapix are obeyed** (`User-agent:
+  Scrapix`), with their `Allow` and `Crawl-delay` rules, and rules on query
+  strings (`Disallow: /*?sort=`) apply.
+- Sitemap discovery stops after 2,000 files or 4 minutes and keeps the URLs
+  found so far; at most 2,000 of the sitemaps a `robots.txt` declares are
+  read. A project reads the sitemaps of 8 sites at once per crawler; the
+  others wait their turn, for up to 15 minutes.
+- `crawled_at` on indexed documents is the time the page was fetched, not the
+  time it was processed.
+- `content` includes tables, definition lists, links, short paragraphs and
+  bare text placed directly in `<main>` or `<body>`. Affected pages are
+  rewritten once at their next crawl.
+- Vision OCR asks again with a larger output limit when a dense page is cut. A
+  page that is still cut, or whose second answer is empty, keeps the text that
+  was read, stays flagged with a warning, and is not billed as an OCR page;
+  neither are blank pages.
+- `parse_number` reads European decimals: `12,99` is 12.99 and `1.299,00` is
+  1299. `1,299` is still 1299.
+- CLI exit codes follow the kind of error, not the words of its message: 2
+  when the API key is refused, 3 for an invalid request or configuration, 1
+  for any other failure, a failed crawl included.
+- **Kubernetes: the API runs as a single replica** with the `Recreate`
+  strategy and no autoscaler, and the bundled Redpanda as one broker. The
+  production overlay builds again. **Upgrade note:** delete the old
+  `init-kafka-topics` job, autoscaler and disruption budgets first; the
+  commands are in the Kubernetes guide.
 
 ### Removed
 
@@ -111,6 +176,54 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   rewritten once at their next crawl.
 - `include_selectors` returns each part of the page once, in page order. Text
   in lists nested more than 8 levels deep is not repeated in `content`.
+- **With `block_split`, sections removed or renamed on a page leave the
+  index** when the page is crawled again. Only sections written by an earlier
+  crawl of the same `start_urls` are deleted.
+- A `replace` crawl no longer fails because another crawl keeps writing to the
+  same index, or because Meilisearch is slow to index: it waits only for the
+  tasks queued when the crawl ends, and completes with a warning, without
+  deleting anything, if they take more than 10 minutes.
+- A crawl warns when its index has a primary key other than `uid`, and when
+  Meilisearch accepted documents but then failed to index them.
+- Event streams (SSE, `/ws`, `/ws/job/{id}`) always deliver a job's last
+  event, cancellation included, and the WebSockets send their documented
+  replies (`subscribed`, `unsubscribed`, `status`, `error`, `pong`).
+- An open event stream, a sync crawl or a stuck request no longer blocks the
+  API's shutdown, and a job cancelled or paused during the shutdown is saved.
+- Jobs that the job store does not hold count toward the plan's concurrent-job
+  limit.
+- Cancelled, stalled and other failed crawls appear in the usage analytics
+  with the pages they fetched.
+- A Chromium that crashes or stops answering is restarted. `browser_available`
+  in `GET /health/services` is `false` while it is being replaced.
+- Browser crawls retry pages that timed out or lost their connection, as HTTP
+  crawls do.
+- Crawls of the same site running at the same time share its request rate
+  instead of one of them taking nearly all of it. A rate limit or error
+  received through a crawl's own proxies slows that crawl only, and slow
+  proxies or renders no longer lengthen the delay used by other crawls.
+- Pages that are not in UTF-8 (windows-1251, ISO-8859-1, Shift_JIS and others)
+  are decoded with their own charset. A UTF-8 page with a few broken bytes
+  stays UTF-8 when its server announces another charset.
+- Pages of a finished job's event history have a stable order: paging with
+  `offset` neither repeats nor skips events of the same second.
+- A crawl no longer ends as stalled when a crawler is restarted while reading
+  the site's sitemaps, and sitemaps that wrap their URLs in CDATA are read.
+- AI summary and extraction no longer fail on long pages when the token limit
+  falls inside a character (Chinese, Japanese, emoji).
+- Selector transforms listed after a `regex` are applied.
+- Plain text made from Markdown and documents keeps identifiers such as
+  `max_tokens` and full URLs, and `markdown` keeps the indentation of nested
+  lists and of code inside list items.
+- `ocr.warning` lists every OCR problem of a document instead of only the last
+  one.
+- CLI: `crawl --sync` works and waits up to an hour; `crawl --follow` (also
+  with `--json`) and `job --events` run until the job ends, and exit with an
+  error when it fails or its outcome is not known.
+- CLI: the flags of `scrape` and `map` take effect, `local` waits for slow
+  pages and follows their links, `k8s logs`, `scale` and `restart` find the
+  deployments of the manifests, and `search` no longer panics on a long result
+  with non-Latin text.
 
 ### Security
 
@@ -145,6 +258,17 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
   discovery) and `robots.txt` to 500 KB, and malformed or deeply nested pages
   are bounded before they are parsed, in links as in content.
 - `quick-xml` upgraded to 0.41 (RUSTSEC-2026-0194).
+- `POST /batch/scrape` masks cookie values, text typed by `write` actions and
+  scripts in the stored job and in `GET /job/{id}/status`.
+- Custom `headers` of a browser crawl no longer reach the other hosts its
+  pages load.
+- What a rendered page or an `execute_javascript` action can send to the
+  engine is limited. The results of a request's scripts can take 10 MB of
+  JSON, and less when they hold very many small values (about 90,000 small
+  objects pass) or are nested more than about 100 deep; past that the request
+  fails with `action_error`.
+- Webhooks waiting for a slow endpoint, and sites with many nested sitemaps,
+  take a bounded amount of memory.
 
 ## [0.7.1] - 2026-12-10
 

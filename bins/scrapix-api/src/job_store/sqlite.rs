@@ -3,7 +3,7 @@
 use std::str::FromStr;
 
 use scrapix_core::JobState;
-use serde_json::Value;
+use serde_json::value::{RawValue, Value};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
@@ -279,34 +279,28 @@ impl JobStore for SqliteJobStore {
     // Reads
     // ========================================================================
 
-    async fn load_active_jobs(&self) -> Vec<JobState> {
-        sqlx::query("SELECT * FROM jobs WHERE status IN ('pending','running','paused') ORDER BY created_at, rowid")
+    async fn load_active_jobs(&self) -> Result<Vec<JobState>, StoreError> {
+        let rows = sqlx::query("SELECT * FROM jobs WHERE status IN ('pending','running','paused') ORDER BY created_at, rowid")
             .fetch_all(&self.pool)
             .await
-            .map(|rows| rows.iter().map(row_to_job).collect())
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "Failed to load active jobs from SQLite");
-                Vec::new()
-            })
+            .map_err(other)?;
+        Ok(rows.iter().map(row_to_job).collect())
     }
 
-    async fn load_active_job_accounting(&self) -> Vec<(String, Value)> {
-        sqlx::query("SELECT job_id, accounting FROM jobs WHERE status IN ('running','paused')")
-            .fetch_all(&self.pool)
-            .await
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|r| {
-                        let id: String = r.try_get("job_id").ok()?;
-                        let acc: String = r.try_get("accounting").ok()?;
-                        Some((id, serde_json::from_str(&acc).ok()?))
-                    })
-                    .collect()
+    async fn load_active_job_accounting(&self) -> Result<Vec<(String, Value)>, StoreError> {
+        let rows =
+            sqlx::query("SELECT job_id, accounting FROM jobs WHERE status IN ('running','paused')")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(other)?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| {
+                let id: String = r.try_get("job_id").ok()?;
+                let acc: String = r.try_get("accounting").ok()?;
+                Some((id, serde_json::from_str(&acc).ok()?))
             })
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "Failed to load job accounting from SQLite");
-                Vec::new()
-            })
+            .collect())
     }
 
     async fn get_job(&self, job_id: &str, project_id: Option<&str>) -> Option<JobState> {
@@ -381,7 +375,7 @@ impl JobStore for SqliteJobStore {
         seq: u64,
         url: &str,
         success: bool,
-        payload: &Value,
+        payload: &RawValue,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO job_results (job_id, seq, kind, url, success, payload)
@@ -391,7 +385,7 @@ impl JobStore for SqliteJobStore {
         .bind(seq as i64)
         .bind(url)
         .bind(success)
-        .bind(json_text(payload))
+        .bind(payload.get())
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -428,7 +422,7 @@ impl JobStore for SqliteJobStore {
         job_id: &str,
         after: u64,
         limit: usize,
-    ) -> Result<(Vec<(u64, Value)>, u64), StoreError> {
+    ) -> Result<(Vec<(u64, Box<RawValue>)>, u64), StoreError> {
         let rows = sqlx::query(
             "SELECT seq, payload FROM job_results WHERE job_id = ? AND kind = 'page' AND seq > ? ORDER BY seq LIMIT ?",
         )
@@ -451,7 +445,7 @@ impl JobStore for SqliteJobStore {
                 let payload: String = r.get("payload");
                 (
                     r.get::<i64, _>("seq") as u64,
-                    serde_json::from_str(&payload).unwrap_or(Value::Null),
+                    RawValue::from_string(payload).unwrap_or_else(|_| RawValue::NULL.to_owned()),
                 )
             })
             .collect();

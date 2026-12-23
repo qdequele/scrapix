@@ -10,34 +10,15 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
 };
 use chromiumoxide::Page;
 
-/// Chrome launch flags used instead of chromiumoxide's defaults: the same
-/// list minus `--enable-automation` (which sets `navigator.webdriver` and
-/// the automation infobar) and `--disable-popup-blocking` (popups opened by
-/// scripts or actions stay blocked).
+/// Chrome launch flags every browser gets, in place of chromiumoxide's
+/// defaults, which are meant for tests (`--enable-automation` alone gives the
+/// browser away). Few on purpose: a flag is here for something a server
+/// rendering untrusted pages gains from it.
 pub(crate) const LAUNCH_ARGS: &[&str] = &[
+    // No requests of the browser's own (updates, reports).
     "--disable-background-networking",
-    "--enable-features=NetworkService,NetworkServiceInProcess",
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-breakpad",
-    "--disable-client-side-phishing-detection",
-    "--disable-component-extensions-with-background-pages",
-    "--disable-default-apps",
-    "--disable-dev-shm-usage",
-    "--disable-extensions",
-    "--disable-features=TranslateUI",
-    "--disable-hang-monitor",
-    "--disable-ipc-flooding-protection",
-    "--disable-prompt-on-repost",
-    "--disable-renderer-backgrounding",
-    "--disable-sync",
-    "--force-color-profile=srgb",
-    "--metrics-recording-only",
-    "--no-first-run",
-    "--password-store=basic",
-    "--use-mock-keychain",
-    "--lang=en-US",
-    // Drops the `navigator.webdriver = true` Blink sets for automation.
+    // Drops the `navigator.webdriver = true` Blink sets for automation, also
+    // in the cross-site frames the script below does not run in.
     "--disable-blink-features=AutomationControlled",
 ];
 
@@ -250,7 +231,7 @@ impl BrowserIdentity {
 /// Phone viewport used for mobile emulation (Pixel 8 class).
 pub(crate) const MOBILE_WIDTH: i64 = 412;
 pub(crate) const MOBILE_HEIGHT: i64 = 915;
-const MOBILE_SCALE: f64 = 2.625;
+pub(crate) const MOBILE_SCALE: f64 = 2.625;
 
 /// Pin a desktop page's viewport to `width`x`height` CSS pixels (no touch,
 /// scale 1). Without it the viewport is the headless window's content area,

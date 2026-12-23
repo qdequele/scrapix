@@ -9,6 +9,8 @@ metadata:
     app.kubernetes.io/part-of: scrapix
 spec:
   serviceName: redpanda
+  # A one-broker cluster: more replicas would each start a cluster of their own
+  # behind the same name.
   replicas: 1
   selector:
     matchLabels:
@@ -103,6 +105,8 @@ metadata:
     app.kubernetes.io/component: setup
     app.kubernetes.io/part-of: scrapix
 spec:
+  # A Job cannot be changed: once gone, the next apply can create it anew.
+  ttlSecondsAfterFinished: 300
   template:
     spec:
       containers:

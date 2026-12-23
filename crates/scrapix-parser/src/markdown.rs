@@ -1,11 +1,13 @@
 //! HTML to Markdown conversion
 
 mod convert;
+mod text;
 
 use convert::{parse_html, restore_angle_brackets};
 use regex::Regex;
 use std::borrow::Cow;
 use std::sync::OnceLock;
+pub use text::markdown_to_text;
 
 /// Configuration for markdown conversion
 #[derive(Debug, Clone)]
@@ -681,23 +683,38 @@ fn clean_markdown(markdown: &str) -> String {
     // Second pass: line-by-line cleanup
     let mut result = String::with_capacity(markdown.len());
     let mut prev_blank = false;
-    let mut in_code_block = false;
+    let mut fence: Option<Fence> = None;
+    let mut in_list = false;
+    // Spaces kept before lines, never more than the text itself (and a
+    // little): each list around a line indents it.
+    let mut indentation = 0;
 
     for line in markdown.lines() {
-        // Track code blocks
-        if line.starts_with("```") {
-            in_code_block = !in_code_block;
-        }
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let affordable = indentation + indent <= result.len() / 2 + 4096;
 
         // In code blocks, preserve everything
-        if in_code_block {
-            result.push_str(line);
+        if let Some(open) = &fence {
+            let closes = fence_at(line).is_some_and(|close| close.closes(open));
+            let kept = if affordable {
+                indentation += indent;
+                line
+            } else {
+                &line[indent.min(open.column)..]
+            };
+            if closes {
+                let text = kept.trim_start_matches(' ');
+                result.push_str(&kept[..kept.len() - text.len()]);
+                push_clean_line(&mut result, text.trim_end());
+                fence = None;
+            } else {
+                result.push_str(kept);
+            }
             result.push('\n');
             prev_blank = false;
             continue;
         }
-
-        let trimmed = line.trim();
 
         // Skip multiple blank lines
         if trimmed.is_empty() {
@@ -710,8 +727,23 @@ fn clean_markdown(markdown: &str) -> String {
 
         prev_blank = false;
 
-        // Clean up the line
-        push_clean_line(&mut result, trimmed);
+        // The indentation says which item of a list a line is in. One space
+        // is only what was left of the page's own.
+        if indent < 2 {
+            in_list = list_marker(trimmed).is_some();
+        } else if in_list && affordable {
+            indentation += indent;
+            result.push_str(&line[..indent]);
+        }
+
+        // Four spaces outside a list are not a fence.
+        fence = fence_at(line).filter(|_| in_list || indent < 4);
+        if fence.is_some() {
+            result.push_str(&line[indent..]);
+        } else {
+            // Clean up the line
+            push_clean_line(&mut result, trimmed);
+        }
         result.push('\n');
     }
 
@@ -719,6 +751,55 @@ fn clean_markdown(markdown: &str) -> String {
     let trimmed_len = result.trim_end().len();
     result.truncate(trimmed_len);
     result
+}
+
+/// A line that opens or closes a block of code.
+struct Fence {
+    /// Where its backticks start.
+    column: usize,
+    /// Whether it is the first line of a list item, whose next lines are
+    /// indented by up to two spaces more or less than its marker takes.
+    in_item: bool,
+}
+
+impl Fence {
+    /// Whether this line closes the block `open` starts: a deeper one is
+    /// code that shows a fence.
+    fn closes(&self, open: &Fence) -> bool {
+        self.column <= open.column + if open.in_item { 2 } else { 0 }
+    }
+}
+
+/// The fence of `line`, after the markers of the quotes and list items it is
+/// the first line of.
+fn fence_at(line: &str) -> Option<Fence> {
+    let mut rest = line;
+    let mut in_item = false;
+    loop {
+        rest = rest.trim_start();
+        if let Some(info) = rest.strip_prefix("```") {
+            // "```x``` y" is a code span.
+            return (!info.trim_start_matches('`').contains('`')).then_some(Fence {
+                column: line.len() - rest.len(),
+                in_item,
+            });
+        }
+        if let Some(quoted) = rest.strip_prefix('>') {
+            rest = quoted;
+        } else {
+            rest = &rest[list_marker(rest)?..];
+            in_item = true;
+        }
+    }
+}
+
+/// The length of the list marker `line` starts with: `* `, `- `, `12. `.
+fn list_marker(line: &str) -> Option<usize> {
+    if line.starts_with("* ") || line.starts_with("- ") {
+        return Some(2);
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && line[digits..].starts_with(". ")).then_some(digits + 2)
 }
 
 /// Replace every match of `re` in `text`, copying it only when one matches.
@@ -751,83 +832,6 @@ fn push_clean_line(out: &mut String, line: &str) {
         rest = rest[i + 1..].trim_start_matches(' ');
     }
     out.push_str(rest);
-}
-
-/// Extract plain text from markdown (strip all formatting)
-pub fn markdown_to_text(markdown: &str) -> String {
-    let mut result = String::new();
-    let mut in_code_block = false;
-
-    for line in markdown.lines() {
-        // Track code blocks
-        if line.starts_with("```") {
-            in_code_block = !in_code_block;
-            continue;
-        }
-
-        if in_code_block {
-            result.push_str(line);
-            result.push('\n');
-            continue;
-        }
-
-        let mut cleaned = line.to_string();
-
-        // Remove heading markers
-        while cleaned.starts_with('#') {
-            cleaned = cleaned.trim_start_matches('#').to_string();
-        }
-
-        // Remove emphasis markers
-        cleaned = cleaned
-            .replace("**", "")
-            .replace("__", "")
-            .replace(['*', '_'], "");
-
-        // Remove link syntax but keep text
-        // [text](url) -> text
-        while let Some(start) = cleaned.find('[') {
-            if let Some(end) = cleaned[start..].find("](") {
-                let link_end = cleaned[start + end..].find(')');
-                if let Some(link_end) = link_end {
-                    let text = &cleaned[start + 1..start + end];
-                    cleaned = format!(
-                        "{}{}{}",
-                        &cleaned[..start],
-                        text,
-                        &cleaned[start + end + link_end + 1..]
-                    );
-                    continue;
-                }
-            }
-            break;
-        }
-
-        // Remove image syntax
-        cleaned = cleaned.replace("![", "[").replace("](", " ");
-
-        // Remove list markers
-        if cleaned.starts_with("- ") || cleaned.starts_with("* ") {
-            cleaned = cleaned[2..].to_string();
-        }
-
-        // Remove numbered list markers
-        if let Some(pos) = cleaned.find(". ") {
-            if cleaned[..pos].chars().all(|c| c.is_ascii_digit()) {
-                cleaned = cleaned[pos + 2..].to_string();
-            }
-        }
-
-        let trimmed = cleaned.trim();
-        if !trimmed.is_empty() {
-            if !result.is_empty() {
-                result.push(' ');
-            }
-            result.push_str(trimmed);
-        }
-    }
-
-    result
 }
 
 #[cfg(test)]
@@ -1099,5 +1103,96 @@ mod tests {
             strip_non_content_tags("<p>a</p><script>b</script>"),
             Cow::Owned(_)
         ));
+    }
+
+    #[test]
+    fn plain_text_keeps_identifiers_and_addresses() {
+        let cases = [
+            (
+                "Set `max_tokens` and MY_ENV_VAR, see https://x.io/_a_/b_c",
+                "Set `max_tokens` and MY_ENV_VAR, see https://x.io/_a_/b_c",
+            ),
+            (
+                "2*3*4, a * b, *args, **kwargs",
+                "2*3*4, a * b, *args, **kwargs",
+            ),
+            (
+                "*.rs and src/**/*.md, lib/**/*.md",
+                "*.rs and src/**/*.md, lib/**/*.md",
+            ),
+            ("`a*b*` ``x ` _y_`` _z_", "`a*b*` ``x ` _y_`` z"),
+            (
+                "**Bold** _it_ __b__ ***both*** **a *b*** (**c**), **Note**s 这是**重点**内容",
+                "Bold it b both a b (c), Notes 这是重点内容",
+            ),
+            ("**bold over\ntwo lines** end", "bold over two lines end"),
+            ("a\\_b \\*c\\* Vec\\<T\\> C:\\dir", "a_b *c* Vec<T> C:\\dir"),
+            (
+                "[**a_b**](http://x/_y_) ![alt](i.png) [![logo](l.png)](/h) [x] and [b](c)",
+                "a_b alt logo [x] and b",
+            ),
+            ("see [the\nguide](/g).", "see the guide."),
+            (
+                "* one\n  * two\n  1. three\n\n***\n- four",
+                "one two three four",
+            ),
+            (
+                "1. a\n   ```\n   x_y = [1]\n   ```\n2. _b_",
+                "a   x_y = [1]\n b",
+            ),
+        ];
+        for (markdown, text) in cases {
+            assert_eq!(markdown_to_text(markdown), text, "{markdown}");
+        }
+    }
+
+    #[test]
+    fn plain_text_of_hostile_lines_stays_linear() {
+        let start = std::time::Instant::now();
+        let ticks: String = (1..1_500).map(|n| "`".repeat(n) + " ").collect();
+        for line in [
+            "[a](b) ".repeat(200_000),
+            "[".repeat(1_000_000),
+            "[a](".repeat(300_000),
+            "*a ".repeat(400_000),
+            "**a* ".repeat(300_000),
+            "_a *b ".repeat(200_000),
+            "https://".repeat(200_000),
+            ticks,
+        ] {
+            assert!(!markdown_to_text(&line).is_empty());
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn nested_lists_and_code_in_items_keep_their_indentation() {
+        let cases = [
+            (
+                "<ol><li>Step<pre><code>a:\n  b:  1\n\n\n    c: 2</code></pre></li><li>Next</li></ol>\
+                 <p>x  y</p>",
+                "1. Step\n\n   ```\n   a:\n     b:  1\n\n\n       c: 2\n   ```\n\n2. Next\n\nx y",
+            ),
+            (
+                "<ul><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li>d</li></ul>",
+                "* a\n  * b\n    * c\n\n* d",
+            ),
+            (
+                "<ul><li><pre>x\n  y</pre></li></ul><p>a  b</p>",
+                "* ```\n  x\n    y\n  ```\n\na b",
+            ),
+        ];
+        let blank_lines = Regex::new(r"\n[ \n]*\n").unwrap();
+        for (html, expected) in cases {
+            let markdown = html_to_markdown(html);
+            let tidy = |text: &str| blank_lines.replace_all(text, "\n\n").into_owned();
+            assert_eq!(tidy(&markdown), tidy(expected), "{html}\n{markdown}");
+        }
+    }
+
+    #[test]
+    fn kept_indentation_does_not_multiply_a_page() {
+        let html = format!("{}{}", "<ol><li>".repeat(16), "a<br>".repeat(50_000));
+        assert!(html_to_markdown(&html).len() < 2 * html.len());
     }
 }

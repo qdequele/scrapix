@@ -4,6 +4,8 @@ kind: Kustomization
 # Reference base configuration
 resources:
   - ../../base
+  - patches/hpa.yaml
+  - patches/pdb.yaml
 
 namespace: scrapix
 
@@ -13,8 +15,6 @@ commonLabels:
 
 # Apply production patches
 patches:
-  - path: patches/hpa.yaml
-  - path: patches/pdb.yaml
   - path: patches/production-resources.yaml
   - path: patches/production-config.yaml
 

@@ -5,7 +5,7 @@ description: JSON schema and examples for crawl job configurations
 
 # Crawl Configurations
 
-Crawl jobs are submitted as JSON to the `POST /crawl` endpoint or via `scrapix crawl -p config.json`.
+Crawl jobs are submitted as JSON to the `POST /crawl` endpoint or via `scrapix crawl config.json`.
 
 ## Minimal Configuration
 
@@ -91,15 +91,18 @@ kept, and the job's `warnings` say so:
   when they are more than one page in ten, or more than 1,000.
 - When a sitemap could not be read whole, only the pages that answered 404 or
   410 are removed: it failed (a sitemap that answers 404 or 410 is just
-  absent), it is over a size limit, or it lists more than `MAX_SITEMAP_URLS`
-  URLs.
+  absent), it is over a size limit, it lists more than `MAX_SITEMAP_URLS`
+  URLs, or the site has too many or too slow sitemaps (see
+  [Sitemap](#sitemap)).
 - The same applies to a job started on an older version of Scrapix.
-- The new documents are checked in Meilisearch first. If an indexing task
+- The new documents are checked in Meilisearch first, once the tasks the index
+  had at the end of the crawl are done. After 10 minutes the job completes
+  without deleting anything. If an indexing task
   failed, if there are far fewer documents than pages indexed, or if either
   cannot be read, only the pages that answered 404 or 410 are removed.
 
 When two crawls of the same `start_urls` into the same index overlap, neither
-deletes anything: each would take the other's documents for old ones. Both
+runs this cleanup: each would take the other's documents for old ones. Both
 complete without waiting for the index, and say so in their `warnings`. A crawl
 that was already deleting when the other started stops there: what it deleted
 stays deleted. A paused
@@ -108,6 +111,32 @@ resume or cancel it, and the warning names the paused job.
 
 A later run that reaches those pages, alone, cleans them up. The whole cleanup may take
 15 minutes; past that the job fails, and the new documents stay in the index.
+
+### Sections a page no longer has
+
+With `block_split`, a page is one document per section. When a crawl splits a
+page again, with either index strategy, the documents of the sections it no
+longer has are deleted, a few seconds after the new documents are in the index.
+Only sections of the same page, written by another run of the same `start_urls`
+that fetched the page earlier, are deleted. When the worker stops first, or the
+index takes more than two hours to catch up, the next crawl fetches the page in
+full, even if it did not change, and deletes them then.
+
+Old sections stay:
+
+- when the page is now indexed whole, because it has too little content or is
+  excluded from `block_split`, or is split into more than 1,000 sections;
+- when the index cannot filter on `parent_document_id`. Scrapix makes it
+  filterable, except in an index kept with `keep_settings`.
+
+The document of a whole page, from before `block_split` was turned on, is not
+deleted either: run the first crawl with `block_split` with
+`"index_strategy": "replace"`, which removes it.
+
+Two configs with the same `start_urls` that split the same pages differently
+delete each other's sections: give each its own index.
+
+### Documents without a scope, and changed start URLs
 
 Documents indexed before `_crawl_scope` existed have none. The cleanup
 deletes those only when their `url` lies under one of the crawl's start URLs
@@ -132,8 +161,10 @@ scope stay in the index until you delete them (for example with
 shared across workers/domains), uses the same URL-pattern matcher as link
 extraction, keeps PDFs when the job's PDF feature is enabled, and runs off
 the hot path so it never blocks the first fetch. A sitemap over 50 MB once
-decompressed is ignored, and at most 200 MB of sitemaps are read per
-discovery: the URLs found up to there are kept. A crawl that replaces its index
+decompressed is ignored, and at most 200 MB and 2,000 sitemap files are read per
+discovery, for at most 4 minutes: the URLs found up to there are kept. One
+project (one job in standalone mode) reads the sitemaps of 8 sites at once; the
+others wait their turn, and are left out after 15 minutes. A crawl that replaces its index
 then keeps the pages it did not find (see
 [Replace and shared indexes](#replace-and-shared-indexes)). `Sitemap:` lines are read in
 the first 500 KB of `robots.txt`.
@@ -340,7 +371,9 @@ Configure the destination index:
 `primary_key` can only be `uid` (the default): every crawled document is
 identified by its `uid`, a UUID derived from its URL. Any other value is
 refused with a `400 validation_error`. To crawl into an existing index, its
-primary key must be `uid`.
+primary key must be `uid`: with another one Meilisearch indexes nothing, and the
+job's `warnings` say so. They also give the error when Meilisearch accepted
+documents and then failed to index them, if it says so before the job ends.
 
 Which instance is used:
 
@@ -373,6 +406,10 @@ Receive notifications for crawl events:
 }
 ```
 
+A job can have at most 50 webhooks, disabled ones included, and a webhook URL
+at most 8,192 bytes: more is a `400 validation_error`. The same limits apply to batch scrape, extract and
+suggest jobs.
+
 Available events: `crawl_started`, `crawl_completed`, `crawl_failed`, `progress_update`, `page_crawled`, `page_indexed`, `page_error`, `batch_sent`.
 
 <Note>
@@ -391,6 +428,14 @@ deliveries for different jobs/hooks run concurrently and can arrive out of
 order). A delivery gets up to 3 attempts total, with 1s then 5s backoff
 between them; a 4xx response is terminal (no retry), a network error or 5xx
 retries. `timeout_ms` is clamped to the 1000–30000ms range.
+
+Deliveries of different projects, jobs and hooks take turns, and one project
+(one job in standalone mode) uses at most a quarter of
+`WEBHOOK_MAX_CONCURRENT_DELIVERIES`, so an endpoint that does not answer
+delays its own project only. At most 10,000 deliveries wait at once, retries
+included. Past that, the project with the most waiting loses its oldest
+`page_*` and `progress_update` deliveries first, then `crawl_started`;
+`crawl_completed` and `crawl_failed` only go when nothing else is waiting.
 
 **Known limitation:** webhook configs are kept in the API process's memory
 only (not persisted to Postgres). A job whose webhooks were registered before

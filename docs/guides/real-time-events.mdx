@@ -38,6 +38,8 @@ data: {"type":"page_crawled","job_id":"abc","url":"https://example.com/p2","stat
 data: {"type":"job_completed","job_id":"abc","pages_crawled":2,"documents_indexed":2,"duration_secs":5}
 ```
 
+The stream ends after `job_completed` or `job_failed` (a cancelled job sends `job_failed` with the error `cancelled`). A job that is already over sends its last event at once.
+
 ### JavaScript (Browser)
 
 ```javascript
@@ -167,7 +169,7 @@ setInterval(() => {
 | `urls_discovered` | New links found on a page | `count` |
 | `job_started` | Crawl job began | `index_uid`, `start_urls` |
 | `job_completed` | All pages crawled | `pages_crawled`, `documents_indexed`, `errors`, `duration_secs` |
-| `job_failed` | Fatal error | `error` |
+| `job_failed` | Fatal error, or the job was cancelled (`error` is `cancelled`) | `error` |
 | `page_skipped` | URL filtered or duplicate | `url`, `reason` |
 | `rate_limited` | Crawl delay enforced | `domain`, `retry_after_secs` |
 
@@ -213,11 +215,11 @@ The Scrapix CLI uses SSE under the hood:
 
 ```bash
 # Stream events
-scrapix events {job_id}
+scrapix job {job_id} --events
 
 # Watch status (polls every 2 seconds)
-scrapix status {job_id} --watch
+scrapix job {job_id} --watch
 
 # Follow events after creating a job
-scrapix crawl -p config.json --follow
+scrapix crawl config.json --follow
 ```

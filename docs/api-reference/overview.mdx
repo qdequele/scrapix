@@ -52,6 +52,7 @@ All responses return JSON. Successful responses return the data directly. Errors
 | `spend_limit_exceeded` | 403 | The account's spend limit is reached |
 | `analytics_unavailable` | 404 | `/analytics/v0/*` on a server without ClickHouse |
 | `conflict` | 409 | The resource is in the wrong state (e.g. cancelling a finished job) |
+| `job_failed` | 422 | `POST /crawl/sync`: the crawl failed or was cancelled (`details.job_id` is the job) |
 | `quota_exceeded` | 429 | Plan limit reached (e.g. concurrent jobs) |
 | `fetch_error` | 502 | The target page could not be fetched |
 | `service_unavailable` | 503 | A dependency is unavailable (e.g. AI features without an AI provider); may carry `Retry-After` |

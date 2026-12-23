@@ -50,6 +50,10 @@ pub struct FetchOptions {
     /// name.
     pub extra_headers: Vec<(String, String)>,
 
+    /// Domains the browser renderers send `extra_headers` to besides the
+    /// page's own host. Not used over HTTP, where a fetch is one page.
+    pub header_domains: Vec<String>,
+
     /// User-Agent for this fetch (per-job `user_agents` rotation). `None`
     /// keeps the fetcher's configured user agent.
     pub user_agent: Option<String>,
@@ -991,11 +995,11 @@ impl HttpFetcher {
         // Encode body:
         // - Binary documents → base64 into `html` (binary-safe over Kafka JSON
         //   payloads).
-        // - Everything else → UTF-8 (with lossy fallback, matches legacy behavior).
+        // - Everything else → text, from the page's own charset.
         let html = if is_binary {
             BASE64.encode(&bytes)
         } else {
-            String::from_utf8_lossy(&bytes).into_owned()
+            crate::charset::decode_page(ct, bytes)
         };
 
         Ok(RawPage {

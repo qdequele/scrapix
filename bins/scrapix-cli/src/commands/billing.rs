@@ -75,11 +75,7 @@ pub async fn handle_billing_transactions(
         let rows: Vec<TransactionRow> = transactions
             .iter()
             .map(|t| {
-                let date = if t.created_at.len() > 10 {
-                    t.created_at[..10].to_string()
-                } else {
-                    t.created_at.clone()
-                };
+                let date = t.created_at.chars().take(10).collect();
 
                 TransactionRow {
                     date,

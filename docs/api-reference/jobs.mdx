@@ -197,7 +197,7 @@ for await (const item of scrapix.iterJobResults(jobId, { pageSize: 50 })) {
 
 ## GET /job/{id}/events
 
-Stream real-time crawl events via [Server-Sent Events (SSE)](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events). The connection stays open and pushes events as they occur.
+Stream real-time crawl events via [Server-Sent Events (SSE)](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events). Events are pushed as they occur, and the stream ends with the job.
 
 ### Path Parameters
 
@@ -228,11 +228,17 @@ data: {"type":"job_completed","job_id":"abc123","pages_crawled":100,"documents_i
 | `document_indexed` | Document indexed to Meilisearch | `url` |
 | `urls_discovered` | New URLs found on a page | `count` |
 | `job_completed` | Job finished successfully | `pages_crawled`, `documents_indexed`, `duration_secs` |
-| `job_failed` | Job failed | `error` |
+| `job_failed` | Job failed, or was cancelled (`error` is `cancelled`) | `error` |
 | `page_skipped` | Page skipped (duplicate, robots.txt) | `url`, `reason` |
 | `rate_limited` | Domain rate limited | `domain`, `retry_after_secs` |
 
 A keep-alive comment is sent every 15 seconds to prevent connection timeout.
+
+The server closes the stream after the job's last event, `job_completed` or `job_failed`. A job that is already over sends that event at once. A client that reads too slowly can miss events, but always gets the last one.
+
+The last event carries the id `end`. A browser's `EventSource` reconnects when a stream ends and sends this id back (`Last-Event-ID`): the answer is then `204`, which stops it.
+
+The stream also ends, without a last event, when the engine shuts down. Reconnect, or read `GET /job/{id}/status`.
 
 ### Example
 
@@ -243,6 +249,24 @@ curl -N http://localhost:8080/job/550e8400-e29b-41d4-a716-446655440000/events
 <Tip>
   For subscribing to multiple jobs simultaneously, use [WebSockets](/api-reference/websockets) instead.
 </Tip>
+
+---
+
+## GET /job/{id}/events/history
+
+Get the past page events of a job, running or finished. Needs ClickHouse: without it the answer is `503 service_unavailable`.
+
+### Query Parameters
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `limit` | integer | `1000` | Events per page, at most `5000` (a larger value is lowered to it) |
+| `offset` | integer | `0` | Number of events to skip |
+| `filter` | string | all | Comma-separated event types: `page_crawled`, `page_failed`, `document_indexed`, `urls_discovered`, `page_skipped`, `rate_limited`. Anything else is a `400 validation_error` |
+
+Events come oldest first, in the same order in every request, so pages of a finished job neither overlap nor skip an event. While the job runs, an event stored late can still shift the later ones.
+
+The response holds `events`, `returned` (how many), and the `limit` and `offset` applied. A page shorter than `limit` is the last one.
 
 ---
 
@@ -387,6 +411,8 @@ curl -X POST http://localhost:8080/job/550e8400-e29b-41d4-a716-446655440000/paus
 ## POST /job/{id}/resume
 
 Resume a paused job: dispatch restarts where it stopped, and the stall timer restarts from zero. Returns the job status (`"status": "running"`). Any status other than `paused` returns `409`.
+
+Hosted, a paused job does not count toward the plan's concurrent jobs, so resuming is checked like creating a job: `429 quota_exceeded` when the project already runs as many jobs as its plan allows, `402 insufficient_credits` when it cannot spend, `503 service_unavailable` when its balance cannot be checked. The job then stays paused and can be resumed later.
 
 ```bash
 curl -X POST http://localhost:8080/job/550e8400-e29b-41d4-a716-446655440000/resume

@@ -1,6 +1,9 @@
 pub mod client;
 pub mod commands;
 pub mod config;
+#[cfg(test)]
+mod contract_tests;
+mod error;
 pub mod output;
 pub mod types;
 
@@ -10,16 +13,8 @@ use clap_complete::{generate, Shell};
 
 use client::ApiClient;
 use config::CliConfig;
+use error::{exit_code, CodedError, EXIT_SUCCESS};
 use output::print_error;
-
-// ============================================================================
-// Exit codes
-// ============================================================================
-
-const EXIT_SUCCESS: i32 = 0;
-const EXIT_ERROR: i32 = 1;
-const EXIT_AUTH_ERROR: i32 = 2;
-const EXIT_VALIDATION_ERROR: i32 = 3;
 
 // ============================================================================
 // CLI Definition
@@ -85,7 +80,7 @@ pub enum Commands {
         #[arg(long)]
         timeout: Option<u64>,
 
-        /// CSS selector extraction (repeatable)
+        /// Field to extract, as name=selector or a CSS selector (repeatable)
         #[arg(long)]
         extract: Vec<String>,
 
@@ -585,21 +580,8 @@ pub async fn run(cli: Cli) -> i32 {
     match run_inner(cli).await {
         Ok(()) => EXIT_SUCCESS,
         Err(e) => {
-            let msg = format!("{:#}", e);
-            print_error(&msg);
-
-            // Determine exit code from error
-            if msg.contains("auth")
-                || msg.contains("unauthorized")
-                || msg.contains("Unauthorized")
-                || msg.contains("API key")
-            {
-                EXIT_AUTH_ERROR
-            } else if msg.contains("validation") || msg.contains("invalid") {
-                EXIT_VALIDATION_ERROR
-            } else {
-                EXIT_ERROR
-            }
+            print_error(&format!("{:#}", e));
+            exit_code(&e)
         }
     }
 }
@@ -911,8 +893,9 @@ async fn handle_validate(config_path: &str, verbose: bool, json: bool) -> Result
     let content = std::fs::read_to_string(config_path)
         .with_context(|| format!("Failed to read config file: {}", config_path))?;
 
-    let config: CrawlConfig = serde_json::from_str(&content)
-        .with_context(|| format!("Failed to parse config file: {}", config_path))?;
+    let config: CrawlConfig = serde_json::from_str(&content).with_context(|| {
+        CodedError::validation(format!("Failed to parse config file: {}", config_path))
+    })?;
 
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -995,7 +978,7 @@ async fn handle_validate(config_path: &str, verbose: bool, json: bool) -> Result
     if errors.is_empty() {
         Ok(())
     } else {
-        anyhow::bail!("Configuration validation failed")
+        Err(CodedError::validation("Configuration validation failed").into())
     }
 }
 

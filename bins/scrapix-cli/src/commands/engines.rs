@@ -3,7 +3,7 @@ use colored::Colorize;
 use tabled::Table;
 
 use crate::client::ApiClient;
-use crate::output::{print_info, print_json, print_success};
+use crate::output::{print_info, print_json, print_success, truncate};
 use crate::types::{
     CreateEngineRequest, EngineIndex, EngineRecord, EngineRow, UpdateEngineRequest,
 };
@@ -22,11 +22,7 @@ pub async fn handle_engines_list(client: &ApiClient, json: bool) -> Result<()> {
         let rows: Vec<EngineRow> = engines
             .iter()
             .map(|e| EngineRow {
-                id: if e.id.len() > 8 {
-                    format!("{}...", &e.id[..8])
-                } else {
-                    e.id.clone()
-                },
+                id: truncate(&e.id, 8),
                 name: e.name.clone(),
                 url: e.url.clone(),
                 is_default: if e.is_default.unwrap_or(false) {

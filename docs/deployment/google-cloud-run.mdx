@@ -59,7 +59,7 @@ gcloud run deploy scrapix \
   --memory=1Gi \
   --cpu=2 \
   --min-instances=0 \
-  --max-instances=5 \
+  --max-instances=1 \
   --set-env-vars="MEILISEARCH_URL=http://MEILISEARCH_IP:7700" \
   --set-env-vars="MEILISEARCH_API_KEY=your-key" \
   --set-env-vars="RUST_LOG=info,scrapix=debug" \
@@ -81,6 +81,9 @@ Cloud Run scales to zero when there are no incoming requests. When a request arr
 <Warning>
 In-progress crawls are interrupted when Cloud Run scales down. For long-running crawls, set `--min-instances=1` to keep at least one instance running.
 </Warning>
+
+Keep `--max-instances=1`: the single binary holds its jobs in memory, so a
+second instance does not know the first one's jobs.
 
 ## Connecting to VPC
 

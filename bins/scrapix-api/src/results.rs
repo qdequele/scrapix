@@ -43,6 +43,7 @@ use axum::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{Map, Value};
 use tracing::warn;
 
@@ -93,7 +94,7 @@ pub(crate) struct JobResultsResponse {
     pub next: Option<String>,
     /// Results, each shaped like a `/scrape` response
     #[schema(value_type = Vec<JobResultItem>)]
-    pub data: Vec<Value>,
+    pub data: Vec<Box<RawValue>>,
 }
 
 /// A single job result, shaped like a `/scrape` response. Fields a job did
@@ -263,7 +264,7 @@ pub(crate) fn next_cursor(end: u64, has_more: bool, terminal: bool) -> Option<St
 /// A page read from a result source.
 #[derive(Debug, Default)]
 pub(crate) struct ResultsSlice {
-    pub data: Vec<Value>,
+    pub data: Vec<Box<RawValue>>,
     /// Number of results available so far
     pub total: u64,
     /// Position after the last returned item (the next cursor)
@@ -433,9 +434,9 @@ async fn crawl_results(
         limit,
     )
     .await?;
-    let data: Vec<Value> = docs
+    let data: Vec<_> = docs
         .iter()
-        .map(|d| serde_json::to_value(document_to_item(d)).unwrap_or(Value::Null))
+        .map(|d| to_raw_value(&document_to_item(d)).unwrap_or_else(|_| RawValue::NULL.to_owned()))
         .collect();
     let end = offset + data.len() as u64;
     Ok(ResultsSlice {
@@ -721,7 +722,7 @@ const MAX_MEMORY_RESULT_JOBS: usize = 50;
 /// job row could not be written).
 #[derive(Default)]
 pub(crate) struct MemoryResults {
-    pages: HashMap<String, Vec<Value>>,
+    pages: HashMap<String, Vec<Box<RawValue>>>,
     summaries: HashMap<String, Value>,
     order: VecDeque<String>,
 }
@@ -771,7 +772,7 @@ pub(crate) async fn store_page(
     seq: u64,
     url: &str,
     success: bool,
-    payload: Value,
+    payload: Box<RawValue>,
 ) {
     if state.results.in_memory(job_id) || state.job_store.is_none() {
         let mut m = state.results.memory.write();
@@ -1307,7 +1308,7 @@ mod tests {
         assert_eq!(first.job_type, JobKind::Crawl);
         assert_eq!(first.total, 3);
         assert_eq!(first.data.len(), 2);
-        assert_eq!(first.data[0]["url"], "https://a.test/0");
+        assert!(first.data[0].get().contains(r#""url":"https://a.test/0""#));
         let next = first.next.clone().expect("more results");
 
         // Still running: the last page keeps a cursor to poll.

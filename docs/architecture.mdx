@@ -55,9 +55,17 @@ lease rather than the frontier being a single-writer bottleneck. Without
 - **Worker shutdown** (SIGTERM on scale-in or Spot interruption, Ctrl-C,
   idle exit): the frontier, crawler and content workers stop consuming,
   wait for in-flight messages, commit offsets only for finished work and
-  flush their producer. `SHUTDOWN_TIMEOUT_SECS` (90 s) bounds the whole
+  flush their producer. `SHUTDOWN_TIMEOUT_SECS` (75 s) bounds the whole
   shutdown: past it the process exits, and unfinished messages, never
   committed, are redelivered to the next consumer.
+- **Sitemap discoveries** run in the crawler's memory. A stopping crawler gives
+  them up to 15 s to end, then settles them with the URLs found so far, marked
+  incomplete. A crawler that is killed loses the ones running: such a job
+  ends `FailStalled`.
+- **API shutdown** (SIGTERM, Ctrl-C): event streams (SSE, WebSocket) and
+  `POST /crawl/sync` requests end at once, job state is flushed, requests in
+  progress finish (within `SHUTDOWN_TIMEOUT_SECS` minus 15 s), and job state
+  is flushed again. `SHUTDOWN_TIMEOUT_SECS` bounds it as for the workers.
 - A frontier **crash** between popping a batch and sending it loses that
   batch (counted dispatched, never crawled); the job then ends `FailStalled`.
 - The API's accounting seen-sets are not persisted: a duplicate outcome
@@ -71,9 +79,16 @@ lease rather than the frontier being a single-writer bottleneck. Without
   Cancel/Finish/Pause is re-published on the job's next pipeline event; a
   lost Resume after `RESUME_HEAL_AFTER_SECS` (60 s) of silence.
 - The browser renderer checks the requested URL and the URL it finally
-  landed on (redirects) against the SSRF rules; in-page subresources and
-  JS-issued requests are not intercepted yet (needs CDP `Fetch`
-  interception).
+  landed on (redirects) against the SSRF rules. The requests a page makes are
+  intercepted (CDP `Fetch`), and every connection of the browser, WebSockets,
+  popups and workers included, goes through a proxy inside the process that
+  connects to public addresses only. What the browser itself sends the
+  process is limited too: a message of more than 32 MB (three times the
+  largest rendered HTML, if that is more; 96 MB for a screenshot) is held back.
+- A Chromium that crashes or stops answering is started again, at once the
+  first time, then up to 30 s apart while it keeps failing. The renders it
+  ran fail as connection errors, which a crawl retries; the next ones wait
+  for the new browser.
 
 ## Message Topics
 

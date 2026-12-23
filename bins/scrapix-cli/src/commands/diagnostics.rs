@@ -3,7 +3,7 @@ use colored::Colorize;
 use tabled::Table;
 
 use crate::client::ApiClient;
-use crate::output::{print_info, print_json, truncate_url};
+use crate::output::{print_info, print_json, truncate};
 use crate::types::{
     DomainRow, DomainsResponse, ErrorsResponse, HealthResponse, SystemStatsResponse,
 };
@@ -188,7 +188,7 @@ pub async fn handle_errors(
                 timestamp.dimmed(),
                 status.red(),
                 err.domain.cyan(),
-                truncate_url(&err.url, 50)
+                truncate(&err.url, 50)
             );
             eprintln!("  {} {}", "Error:".dimmed(), err.error);
         }
@@ -235,11 +235,7 @@ pub async fn handle_domains(
                 };
 
                 DomainRow {
-                    domain: if d.domain.len() > 30 {
-                        format!("{}...", &d.domain[..27])
-                    } else {
-                        d.domain.clone()
-                    },
+                    domain: truncate(&d.domain, 30),
                     requests: d.total_requests,
                     success: format!("{}%", success_rate),
                     failed: d.failed_requests,

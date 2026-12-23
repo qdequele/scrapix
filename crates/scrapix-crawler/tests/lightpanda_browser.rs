@@ -145,7 +145,7 @@ async fn sends_the_job_user_agent_and_headers() {
     Mock::given(method("GET"))
         .and(path("/whoami"))
         .and(header("user-agent", "ScrapixTest/1.0"))
-        .and(header("x-scrapix-test", "yes"))
+        .and(header("accept-language", "fr"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
             "<html><body><p>Matched the job's user agent and header, plenty of text here.</p></body></html>",
             "text/html",
@@ -163,13 +163,18 @@ async fn sends_the_job_user_agent_and_headers() {
         .render(
             &url,
             Some("ScrapixTest/1.0"),
-            &[("x-scrapix-test".to_string(), "yes".to_string())],
+            &[("accept-language".to_string(), "fr".to_string())],
             None,
         )
         .await
         .unwrap();
     assert_eq!(render.result.status, 200, "{}", render.result.html);
     assert!(render.result.html.contains("Matched"));
+
+    // Headers meant for the site alone are left to Chrome.
+    let headers = [("authorization".to_string(), "Bearer t".to_string())];
+    let refused = r.render(&url, None, &headers, None).await.unwrap_err();
+    assert!(scrapix_crawler::should_retry_in_chrome(&refused));
 }
 
 /// Each render has a connection, so a cookie jar, of its own: nothing a

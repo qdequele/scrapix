@@ -8,7 +8,11 @@ metadata:
     app.kubernetes.io/component: api
     app.kubernetes.io/part-of: scrapix
 spec:
+  # The API keeps the running jobs and their accounting in memory: one
+  # instance, stopped before its replacement starts.
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: scrapix-api
@@ -19,6 +23,8 @@ spec:
         app.kubernetes.io/component: api
         app.kubernetes.io/part-of: scrapix
     spec:
+      # Above SHUTDOWN_TIMEOUT_SECS (75 s by default).
+      terminationGracePeriodSeconds: 90
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

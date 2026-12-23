@@ -995,6 +995,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`service_unavailable`), or the crawlers have no browser (`render_js_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1183,7 +1193,7 @@
           "crawl"
         ],
         "summary": "Create a sync crawl job (waits for completion)",
-        "description": "With `include_results=true`, the response also carries the first page of\nthe job's results (`GET /job/{id}/results`).",
+        "description": "A crawl that failed or was cancelled is a 422 (`job_failed`). If the\nengine shuts down first, the answer is a 503: the job is kept, follow\n`details.job_id`.\n\nWith `include_results=true`, the response also carries the first page of\nthe job's results (`GET /job/{id}/results`).",
         "operationId": "create_crawl_sync",
         "parameters": [
           {
@@ -1239,6 +1249,26 @@
           },
           "403": {
             "description": "Hosted: a team viewer only reads (`forbidden`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The crawl failed or was cancelled (`job_failed`, with its `job_id` in `details`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The engine shut down before the crawl ended (its `job_id` is in `details`), or a dependency is unavailable (`service_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1619,6 +1649,105 @@
         ]
       }
     },
+    "/job/{id}/events/history": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Get a job's past page events",
+        "description": "The persisted events of the job, one page at a time (`limit`, `offset`).\nNeeds ClickHouse.",
+        "operationId": "get_job_events_history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (default 1000, at most 5000)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Events to skip",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "Comma-separated event types, such as `page_crawled,page_failed`. Empty:\nall of them.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobEventsHistoryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown event type in `filter`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/job/{id}/pause": {
       "post": {
         "tags": [
@@ -1780,7 +1909,7 @@
           "jobs"
         ],
         "summary": "Resume a paused job",
-        "description": "Only a paused job can be resumed; any other status returns 409.",
+        "description": "Only a paused job can be resumed; any other status returns 409. Hosted, the\nbalance and the plan's concurrent-job limit are checked as for a new job; a\nrefused job stays paused.",
         "operationId": "resume_job",
         "parameters": [
           {
@@ -1800,6 +1929,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/JobStatusResponse"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Hosted: the project cannot spend (`insufficient_credits`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -1826,6 +1965,26 @@
           },
           "409": {
             "description": "The job is not paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Hosted: the plan's concurrent-job limit is reached (`quota_exceeded`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Hosted: the balance could not be checked (`service_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2921,7 +3080,7 @@
           },
           "index_strategy": {
             "$ref": "#/components/schemas/IndexStrategy",
-            "description": "Indexing strategy: how documents are written to the target index.\n- `update`: add/update documents in the existing index (default)\n- `replace`: index into a temporary index, then atomically swap on completion\n\nAlso accepts the legacy field name `replace_index` (bool) for backward compatibility."
+            "description": "Indexing strategy: how documents are written to the target index.\n- `update`: add/update documents in the existing index (default)\n- `replace`: same, then delete the documents of an earlier run whose pages are gone, on completion\n\nAlso accepts the legacy field name `replace_index` (bool) for backward compatibility."
           },
           "index_uid": {
             "type": "string",
@@ -3887,6 +4046,37 @@
           "replace"
         ]
       },
+      "JobEventsHistoryResponse": {
+        "type": "object",
+        "required": [
+          "events",
+          "returned",
+          "limit",
+          "offset"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PageEventRow"
+            }
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "returned": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "JobKind": {
         "type": "string",
         "description": "The kind of a job.",
@@ -4662,6 +4852,83 @@
           "auto",
           "force"
         ]
+      },
+      "PageEventRow": {
+        "type": "object",
+        "required": [
+          "event_type",
+          "url",
+          "status_code",
+          "content_length",
+          "duration_ms",
+          "error",
+          "retry_count",
+          "document_id",
+          "urls_count",
+          "source_url",
+          "reason",
+          "domain",
+          "wait_ms",
+          "timestamp"
+        ],
+        "properties": {
+          "content_length": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "document_id": {
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "error": {
+            "type": "string"
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "retry_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "source_url": {
+            "type": "string"
+          },
+          "status_code": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in milliseconds"
+          },
+          "url": {
+            "type": "string"
+          },
+          "urls_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
       },
       "ParamInfo": {
         "type": "object",
