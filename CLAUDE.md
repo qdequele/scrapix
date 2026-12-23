@@ -910,7 +910,7 @@ For testing parser/extractor changes without starting Kafka/Meilisearch:
 
 ```bash
 # Standalone crawl - fetches, parses, outputs result directly
-scrapix local '{"start_urls":["https://example.com"],"index_uid":"test"}'
+scrapix local --inline '{"start_urls":["https://example.com"],"index_uid":"test"}'
 scrapix local config.json --output results.json
 ```
 
