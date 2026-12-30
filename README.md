@@ -402,6 +402,23 @@ See [examples/](examples/) for configuration examples:
 }
 ```
 
+### Product discovery
+
+Set `features.schema` to `{"enabled":true,"only_types":["Product","ProductGroup"]}`
+for a product crawl. When the type filter contains only these types or either
+one, the crawler gives common product paths priority over collections and
+other pages in both links and sitemaps. It still visits unfamiliar paths.
+Use `url_patterns.index_only` to restrict the pages written to the index.
+
+The extractor follows nested lists and main entities for product queries.
+Asking for both types keeps a product group and its variants together.
+Asking for `Product` alone extracts the individual variants into the page’s
+schema. A collection containing multiple items still represents one page.
+
+An HTTP 429 retry emits a `rate_limited` page event with the actual scheduled
+wait in milliseconds. The job’s `warnings` include the latest scheduled retry
+time in UTC. A queued retry does not increment the failed page count.
+
 ## Kubernetes Deployment
 
 ### Local (Docker Desktop)

@@ -187,7 +187,7 @@ impl SchemaExtractor {
                     result.json_ld_count += 1;
 
                     // Process the JSON-LD
-                    self.process_json_ld(&json, result);
+                    self.process_json_ld(&json, result, false);
 
                     // Store raw JSON
                     all_json_ld.push(json);
@@ -212,21 +212,21 @@ impl SchemaExtractor {
     }
 
     /// Process a JSON-LD value and extract schema items
-    fn process_json_ld(&self, json: &Value, result: &mut ExtractedSchema) {
+    fn process_json_ld(&self, json: &Value, result: &mut ExtractedSchema, nested_product: bool) {
         match json {
             Value::Array(arr) => {
                 for item in arr {
-                    self.process_json_ld(item, result);
+                    self.process_json_ld(item, result, nested_product);
                 }
             }
             Value::Object(obj) => {
                 // Check for @graph (multiple items in one script)
                 if let Some(graph) = obj.get("@graph") {
-                    self.process_json_ld(graph, result);
+                    self.process_json_ld(graph, result, nested_product);
                     return;
                 }
 
-                // Extract @type
+                let mut product = false;
                 if let Some(type_value) = obj.get("@type") {
                     let types = self.extract_types(type_value);
 
@@ -238,6 +238,11 @@ impl SchemaExtractor {
                             continue;
                         }
 
+                        let is_product = matches!(schema_type.as_str(), "Product" | "ProductGroup");
+                        if nested_product && !is_product {
+                            continue;
+                        }
+                        product |= is_product;
                         let mut data = json.clone();
 
                         // Convert dates if configured
@@ -246,6 +251,29 @@ impl SchemaExtractor {
                         }
 
                         result.items.push(SchemaItem::new(schema_type, data));
+                    }
+                }
+
+                // Some stores put the products inside a CollectionPage's
+                // ItemList or publish a ProductGroup with variant Products.
+                // Follow only containment properties for a product query.
+                // Stop at a selected product/group: its entire subtree is
+                // already in the result. In particular don't turn related
+                // products, reviews or offers into more top-level items.
+                if !product
+                    && (self.config.only_types.contains("Product")
+                        || self.config.only_types.contains("ProductGroup"))
+                {
+                    for key in [
+                        "mainEntity",
+                        "itemListElement",
+                        "item",
+                        "hasVariant",
+                        "@list",
+                    ] {
+                        if let Some(value) = obj.get(key) {
+                            self.process_json_ld(value, result, true);
+                        }
                     }
                 }
             }
@@ -746,6 +774,55 @@ mod tests {
 
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].schema_type, "Product");
+    }
+
+    #[test]
+    fn product_filters_follow_collection_items_but_leave_default_extraction_alone() {
+        let html = r#"<script type="application/ld+json">
+        {"@graph":[{"@type":"CollectionPage","mainEntity":{"@type":"ItemList","itemListElement":[
+          {"@type":"ListItem","item":{"@type":"https://schema.org/Product","name":"Felnor"}},
+          {"@type":["Thing","Product"],"name":"Jacket","isRelatedTo":{"@type":"Product","name":"Other"}},
+          {"@type":"ListItem","item":"https://example.test/other"}
+        ]}}]}</script>"#;
+        let products = SchemaExtractor::with_types(["Product"])
+            .extract(html)
+            .unwrap();
+        assert_eq!(products.items.len(), 2);
+        assert_eq!(products.items[0].data["name"], "Felnor");
+        assert_eq!(products.items[1].data["name"], "Jacket");
+        let default = SchemaExtractor::default().extract(html).unwrap();
+        assert_eq!(default.items.len(), 1);
+        assert_eq!(default.items[0].schema_type, "CollectionPage");
+        assert_eq!(default.json_ld, products.json_ld);
+        let mixed = SchemaExtractor::with_types(["Product", "ItemList", "ListItem"])
+            .extract(html)
+            .unwrap();
+        assert_eq!(
+            mixed.items.len(),
+            2,
+            "only products are lifted out of containers"
+        );
+    }
+
+    #[test]
+    fn product_groups_yield_variants_or_the_whole_group_but_never_both() {
+        let html = r#"<script type="application/ld+json">
+        [{"@type":"WebPage","mainEntity":{"@type":"ProductGroup","name":"Jacket","hasVariant":[
+          {"@type":"Product","sku":"XS","offers":{"@type":"Offer","price":"80"}},
+          {"@type":"Product","sku":"M"}
+        ]}}]</script>"#;
+        let variants = SchemaExtractor::with_types(["Product"])
+            .extract(html)
+            .unwrap();
+        assert_eq!(variants.items.len(), 2);
+        assert_eq!(variants.items[0].data["offers"]["price"], "80");
+        assert_eq!(variants.items[1].data["sku"], "M");
+        let group = SchemaExtractor::with_types(["Product", "ProductGroup"])
+            .extract(html)
+            .unwrap();
+        assert_eq!(group.items.len(), 1);
+        assert_eq!(group.items[0].data["name"], "Jacket");
+        assert_eq!(group.items[0].data["hasVariant"][0]["sku"], "XS");
     }
 
     #[test]

@@ -9,6 +9,8 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- Job status now reports the latest scheduled HTTP 429 retry time in
+  `warnings`. Page analytics record the wait in the `rate_limited` event.
 - `browser_projection` on `/scrape` and `/batch/scrape` captures selected CSS
   subtrees after browser actions and before HTML serialization. A small table
   can now fit within the capture limit even when the full page exceeds it.
@@ -28,6 +30,9 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 
 ### Changed
 
+- Crawls filtered to `Product` or `ProductGroup` prioritize product links
+  and sitemap entries, then collections. The Schema.org extractor follows
+  nested product lists and keeps variants together when the group is selected.
 - **Hosted: the tenant is the Lab project, not the team** (needs the Lab's
   projects release). Jobs, results, usage, diagnostics, analytics pipes,
   the concurrent-job limit, the OCR daily budget, the Meilisearch target and
