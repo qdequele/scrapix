@@ -362,8 +362,11 @@ pub(crate) async fn handle_domains(
             total_requests: counter.requests,
             successful_requests: counter.successes,
             failed_requests: counter.failures,
-            avg_response_time_ms: (counter.successes > 0)
-                .then(|| counter.total_response_time_ms as f64 / counter.successes as f64),
+            avg_response_time_ms: if counter.successes > 0 {
+                Some(counter.total_response_time_ms as f64 / counter.successes as f64)
+            } else {
+                None
+            },
         })
         .collect();
 
