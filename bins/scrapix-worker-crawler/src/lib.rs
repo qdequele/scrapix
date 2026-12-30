@@ -23,6 +23,7 @@ mod handler;
 pub mod job_fetch;
 pub mod outcome;
 pub mod page_history;
+mod products;
 mod publish;
 mod sitemaps;
 
@@ -1150,7 +1151,8 @@ impl CrawlerWorker {
         // (fragment, trailing `/`), so the entry and a link to the same page
         // are one frontier entry. A query, if any, is kept: the entry names
         // that exact page.
-        let entries: Vec<(String, Option<f32>)> = sitemap_entries
+        let product_job = products::product_job(parent);
+        let mut entries: Vec<(String, i32)> = sitemap_entries
             .into_iter()
             .filter(|entry| {
                 sitemap_entry_allowed(
@@ -1162,9 +1164,16 @@ impl CrawlerWorker {
             })
             .filter_map(|entry| {
                 let loc = scrapix_core::url_normalize::normalize_entry_url(&entry.loc)?;
-                Some((loc, entry.priority))
+                let mut priority = (entry.priority.unwrap_or_default() * 100.0) as i32;
+                if product_job {
+                    priority = priority.saturating_add(products::boost(&loc));
+                }
+                Some((loc, priority))
             })
             .collect();
+        if product_job {
+            entries.sort_by_key(|(_, priority)| std::cmp::Reverse(*priority));
+        }
 
         // Sent a bounded number at a time, not one after the other: a send
         // waits for its delivery report, so 10,000 entries in series took
@@ -1173,9 +1182,7 @@ impl CrawlerWorker {
         let messages = entries.into_iter().map(|(loc, priority)| {
             let mut crawl_url = CrawlUrl::seed(loc);
             crawl_url.parent_url = Some(format!("sitemap:{domain}"));
-            if let Some(priority) = priority {
-                crawl_url.priority = (priority * 100.0) as i32;
-            }
+            crawl_url.priority = priority;
             let url_msg = parent.child(crawl_url);
             (url_msg.partition_key(), url_msg)
         });

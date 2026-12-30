@@ -250,6 +250,7 @@ impl CrawlerWorker {
         // not before them: its delivery report takes a producer linger, and
         // nothing below depends on it. Both are done before the ack.
         let feedback = self.feedback(&msg, result.as_ref(), elapsed);
+        let rate_limited = feedback.status == Some(429);
         let feedback_sent = self.send_feedback(&msg.url.url, feedback);
 
         let outcome_published = async {
@@ -271,7 +272,9 @@ impl CrawlerWorker {
                     }
                 },
                 Outcome::NotModified => self.on_not_modified(&msg).await,
-                Outcome::Retry { reason, delay } => self.on_retry(&msg, &reason, delay).await,
+                Outcome::Retry { reason, delay } => {
+                    self.on_retry(&msg, &reason, delay, rate_limited).await
+                }
                 Outcome::Failed { reason, status } => {
                     let exhausted = result.as_ref().is_some_and(is_retryable);
                     self.on_failed(&msg, &reason, status, exhausted).await
@@ -1053,10 +1056,18 @@ impl CrawlerWorker {
     async fn publish_links(
         &self,
         msg: &UrlMessage,
-        links: Vec<CrawlUrl>,
+        mut links: Vec<CrawlUrl>,
     ) -> scrapix_core::Result<Vec<u64>> {
         if links.is_empty() {
             return Ok(Vec::new());
+        }
+        if crate::products::product_job(msg) {
+            for link in &mut links {
+                link.priority = link
+                    .priority
+                    .saturating_add(crate::products::boost(&link.url));
+            }
+            links.sort_by_key(|link| std::cmp::Reverse(link.priority));
         }
         let keys: Vec<u64> = links
             .iter()
@@ -1146,13 +1157,15 @@ impl CrawlerWorker {
         msg: &UrlMessage,
         reason: &str,
         delay: Duration,
+        rate_limited: bool,
     ) -> scrapix_core::Result<()> {
         self.metrics.record_retry();
         // Known gap (deferred): if a later publish for this message fails, the
         // redelivered message re-queues the retry again (duplicate re-queue).
         let mut url = msg.url.clone();
         url.retry_count += 1;
-        url.not_before_ms = Some(chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64);
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        url.not_before_ms = Some(timestamp + delay.as_millis() as i64);
         let retry_count = url.retry_count;
         let retry = msg.child(url);
 
@@ -1182,6 +1195,19 @@ impl CrawlerWorker {
             timestamp: chrono::Utc::now().timestamp_millis(),
         };
         self.publish_event(&msg.job_id, &event).await?;
+        if rate_limited {
+            // The retry above was already committed. Losing its diagnostic
+            // must never requeue the page a second time.
+            let event = CrawlEvent::RateLimited {
+                job_id: msg.job_id.clone(),
+                domain: scrapix_frontier::extract_domain(&msg.url.url),
+                wait_ms: delay.as_millis() as u64,
+                timestamp,
+            };
+            if let Err(e) = self.publish_event(&msg.job_id, &event).await {
+                warn!(job_id = %msg.job_id, error = %e, "Failed to publish rate limit diagnostic");
+            }
+        }
         Ok(())
     }
 
@@ -1879,6 +1905,66 @@ mod tests {
             );
         }
         assert!(drain::<DlqMessage>(&t.dlq).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn product_crawl_prefers_detail_pages_from_both_links_and_sitemaps() {
+        let server = MockServer::start().await;
+        let base = url(&server, "");
+        Mock::given(method("GET"))
+            .and(path("/robots.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("User-agent: *\nSitemap: {base}/sitemap.xml\n"),
+                "text/plain",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/sitemap.xml"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!(r#"<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+                    <url><loc>{base}/about</loc><priority>1.0</priority></url>
+                    <url><loc>{base}/en-fr/products/jacket</loc><priority>0.1</priority></url>
+                </urlset>"#), "application/xml"))
+            .mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/en-fr"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"<a href="/pages/news">News</a><a href="/en-fr/collections/ski">Ski</a>
+                <a href="/en-fr/products/hat">Hat</a>"#,
+                "text/html",
+            ))
+            .mount(&server)
+            .await;
+        let bus = ChannelBus::new();
+        let t = topics(&bus);
+        let w = worker_with_sitemaps(&bus).await;
+        let mut msg = message(url(&server, "/en-fr"), None);
+        msg.features = Some(
+            serde_json::from_str(
+                r#"{"schema":{"enabled":true,"only_types":["Product","ProductGroup"]}}"#,
+            )
+            .unwrap(),
+        );
+        let (ack, _) = tracked_ack();
+        w.handle_message(msg, ack).await;
+        wait_for_event(&t.events, Duration::from_secs(10), |e| {
+            matches!(e, CrawlEvent::SitemapPublished { .. })
+        })
+        .await;
+        let frontier: Vec<UrlMessage> = drain(&t.frontier).await;
+        let priority = |path: &str| {
+            frontier
+                .iter()
+                .find(|m| m.url.url.ends_with(path))
+                .unwrap()
+                .url
+                .priority
+        };
+        assert_eq!(frontier.len(), 5);
+        assert!(priority("/hat") > priority("/ski"));
+        assert!(priority("/jacket") > priority("/ski"));
+        assert!(priority("/ski") > priority("/about"));
+        assert_eq!(priority("/news"), 0);
     }
 
     /// Sitemap discovery uses the crawled page's scheme and port, and its
@@ -2926,6 +3012,14 @@ mod tests {
         let fb = feedback_for(&bus, &msg).await;
         assert_eq!(fb.status, Some(429));
         assert_eq!(fb.retry_after_ms, Some(120_000));
+        let events: Vec<CrawlEvent> = drain(&reader(&bus, topic_names::EVENTS)).await;
+        let requeued: Vec<UrlMessage> = drain(&reader(&bus, topic_names::URL_FRONTIER)).await;
+        assert_eq!(requeued.len(), 1);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CrawlEvent::RateLimited { domain, wait_ms: 120_000, timestamp, .. }
+                if domain == "localhost" && Some(timestamp + 120_000) == requeued[0].url.not_before_ms
+        )));
     }
 
     /// The frontier is told when an answer came through the job's proxies.

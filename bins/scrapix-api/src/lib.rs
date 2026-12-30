@@ -2600,6 +2600,29 @@ impl AppState {
                 // Only now, with the charge and the email owed: persist.
                 self.on_terminal(job_id, terminal_snapshot);
             }
+            CrawlEvent::RateLimited {
+                timestamp, wait_ms, ..
+            } if !frozen => {
+                // One bounded, URL-free warning for the job status. Each
+                // individual wait is already recorded in page analytics.
+                const PREFIX: &str = "HTTP 429 received. A page was scheduled for retry at ";
+                let retry_at = timestamp.saturating_add_unsigned(*wait_ms);
+                if let Some(time) = chrono::DateTime::from_timestamp_millis(retry_at) {
+                    let at = time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    let message = format!("{PREFIX}{at}.");
+                    self.update_job(job_id, |j| {
+                        if let Some(old) = j.warnings.iter_mut().find(|w| w.starts_with(PREFIX)) {
+                            // UTC timestamps sort in chronological order.
+                            if message > *old {
+                                *old = message;
+                            }
+                        } else if j.warnings.len() < MAX_JOB_WARNINGS {
+                            j.warnings.push(message);
+                        }
+                    });
+                    self.crawl.dirty_jobs.write().insert(job_id.to_string());
+                }
+            }
             CrawlEvent::JobWarning { message, .. } => {
                 if !message.is_empty() && !frozen {
                     self.update_job(job_id, |j| {
@@ -12565,6 +12588,30 @@ mod lifecycle_tests {
             .await;
         assert_eq!(state.get_job("j1").unwrap().status, JobStatus::Cancelled);
         assert_eq!(emails(&state), 0);
+    }
+
+    #[tokio::test]
+    async fn rate_limits_report_one_retry_deadline_without_counting_a_failure() {
+        let bus = ChannelBus::new();
+        let state = test_state(&bus);
+        running_job(&state, "j1", 1);
+        for wait_ms in [60_000, 120_000, 60_000] {
+            state.process_event(
+                "j1",
+                &CrawlEvent::RateLimited {
+                    job_id: "j1".into(),
+                    domain: "private.test".into(),
+                    timestamp: 0,
+                    wait_ms,
+                },
+            );
+        }
+        let status = JobStatusResponse::from(state.get_job("j1").unwrap());
+        assert_eq!((status.errors, status.pages_crawled), (0, 0));
+        assert_eq!(
+            status.warnings,
+            ["HTTP 429 received. A page was scheduled for retry at 1970-01-01T00:02:00Z."]
+        );
     }
 
     #[tokio::test]
