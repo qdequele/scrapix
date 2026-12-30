@@ -1699,6 +1699,8 @@ export interface components {
             /** @description Browser actions run on each page before capture (forces browser rendering) */
             actions?: components["schemas"]["Action"][] | null;
             ai?: null | components["schemas"]["AiOptions"];
+            /** @description CSS subtrees captured before browser serialization, as on /scrape. */
+            browser_projection?: string[] | null;
             /** @description URLs scraped at once (default 10, max 25) */
             concurrency?: number;
             /**
@@ -2537,6 +2539,8 @@ export interface components {
              */
             actions?: components["schemas"]["Action"][];
             ai?: null | components["schemas"]["AiOptions"];
+            /** @description Capture only the union of matching CSS subtrees in Chromium before HTML serialization, after actions. Forces browser rendering. All HTML-derived formats use this fragment. Empty keeps the full document. Screenshots remain unchanged. At most 100 selectors. */
+            browser_projection?: string[];
             /**
              * @description Cookies sent with the request (both the HTTP and the browser path),
              *     scoped to the target site: a cookie's `domain` must be the target

@@ -645,3 +645,33 @@ async fn health_reports_a_running_browser() {
     let Json(health) = health_services(State(state)).await;
     assert!(health.browser_available);
 }
+
+#[tokio::test]
+async fn browser_projection_extracts_dynamic_rows_before_the_document_limit() {
+    let Some(state) = browser_state().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let url = serve(&server, "/results", r#"<html><body>
+        <p>outside</p><table id="board"></table>
+        <script>
+        document.querySelector('table').innerHTML = '<tr><td>First</td></tr><tr><td>Second</td></tr>';
+        document.currentScript.textContent = 'x'.repeat(19 * 1024 * 1024);
+        </script></body></html>"#).await;
+    let res = perform_scrape(
+        &state,
+        &None,
+        &request(serde_json::json!({
+            "url":url, "browser_projection":["td", "#board"],
+            "formats":["markdown"], "extract":{"places":{"selector":"td","mode":"list"}}
+        })),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.error));
+    assert!(res.success);
+    assert_eq!(
+        serde_json::to_value(res.extract.unwrap()).unwrap()["places"],
+        serde_json::json!(["First", "Second"])
+    );
+    assert!(!res.markdown.unwrap().contains("outside"));
+}

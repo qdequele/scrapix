@@ -76,6 +76,8 @@ pub(crate) struct BatchScrapeRequest {
     timeout_ms: Option<u64>,
     /// Custom request headers
     headers: Option<HashMap<String, String>>,
+    /// CSS subtrees captured before browser serialization, as on /scrape.
+    browser_projection: Option<Vec<String>>,
     /// CSS selectors to remove before extraction
     exclude_selectors: Option<Vec<String>>,
     /// CSS selectors to keep (only extract from these)
@@ -211,6 +213,7 @@ const STORED_OPTIONS: &[&str] = &[
     "timeout_ms",
     "exclude_selectors",
     "include_selectors",
+    "browser_projection",
     "extract",
     "ai",
     "screenshot",

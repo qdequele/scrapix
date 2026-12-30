@@ -144,6 +144,9 @@ pub struct PageOptions {
     /// (validate them with `scrapix_core::browser::validate_actions`).
     /// Their total run time is bounded by [`ACTIONS_BUDGET`].
     pub actions: Vec<Action>,
+    /// Project only these CSS subtrees in the isolated browser world after
+    /// actions. Empty keeps the original full-document capture.
+    pub browser_projection: Vec<String>,
     /// Overrides [`ACTIONS_BUDGET`] for this render.
     pub actions_budget: Option<Duration>,
     /// Intercept every request the page makes and fail those to non-public
@@ -184,6 +187,7 @@ impl Default for PageOptions {
             respect_robots: None,
             screenshot: None,
             actions: Vec::new(),
+            browser_projection: Vec::new(),
             actions_budget: None,
             guard_requests: true,
             mobile: false,
@@ -325,6 +329,19 @@ impl DocumentResponses {
 /// element named `documentElement` hides the property of that name.
 pub(crate) fn capture_script(max_length: usize) -> String {
     CAPTURE_DOCUMENT.replace("MAX_LENGTH", &max_length.to_string())
+}
+
+fn snapshot_script(max_length: usize, projection: &[String]) -> String {
+    if projection.is_empty() {
+        return capture_script(max_length);
+    }
+    // Insert the JSON last: selector text must never be treated as source.
+    include_str!("project_document.js")
+        .replace("MAX_LENGTH", &max_length.to_string())
+        .replace(
+            "PROJECTION_SELECTORS",
+            &serde_json::to_string(projection).expect("string list"),
+        )
 }
 
 const CAPTURE_DOCUMENT: &str = r"(() => {
@@ -522,8 +539,10 @@ async fn capture_snapshot(
     screenshot: Option<ScreenshotOptions>,
     scale: f64,
     config: &CdpConfig,
+    projection: &[String],
 ) -> Result<Snapshot> {
     let max_bytes = config.max_html_bytes;
+    let script = snapshot_script(max_bytes, projection);
     let failed = |e: String| CdpError::NavigationFailed(format!("Failed to get content: {e}"));
     let deadline = tokio::time::Instant::now() + config.timeout;
     let mut last_error = "the page kept navigating".to_string();
@@ -552,9 +571,14 @@ async fn capture_snapshot(
         };
         // In an isolated world: the page's scripts share the document, not
         // the functions that read it.
-        let captured = eval_isolated(page, frame.id, &capture_script(max_bytes)).await;
+        let captured = eval_isolated(page, frame.id, &script).await;
         if current_frame(page).await.map_err(failed)?.loader_id != frame.loader_id {
             continue;
+        }
+        if matches!(&captured, Ok(serde_json::Value::Bool(false))) {
+            return Err(ScrapixError::Config(
+                "Invalid browser_projection CSS selector".into(),
+            ));
         }
         match captured.and_then(|value| parse_captured_document(&value, max_bytes)) {
             Ok(Captured::TooLarge(size)) => return Err(document_too_large(size, max_bytes)),
@@ -2075,7 +2099,14 @@ impl Inner {
         let scale = if req.mobile { MOBILE_SCALE } else { 1.0 };
         // Read the page once, then check the URL that was read: nothing the
         // page does during the check can change what is returned.
-        let snapshot = capture_snapshot(page, req.screenshot, scale, &self.config).await?;
+        let snapshot = capture_snapshot(
+            page,
+            req.screenshot,
+            scale,
+            &self.config,
+            &req.browser_projection,
+        )
+        .await?;
         let final_url = snapshot.url;
         check_render_final_url(&final_url, url, self.config.allow_private_ips).await?;
         if final_url.starts_with("chrome-error:") {

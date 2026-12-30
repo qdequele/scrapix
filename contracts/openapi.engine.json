@@ -2720,6 +2720,16 @@
               }
             ]
           },
+          "browser_projection": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "CSS subtrees captured before browser serialization, as on /scrape."
+          },
           "concurrency": {
             "type": "integer",
             "description": "URLs scraped at once (default 10, max 25)",
@@ -5399,6 +5409,13 @@
                 "description": "AI enrichment options"
               }
             ]
+          },
+          "browser_projection": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Capture only the union of matching CSS subtrees in Chromium before\nHTML serialization. All HTML-derived formats use this fragment.\nEmpty keeps the full document. Screenshots remain unchanged."
           },
           "cookies": {
             "type": "array",

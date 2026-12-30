@@ -3780,6 +3780,12 @@ struct ScrapeRequest {
     #[serde(default)]
     exclude_selectors: Vec<String>,
 
+    /// Capture only the union of matching CSS subtrees in Chromium before
+    /// HTML serialization. All HTML-derived formats use this fragment.
+    /// Empty keeps the full document. Screenshots remain unchanged.
+    #[serde(default)]
+    browser_projection: Vec<String>,
+
     /// CSS selectors to keep (only extract from these)
     #[serde(default)]
     include_selectors: Vec<String>,
@@ -3838,6 +3844,7 @@ impl Default for ScrapeRequest {
             headers: HashMap::new(),
             exclude_selectors: Vec::new(),
             include_selectors: Vec::new(),
+            browser_projection: Vec::new(),
             extract: HashMap::new(),
             ai: None,
             screenshot: None,
@@ -3890,6 +3897,8 @@ impl ScrapeRequest {
     fn browser_feature(&self) -> Option<&'static str> {
         if self.render_js {
             Some("JS rendering")
+        } else if !self.browser_projection.is_empty() {
+            Some("Browser projection")
         } else if self.formats.contains(&ScrapeFormat::Screenshot) {
             Some("The screenshot format")
         } else if !self.actions.is_empty() {
@@ -4375,6 +4384,7 @@ const MAX_SCRAPE_SELECTORS: usize = 100;
 pub(crate) fn validate_selector_count(request: &ScrapeRequest) -> Result<(), ApiError> {
     for (field, selectors) in [
         ("include_selectors", &request.include_selectors),
+        ("browser_projection", &request.browser_projection),
         ("exclude_selectors", &request.exclude_selectors),
     ] {
         if selectors.len() > MAX_SCRAPE_SELECTORS {
@@ -5016,6 +5026,7 @@ pub(crate) async fn perform_scrape(
     let raw_page = if let Some(renderer) = state.browser_renderer.as_ref().filter(|_| use_browser) {
         let page_options = PageOptions {
             screenshot: screenshot_opts,
+            browser_projection: request.browser_projection.clone(),
             actions: request.actions.clone(),
             // Caller-supplied actions and scripts must not be able to reach
             // internal addresses: every request the page makes is checked.
@@ -9046,7 +9057,11 @@ mod tests {
 
     #[test]
     fn too_many_selectors_are_refused() {
-        for field in ["include_selectors", "exclude_selectors"] {
+        for field in [
+            "include_selectors",
+            "exclude_selectors",
+            "browser_projection",
+        ] {
             let request = |n: usize| -> ScrapeRequest {
                 serde_json::from_value(
                     serde_json::json!({"url": "https://a.test/", field: vec!["p"; n]}),

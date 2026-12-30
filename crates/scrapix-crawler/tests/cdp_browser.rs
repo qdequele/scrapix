@@ -1811,3 +1811,48 @@ async fn long_events_do_not_disturb_a_page() {
     assert_eq!(result.status, 200);
     r.close().await;
 }
+
+#[tokio::test]
+async fn browser_projection_limits_only_selected_html() {
+    let Some(r) = renderer_with(|b| b.max_html_bytes(96)).await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let url = serve(
+        &server,
+        "/projection",
+        r#"<html><body>
+        <section><p>A</p></section><p>B</p><script>document.body.append('x'.repeat(1024))</script>
+        <div>😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀</div>
+        </body></html>"#,
+    )
+    .await;
+    let opts = |selectors: &[&str]| PageOptions {
+        browser_projection: selectors.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    for selectors in [&[][..], &["body"], &["div"]] {
+        assert!(r
+            .render_page(&url, &opts(selectors))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("too large"));
+    }
+    let html = r
+        .render_page(&url, &opts(&["p", "section", "p"]))
+        .await
+        .unwrap()
+        .html;
+    assert_eq!(html, "<section><p>A</p></section><p>B</p>");
+    assert_eq!(
+        r.render_page(&url, &opts(&[".absent"])).await.unwrap().html,
+        ""
+    );
+    assert!(r
+        .render_page(&url, &opts(&["["]))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("browser_projection"));
+}
