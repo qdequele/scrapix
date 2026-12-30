@@ -9,6 +9,9 @@ SDKs in `sdks/` are versioned and tagged on their own (`sdk-*-vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- `browser_projection` on `/scrape` and `/batch/scrape` captures selected CSS
+  subtrees after browser actions and before HTML serialization. A small table
+  can now fit within the capture limit even when the full page exceeds it.
 - **Pages wait for a Meilisearch that is down.** The content worker keeps them
   in memory, then on disk, and indexes them when it is back. `SPOOL_DIR`
   (default: the system temp directory) and `SPOOL_MAX_MB` (default `2048`,

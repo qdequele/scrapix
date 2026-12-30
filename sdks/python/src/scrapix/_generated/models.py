@@ -2777,6 +2777,10 @@ class BatchScrapeRequest(BaseModel):
     Browser actions run on each page before capture (forces browser rendering)
     """
     ai: Optional[AiOptions] = None
+    browser_projection: Optional[list[str]] = None
+    """
+    CSS subtrees captured before browser serialization, as on /scrape.
+    """
     concurrency: Optional[int] = Field(None, ge=0)
     """
     URLs scraped at once (default 10, max 25)
@@ -3027,6 +3031,10 @@ class ScrapeRequest(BaseModel):
     actions together must finish within 30s.
     """
     ai: Optional[AiOptions] = None
+    browser_projection: Optional[list[str]] = None
+    """
+    Capture only the union of matching CSS subtrees in Chromium before HTML serialization, after actions. Forces browser rendering. All HTML-derived formats use this fragment. Empty keeps the full document. Screenshots remain unchanged. At most 100 selectors.
+    """
     cookies: Optional[list[RequestCookie]] = None
     """
     Cookies sent with the request (both the HTTP and the browser path),

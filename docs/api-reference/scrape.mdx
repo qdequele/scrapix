@@ -40,6 +40,7 @@ Scrape a single URL and return extracted content in the requested formats.
 | `timeout_ms` | integer | `30000` | Time allowed to load the page, in milliseconds, browser rendering included. Page `actions` get their own 30 s budget on top. Past it the request fails with `timeout`. In the browser, a page gets at most 30 s to load, whatever this says |
 | `headers` | object | `{}` | Custom HTTP headers to send |
 | `exclude_selectors` | string[] | `[]` | CSS selectors to remove before extraction (at most 100) |
+| `browser_projection` | string[] | `[]` | Select CSS subtrees in Chromium after page actions, before serializing HTML. Up to 100 selectors. |
 | `include_selectors` | string[] | `[]` | CSS selectors to keep (extract only from these, at most 100). The matched elements come out in page order, each once: one inside another matched element is not repeated |
 | `extract` | object | `{}` | Custom CSS selector extraction (see below) |
 | `ai` | object | `null` | AI enrichment options (see below) |
@@ -65,6 +66,30 @@ Scrape a single URL and return extracted content in the requested formats.
 | `screenshot` | Base64-encoded PNG of the rendered page (see [Screenshots](#screenshots)) |
 
 When `formats` is empty, `markdown`, `content` and `metadata` are returned.
+
+### Capture part of a large rendered page
+
+Use `browser_projection` to capture a table from a page with large inline scripts.
+Chromium renders the page, runs the actions, then captures matching elements in
+document order. Nested or repeated matches appear once.
+
+```json
+{
+  "url": "https://example.org/results",
+  "browser_projection": ["title", "table#results"],
+  "actions": [{"type":"wait","selector":"#results tbody tr"}],
+  "formats": ["metadata"],
+  "extract": {"rows":{"selector":"#results tbody tr","mode":"list"}}
+}
+```
+
+The projection enables browser rendering automatically. All HTML-based outputs,
+including `rawhtml`, metadata and link extraction, see only these fragments.
+Include the enclosing table to preserve row structure. Select any metadata
+elements you need explicitly. Screenshots still show the full rendered page.
+No matches produce an empty fragment. An omitted or empty selector array keeps
+the full document. The same size limit applies to the captured HTML.
+This option also works on `/batch/scrape`.
 
 ### Screenshots
 
